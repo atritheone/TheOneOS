@@ -431,7 +431,13 @@ def _normaliselogdescriptor(descriptor):
         owner = 0 if os.geteuid() == 0 else 1000
         if owner != 0 and metadata.st_uid != owner:
             raise PermissionError('persistent log is owned by another identity')
-        os.fchown(descriptor, owner, 1000)
+        # The init boundary makes the log tier setgid 1000.  New logs therefore
+        # already have their final owner and group even inside a confined
+        # service domain.  Avoid a no-op fchown here because Linux still checks
+        # CAP_CHOWN for it; network, audio and boot-animation deliberately do
+        # not possess that capability.
+        if metadata.st_uid != owner or metadata.st_gid != 1000:
+            os.fchown(descriptor, owner, 1000)
     os.fchmod(descriptor, 0o640)
 
 
@@ -874,12 +880,6 @@ def popenisolated(command, softwarepath=None, logpath=None,
             os.close(descriptor)
 
 
-_EARLYCLOCKNOTICE = (
-    'I am retaining the kernel-provided system clock because the '
-    'Operations-owned motherboard clock bootstrap is unavailable.'
-    if os.getpid() == 1 else None
-)
-
 _builtin_print = print
 QUIETSYSTEM = os.environ.get('T1OS_QUIET', '').strip().lower() in ('1', 'true', 'yes', 'on')
 ANGELPREFIX = '~ '
@@ -1096,9 +1096,6 @@ def print(*values, sep=' ', end='\n', file=None, flush=False):
 
 if __name__ == '__main__':
     print('I am awake, and my Python runtime is ready.', flush=True)
-
-    if _EARLYCLOCKNOTICE is not None:
-        print(_EARLYCLOCKNOTICE, flush=True)
 
 
 
@@ -2271,14 +2268,21 @@ def configuremediadecodeservice(windowserverproc, graphicsbackend):
     if (
         not isinstance(capability, dict)
         or capability.get('state') != 'accelerated-candidate'
-        or driver not in ('nvidia', 'nvidia_drm')
     ):
         clearmediadecodestate()
         print(
-            'I did not start native media decoding because the display is not '
-            'using NVIDIA acceleration. Chromium will decode media in software. '
-            f'The display backend is {graphicsbackend}, and its driver is '
-            f'{driver or "unknown"}.',
+            'I did not start native media decoding because the accelerated '
+            f'display contract is unavailable. The display backend is '
+            f'{graphicsbackend}, and its driver is {driver or "unknown"}.',
+            flush=True,
+        )
+        return False
+
+    if driver not in ('nvidia', 'nvidia_drm'):
+        clearmediadecodestate()
+        print(
+            f'The {driver or "selected"} display uses its direct VA-API media '
+            'path. The NVIDIA-only decoder service is not required.',
             flush=True,
         )
         return False

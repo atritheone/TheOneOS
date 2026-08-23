@@ -70,19 +70,24 @@ replace_once(
 \treturn (dev_priv->sm_type >= VMW_SM_5);
 }
 
+static inline bool is_vbox_vmsvga(const struct vmw_private *dev_priv)
+{
+\tstruct pci_dev *pdev = to_pci_dev(dev_priv->drm.dev);
+
+\treturn pdev->vendor == 0x80ee && pdev->device == 0xbeef;
+}
+
 /**
  * has_vbox_video - Does this VMSVGA device expose VirtualBox video commands.
  */
 static inline bool has_vbox_video(const struct vmw_private *dev_priv)
 {
-\tstruct pci_dev *pdev = to_pci_dev(dev_priv->drm.dev);
-
 \t/*
 \t * VirtualBox exposes its extended D3D11 video command range only when the
 \t * emulated adapter has the VBox PCI identity. T1OS deliberately binds
 \t * vmwgfx to that identity while retaining the VMSVGA BAR layout.
 \t */
-\treturn pdev->vendor == 0x80ee && pdev->device == 0xbeef &&
+\treturn is_vbox_vmsvga(dev_priv) &&
 \t       dev_priv->has_mob && dev_priv->devcaps &&
 \t       (dev_priv->devcaps[SVGA3D_DEVCAP_3D] & 0x00000001U);
 }
@@ -128,6 +133,110 @@ replace_once(
     """\tret = vmw_driver_load(vmw, (u32)ent->driver_data);
 \tif (ret)""",
     "vmwgfx transport PCI identity",
+)
+replace_once(
+    vmwgfx_driver,
+    """#if defined(CONFIG_X86)
+\treturn hypervisor_is_type(X86_HYPER_VMWARE);
+#elif defined(CONFIG_ARM64)""",
+    """#if defined(CONFIG_X86)
+\tstruct pci_dev *pdev = to_pci_dev(vmw->drm.dev);
+
+\t/* T1OS explicitly validates and binds VirtualBox's VMSVGA transport. */
+\tif (pdev->vendor == 0x80ee && pdev->device == 0xbeef)
+\t\treturn true;
+\treturn hypervisor_is_type(X86_HYPER_VMWARE);
+#elif defined(CONFIG_ARM64)""",
+    "vmwgfx supported VirtualBox hypervisor identity",
+)
+replace_once(
+    vmwgfx_driver,
+    """\tvmw_print_sm_type(dev_priv);
+\tvmw_host_printf("vmwgfx: Module Version: %d.%d.%d (kernel: %s)",
+\t\t\tVMWGFX_DRIVER_MAJOR, VMWGFX_DRIVER_MINOR,
+\t\t\tVMWGFX_DRIVER_PATCHLEVEL, UTS_RELEASE);
+\tvmw_write_driver_id(dev_priv);""",
+    """\tvmw_print_sm_type(dev_priv);
+\t/* VirtualBox implements the SVGA3D FIFO, not VMware's private RPCI
+\t * logging backdoor.  Do not manufacture a DRM error for an optional
+\t * transport which this exact PCI device does not expose. */
+\tif (!has_vbox_video(dev_priv))
+\t\tvmw_host_printf("vmwgfx: Module Version: %d.%d.%d (kernel: %s)",
+\t\t\t\tVMWGFX_DRIVER_MAJOR, VMWGFX_DRIVER_MINOR,
+\t\t\t\tVMWGFX_DRIVER_PATCHLEVEL, UTS_RELEASE);
+\tvmw_write_driver_id(dev_priv);""",
+    "vmwgfx quiet VirtualBox host logging",
+)
+
+vkms = vmw / "vmwgfx_vkms.c"
+replace_once(
+    vkms,
+    """\tvmw->vkms_enabled = false;
+
+\tret = vmw_host_get_guestinfo(GUESTINFO_VBLANK, buffer, &buf_len);""",
+    """\tvmw->vkms_enabled = false;
+
+\t/* VMware GuestInfo is an optional RPCI service and is absent on the
+\t * VirtualBox VMSVGA transport.  VKMS already remains disabled when the
+\t * query fails, so take that result directly without a false error. */
+\tif (is_vbox_vmsvga(vmw))
+\t\treturn;
+
+\tret = vmw_host_get_guestinfo(GUESTINFO_VBLANK, buffer, &buf_len);""",
+    "vmwgfx quiet VirtualBox GuestInfo probe",
+)
+
+message = vmw / "vmwgfx_msg.c"
+replace_once(
+    message,
+    """int vmw_msg_ioctl(struct drm_device *dev, void *data,
+\t\t  struct drm_file *file_priv)
+{
+\tstruct drm_vmw_msg_arg *arg =""",
+    """int vmw_msg_ioctl(struct drm_device *dev, void *data,
+\t\t  struct drm_file *file_priv)
+{
+\tstruct vmw_private *dev_priv = vmw_priv(dev);
+\tstruct pci_dev *pdev = to_pci_dev(dev_priv->drm.dev);
+\tstruct drm_vmw_msg_arg *arg =""",
+    "vmwgfx message ioctl VirtualBox identity",
+)
+replace_once(
+    message,
+    """\tchar *msg;
+\tint length;
+
+\tmsg = kmalloc(MAX_USER_MSG_LENGTH, GFP_KERNEL);""",
+    """\tchar *msg;
+\tint length;
+
+\t/* VirtualBox implements the SVGA3D FIFO but not VMware's private RPCI
+\t * backdoor.  Report that optional channel as unsupported without issuing
+\t * an invalid hypercall or logging a false DRM failure. */
+\tif (pdev->vendor == 0x80ee && pdev->device == 0xbeef)
+\t\treturn -EOPNOTSUPP;
+
+\tmsg = kmalloc(MAX_USER_MSG_LENGTH, GFP_KERNEL);""",
+    "vmwgfx quiet VirtualBox message-channel rejection",
+)
+
+pinctrl = linux / "drivers/pinctrl/core.c"
+replace_once(
+    pinctrl,
+    """\tif (IS_ERR(debugfs_root)) {
+\t\tpr_warn("failed to create debugfs directory\\n");
+\t\tdebugfs_root = NULL;
+\t\treturn;
+\t}""",
+    """\tif (IS_ERR(debugfs_root)) {
+\t\t/* CONFIG_DEBUG_FS_ALLOW_NONE deliberately returns -EPERM.  That is
+\t\t * the configured security policy, not a pinctrl boot failure. */
+\t\tif (PTR_ERR(debugfs_root) != -EPERM)
+\t\t\tpr_warn("failed to create debugfs directory\\n");
+\t\tdebugfs_root = NULL;
+\t\treturn;
+\t}""",
+    "pinctrl quiet disabled debugfs policy",
 )
 
 context = vmw / "vmwgfx_context.c"

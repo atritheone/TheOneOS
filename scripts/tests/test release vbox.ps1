@@ -13,12 +13,18 @@ if (Test-Path -LiteralPath $incrementalTestBootstrap -PathType Leaf) {
 }
 $ErrorActionPreference = 'Stop'
 $projectRoot = (Resolve-Path -LiteralPath (Join-Path $PSScriptRoot '..\..')).Path
+$commonScript = Join-Path $PSScriptRoot '..\common.ps1'
+if (-not (Test-Path -LiteralPath $commonScript -PathType Leaf)) {
+    throw "Required script not found: $commonScript"
+}
+. $commonScript
+$releaseVersion = Get-T1OSCurrentVersion -ProjectRoot $projectRoot
 $environmentRoot = Join-Path $projectRoot 'environment\software'
 $softwareRoot = $environmentRoot
 $serialPath = Join-Path $environmentRoot 'vbox-serial.log'
 $evidencePath = Join-Path $softwareRoot 'vbox-release-smoke-serial.log'
 $token = [guid]::NewGuid().ToString('N').Substring(0, 10)
-$cloneName = "$VmName 0.31 Release Smoke $token"
+$cloneName = "$VmName $releaseVersion Release Smoke $token"
 $cloneBase = Join-Path $softwareRoot "vbox-smoke-$token"
 $registered = $false
 $bootAccepted = $false

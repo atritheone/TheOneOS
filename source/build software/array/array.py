@@ -8434,6 +8434,12 @@ def listdir(path):
                 if not SHOWHIDDEN and itemishidden(entry.path, name):
                     continue
                 virtual = os.path.join(str(virtualbase), name).replace("\\", "/")
+                physical = _physicalnormalize(virtual)
+                if any(
+                    physical == root or physical.startswith(root + os.sep)
+                    for root in ARRAYLSMMASTERDENIED
+                ):
+                    continue
                 item = enrichitem(name, virtual, entry.path)
                 pickerpath = item.get("linktarget") if item.get("islink") else virtual
                 if PICKERMODE and not item.get("isdir") and not pickerpathmatches(pickerpath):

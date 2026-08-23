@@ -41,8 +41,8 @@ mount "$root" /mnt
 # Open only the LSM-governed log tier for the root and desktop service group;
 # individual software domains remain confined to their assigned log paths.
 /bin/busybox chown 0:1000 "/mnt/the one/logs" || exec /bin/busybox sh
-/bin/busybox chmod 0770 "/mnt/the one/logs" || exec /bin/busybox sh
-[ "$(/bin/busybox stat -c '%u:%g:%a' "/mnt/the one/logs")" = "0:1000:770" ] || exec /bin/busybox sh
+/bin/busybox chmod 2770 "/mnt/the one/logs" || exec /bin/busybox sh
+[ "$(/bin/busybox stat -c '%u:%g:%a' "/mnt/the one/logs")" = "0:1000:2770" ] || exec /bin/busybox sh
 
 mount -t devtmpfs devtmpfs "/mnt/the one/drivers/nodes" || exec /bin/busybox sh
 /bin/busybox mkdir -p "/mnt/the one/drivers/nodes/pts" || exec /bin/busybox sh

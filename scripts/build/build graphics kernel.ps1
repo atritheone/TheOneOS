@@ -248,6 +248,8 @@ config_tool="$source/scripts/config"
     --enable DRM \
     --enable DRM_VMWGFX \
     --disable DRM_VBOXVIDEO \
+    --disable FB_UVESA \
+    --disable FB_VESA \
     --enable VBOXGUEST \
     --enable VBOXSF_FS \
     --enable SND \
@@ -279,6 +281,8 @@ for option in SECURITY_T1OS DEVTMPFS SCSI BLK_DEV_SD ATA SATA_AHCI ATA_PIIX EXT4
     require_builtin "$option"
 done
 grep -qx 'CONFIG_DRM_VBOXVIDEO=n' "$source/.config" || ! grep -q '^CONFIG_DRM_VBOXVIDEO=' "$source/.config"
+grep -qx 'CONFIG_FB_UVESA=n' "$source/.config" || ! grep -q '^CONFIG_FB_UVESA=' "$source/.config"
+grep -qx 'CONFIG_FB_VESA=n' "$source/.config" || ! grep -q '^CONFIG_FB_VESA=' "$source/.config"
 grep -Fqx 'CONFIG_MODPROBE_PATH="/the one/drivers/tools/modprobe"' "$source/.config"
 
 make -C "$source" -j"$(nproc)" bzImage

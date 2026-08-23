@@ -518,6 +518,7 @@ class SourcePolicyTests(unittest.TestCase):
         architect = ARCHITECT_PATH.read_text(encoding="utf-8")
         self.assertIn("def handlerolerequest(request, peer):", architect)
         self.assertIn("authbroker.atomic_write_role(MASTERFILE, target)", architect)
+        self.assertIn("except FileNotFoundError:\n        pass", architect)
         self.assertIn("os.path.join('t1os', 'current')", architect)
         self.assertIn("oldmask = os.umask(0o117)", architect)
         self.assertNotIn("os.fchown(directoryfd, 0, 1000)", architect)

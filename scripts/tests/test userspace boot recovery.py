@@ -307,6 +307,31 @@ def main():
         'ACTIONVIS["destroy"] = True',
     )
     require(
+        function(array, 'listdir'),
+        'for root in ARRAYLSMMASTERDENIED',
+        'physical == root or physical.startswith(root + os.sep)',
+    )
+
+    audioserver = source('source/build software/audio/audioserver.py')
+    audioscan = function(audioserver, 'scan')
+    require(audioscan, "os.path.join(NODESPATH, 'snd')")
+    assert 'os.listdir(NODESPATH)' not in audioscan
+
+    guestadditions = source('source/software/virtualbox/guestadditions.py')
+    require(
+        guestadditions,
+        'virtualbox exchange connected to the host',
+        'virtualbox {label} pending while its runtime and devices become ready',
+        'args=("exchange", clipready, runclip)',
+    )
+    require(
+        function(guestadditions, 'drmready'),
+        'WSCONN is not None',
+        'LASTFBSIZE[0] > 0',
+        'LASTFBSIZE[1] > 0',
+    )
+    assert 'virtualbox clipboard' not in guestadditions
+    require(
         function(array, 'setfileclipboard'),
         'ok, response = exsetfiles(payload, source="array")',
         'exchange is unavailable',

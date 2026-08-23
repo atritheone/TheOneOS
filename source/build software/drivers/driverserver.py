@@ -3628,7 +3628,7 @@ class DriverServer:
         else:
             log(
                 f'device policy mode kernel={os.uname().release} '
-                'matching module runtime=unavailable'
+                'matching built-in drivers'
             )
 
         self.applydeviceaccess()

@@ -1592,22 +1592,13 @@ def scan():
 
     DEVICES = []
 
-    try:
-
-        entries = os.listdir(NODESPATH)
-
-    except Exception:
-
-        entries = []
-
-    for name in entries:
-
-        nodepath = NODESPATH + '/' + name
-
-        dev = devfromnode(nodepath)
-
-        if dev:
-            DEVICES.append(dev)
+    # ALSA publishes all playback and capture nodes below the single snd tier.
+    # Walking every top-level device directory probes unrelated input, mapper,
+    # network and process-control nodes and correctly trips the LSM.
+    nodepath = os.path.join(NODESPATH, 'snd')
+    dev = devfromnode(nodepath)
+    if dev:
+        DEVICES.append(dev)
 
 
 def readuevent(path):

@@ -394,7 +394,8 @@ if ($exitCode -ne 0) {
 Write-Host "setting up storage controllers and attaching t1os-root.vdi + t1os-boot.iso..."
 
 $exitCode = Invoke-T1OSVBoxMutation -Description 'SATA controller creation' -VBoxArguments @(
-    'storagectl', $vmName, '--name', 'SATA', '--add', 'sata', '--controller', 'IntelAhci'
+    'storagectl', $vmName, '--name', 'SATA', '--add', 'sata', '--controller', 'IntelAhci',
+    '--portcount', '2'
 )
 
 if ($exitCode -ne 0) {

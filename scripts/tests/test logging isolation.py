@@ -164,6 +164,8 @@ def checklaunchers():
     goddess = (
         ROOT / "source" / "build software" / "GODDESS" / "GODDESS.py"
     ).read_text(encoding="utf-8")
+    assert "metadata.st_uid != owner or metadata.st_gid != 1000" in goddess
+    assert "os.fchown(descriptor, owner, 1000)" in goddess
     for eagerlog in (
         "with open(LOGPATHS['boot animation']",
         "with open(LOGPATHS['power animation']",
@@ -215,6 +217,7 @@ def checklaunchers():
     assert "ensure_log_user_readability()" in hardwareinit
     assert '-exec "$busybox" chown 0:1000 {} +' in hardwareinit
     assert '-exec "$busybox" chmod 0640 {} +' in hardwareinit
+    assert '"$busybox" chmod 2755 "$logs"' in hardwareinit
     archive = hardwareinit.split("archive_previous_boot_logs() {", 1)[1].split(
         "persist_ntfs_health_report() {", 1
     )[0]

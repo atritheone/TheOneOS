@@ -1188,10 +1188,12 @@ ensure_log_user_readability() {
         -exec "$busybox" chown 0:1000 {} + \
         -exec "$busybox" chmod 0640 {} + || \
         rescue 'I could not make the persistent log files user-readable.'
-    "$busybox" chown 0:0 "$logs" || \
-        rescue 'I could not assign the system log tier to root.'
-    "$busybox" chmod 0755 "$logs" || \
-        rescue 'I could not make the system log tier writable by its broker.'
+    # Root remains the only writer.  The setgid bit makes every service-created
+    # log inherit desktop group 1000, so confined services never need CHOWN.
+    "$busybox" chown 0:1000 "$logs" || \
+        rescue 'I could not assign the system log tier to root and the desktop group.'
+    "$busybox" chmod 2755 "$logs" || \
+        rescue 'I could not make the system log tier inherit its reader group.'
 }
 
 ensure_persistent_runtime_permissions() {
@@ -1286,7 +1288,7 @@ ensure_persistent_runtime_permissions() {
         rescue 'I cannot continue because the software tier did not retain its required permission.'
     [ "$("$busybox" stat -c '%u:%g:%a' "$rubbish")" = '1000:1000:700' ] || \
         rescue 'I cannot continue because the rubbish tier did not retain its required permission.'
-    [ "$("$busybox" stat -c '%u:%g:%a' "$logs")" = '0:0:755' ] || \
+    [ "$("$busybox" stat -c '%u:%g:%a' "$logs")" = '0:1000:2755' ] || \
         rescue 'I cannot continue because the log tier did not retain its required permission.'
 
     log_probe="$logs/.init-write-probe"

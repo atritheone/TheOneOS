@@ -142,7 +142,43 @@ def replace(relative, old, new):
     path.write_text(text.replace(old, new), encoding='utf-8')
 
 replace('src/VBox/Additions/x11/VBoxClient/display-drm.cpp', '"/dev/dri/controlD%u"', '"/the one/drivers/nodes/dri/controlD%u"')
-replace('src/VBox/Additions/x11/VBoxClient/display-drm.cpp', '"/dev/dri/renderD%u"', '"/the one/drivers/nodes/dri/renderD%u"')
+# Display-layout delivery requires a primary KMS node.  A render node accepts
+# 3D ioctls but exposes no connectors or CRTCs, so using it makes monitor zero
+# appear disabled and causes VirtualBox to reject every resize notification.
+replace('src/VBox/Additions/x11/VBoxClient/display-drm.cpp', '''    /* Lookup render device. */
+    for (i = VMW_RENDER_DEVICE_MINOR_START; i <= VMW_RENDER_DEVICE_MINOR_END; i++)
+    {
+        hDevice = vbDrmTryDevice("/dev/dri/renderD%u", i);
+        if (hDevice != NIL_RTFILE)
+            return hDevice;
+    }''', '''    /* T1OS routes display layout through primary KMS nodes card0..card63. */
+    for (i = 0; i < VMW_CONTROL_DEVICE_MINOR_START; i++)
+    {
+        hDevice = vbDrmTryDevice("/the one/drivers/nodes/dri/card%u", i);
+        if (hDevice != NIL_RTFILE)
+            return hDevice;
+    }''')
+replace('src/VBox/Additions/x11/VBoxClient/display-drm.cpp', '''        if (RT_SUCCESS(rc))
+        {
+            rc = vbDrmResizeSuppress(aDisplaysIn, cDisplaysIn);
+            if (RT_FAILURE(rc))
+                VBClLogError("Failed to push display change as requested by host, rc=%Rrc\\n", rc);
+        }''', '''        if (RT_SUCCESS(rc))
+        {
+            /* The unacknowledged first query can return VirtualBox's stale
+             * headless state with monitor zero disabled.  It is not a resize
+             * request and must not poison the layout cache; the next enabled
+             * host event is delivered normally and acknowledged. */
+            if (   cDisplaysIn > 0
+                && (aDisplaysIn[0].fDisplayFlags & VMMDEV_DISPLAY_DISABLED))
+                VBClLogInfo("initial host display is pending; waiting for enabled monitor zero\\n");
+            else
+            {
+                rc = vbDrmResizeSuppress(aDisplaysIn, cDisplaysIn);
+                if (RT_FAILURE(rc))
+                    VBClLogError("Failed to push display change as requested by host, rc=%Rrc\\n", rc);
+            }
+        }''')
 replace('src/VBox/GuestHost/SharedClipboard/clipboard-transfers-http.cpp', '#include <VBox/GuestHost/SharedClipboard-x11.h>\n', '')
 replace('src/VBox/Additions/x11/VBoxClient/display-drm.cpp', 'static const char *g_pszPidFile = VBGLR3DRMPIDFILE;', 'static const char *g_pszPidFile = "/.ephemeral/virtualbox/VBoxDRMClient.pid";')
 replace('src/VBox/Additions/x11/VBoxClient/display-drm.cpp', 'vbDrmSetIpcServerAccessPermissions(hIpcServer, VbglR3DrmRestrictedIpcAccessIsNeeded());', 'vbDrmSetIpcServerAccessPermissions(hIpcServer, true);')
@@ -194,24 +230,6 @@ if rejected_device not in display_text:
     raise SystemExit('could not add VirtualBox DRM probe diagnostics')
 display_text = display_text.replace(rejected_device, diagnostic_device, 1)
 
-no_device = '''    VBClLogError("unable to find DRM device\\n");
-
-    return hDevice;'''
-primary_fallback = '''    /* T1OS runs this root-owned service without a conventional device tree.
-     * Fall back to primary nodes when a usable render node is unavailable. */
-    for (i = 0; i < VMW_CONTROL_DEVICE_MINOR_START; i++)
-    {
-        hDevice = vbDrmTryDevice("/the one/drivers/nodes/dri/card%u", i);
-        if (hDevice != NIL_RTFILE)
-            return hDevice;
-    }
-
-    VBClLogError("unable to find DRM device\\n");
-
-    return hDevice;'''
-if no_device not in display_text:
-    raise SystemExit('could not add the T1OS primary DRM node fallback')
-display_text = display_text.replace(no_device, primary_fallback, 1)
 display_path.write_text(display_text, encoding='utf-8')
 
 replace('src/VBox/Runtime/r3/posix/localipc-posix.cpp', '#define RTLOCALIPC_POSIX_NAME_PREFIX    "/tmp/.iprt-localipc-"', '#define RTLOCALIPC_POSIX_NAME_PREFIX    "/.ephemeral/virtualbox/.iprt-localipc-"')

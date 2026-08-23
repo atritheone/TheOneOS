@@ -4957,11 +4957,11 @@ def enginesupervisor(
             f"video_device="
             f"{acceleration.get('device') if acceleration else graphicsrendernode if presentationbridge else 'unavailable'} "
             f"media_decoder="
-            f"{servicedecoder.get('feature') if servicedecoder else 'unavailable'} "
+            f"{servicedecoder.get('feature') if servicedecoder else acceleration.get('backend', 'unavailable') if acceleration else 'unavailable'} "
             f"media_service_pid="
-            f"{servicedecoder.get('service_pid') if servicedecoder else 'unavailable'} "
+            f"{servicedecoder.get('service_pid') if servicedecoder else 'not-required' if acceleration else 'unavailable'} "
             f"media_channel="
-            f"{'browser-brokered' if servicedecoder else 'none'}"
+            f"{'browser-brokered' if servicedecoder else 'direct-vaapi' if acceleration else 'none'}"
         )
 
         gpu_contract_failed = bool(

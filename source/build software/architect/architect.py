@@ -1089,7 +1089,14 @@ def handleserviceclient(channel, peer):
 
 def serve():
 
-    authbroker.ensure_role_line(MASTERFILE)
+    # A production image intentionally has no master account.  Architect must
+    # still publish its service before Startup creates master.txt.  Do not
+    # create or guess credentials here; the first authenticated role request
+    # will validate the file Startup created.
+    try:
+        authbroker.ensure_role_line(MASTERFILE)
+    except FileNotFoundError:
+        pass
     preparesocketdirectory(ARCHITECTSOCKET)
     if os.path.lexists(ARCHITECTSOCKET):
         state = os.lstat(ARCHITECTSOCKET)

@@ -498,9 +498,23 @@ if (
     ) -or
     -not $processReadBody.Contains('own_process &&') -or
     -not $processReadBody.Contains('!strcmp(leaf, "/maps")') -or
+    -not $processReadBody.Contains('!strcmp(relative, "filesystems")') -or
+    -not $processReadBody.Contains('!strcmp(relative, "sys/kernel/cap_last_cap")') -or
+    -not $processReadBody.Contains('!strcmp(leaf, "/task")') -or
     -not $processReadBody.Contains('if (!t1os_process_reader_domain())')
     ) {
     throw 'The process discovery ACL does not expose public GPU/system data and self inspection while retaining cross-process isolation.'
+}
+
+if (
+    -not $kernelPolicyText.Contains(
+        '"/the one/drivers/settings/desktop compatibility.json"'
+    ) -or
+    -not $kernelPolicyText.Contains(
+        '(command == TCGETS || command == TIOCGWINSZ)'
+    )
+) {
+    throw 'The immutable compatibility ABI or harmless inherited-terminal query policy is missing.'
 }
 
 $committedCredsStart = $kernelPolicyText.IndexOf(

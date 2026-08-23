@@ -40,6 +40,7 @@
 #include <linux/ptrace.h>
 #include <linux/user_namespace.h>
 #include <uapi/linux/lsm.h>
+#include <asm/ioctls.h>
 
 MODULE_LICENSE("GPL");
 MODULE_AUTHOR("slayer");
@@ -1383,6 +1384,8 @@ static bool t1os_process_read_allowed(const char *path)
 	    !strcmp(relative, "cpuinfo") ||
 	    !strcmp(relative, "cmdline") || !strcmp(relative, "uptime") ||
 	    !strcmp(relative, "loadavg") || !strcmp(relative, "mounts") ||
+	    !strcmp(relative, "filesystems") ||
+	    !strcmp(relative, "sys/kernel/cap_last_cap") ||
 	    !strcmp(relative, "sys/kernel/random/boot_id") ||
 	    !strcmp(relative, "sys/fs/inotify/max_user_watches"))
 		return true;
@@ -1450,6 +1453,12 @@ static bool t1os_process_read_allowed(const char *path)
 		       t1os_is_operationsserver_process();
 	if (!strcmp(leaf, "/maps") || !strcmp(leaf, "/environ"))
 		return t1os_domain_is(T1OS_DOMAIN_CHROMIUM);
+	/* Chromium's thread-pool runtime checks whether a process exposes a task
+	 * directory before selecting a worker strategy.  It needs no task files,
+	 * thread registers or cross-process memory, so expose this directory only
+	 * to the already measured Chromium domain. */
+	if (!strcmp(leaf, "/task"))
+		return t1os_domain_is(T1OS_DOMAIN_CHROMIUM);
 	if (!strncmp(leaf, "/fdinfo/", 8))
 		return t1os_is_goddess_process();
 	return false;
@@ -1465,6 +1474,11 @@ static bool t1os_special_read_allowed(const char *path)
 {
 	if (!strcmp(path, T1OS_MASTER_FILE) &&
 	    t1os_kernel_firmware_worker())
+		return true;
+	/* Immutable hardware compatibility data is part of the public application
+	 * ABI.  It contains no credentials or device-control handles. */
+	if (!strcmp(path,
+		    "/the one/drivers/settings/desktop compatibility.json"))
 		return true;
 	if (t1os_confidential_read_path(path))
 		return t1os_confidential_read_allowed(path);
@@ -2363,6 +2377,15 @@ static int t1os_file_ioctl(struct file *file, unsigned int command,
 	ret = t1os_file_path(file, buffer, &path);
 	if (ret)
 		goto out;
+	/* Python and libc make read-only terminal capability queries against the
+	 * inherited serial descriptor.  Permit only those two non-mutating ioctls;
+	 * tty configuration, writes and all unrelated commands retain the exact
+	 * GODDESS-only serial policy below. */
+	if (!strcmp(path, "/the one/drivers/nodes/ttyS0") &&
+	    (command == TCGETS || command == TIOCGWINSZ)) {
+		ret = 0;
+		goto out;
+	}
 	/* RTC descriptors are terminal here: opening an exact RTC alias never
 	 * implies authority for an unrelated RTC ioctl, including through an
 	 * SCM_RIGHTS transfer. */
