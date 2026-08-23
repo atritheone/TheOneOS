@@ -687,14 +687,33 @@ def delete_service_secret(service, *, directory=SERVICE_SECRET_DIRECTORY):
         os.close(descriptor)
 
 
-def atomic_write_credentials(path, username, stored_hash):
+def _role_from_master_bytes(data):
+    try:
+        lines = data.decode("utf-8", errors="strict").splitlines()
+    except UnicodeError:
+        return "master"
+    if len(lines) >= 2 and lines[1] in ("master", "architect"):
+        return lines[1]
+    return "master"
+
+
+def atomic_write_credentials(path, username, stored_hash, role=None):
     username = canonicalize_username(username)
     if not validate_stored_hash(stored_hash):
         raise ValueError("invalid credential representation")
+    if role is not None and role not in ("master", "architect"):
+        raise ValueError("invalid system role")
     parent, name = os.path.split(os.path.abspath(path))
     directory = _open_secure_directory(parent, create=True, final_mode=0o700)
     try:
-        payload = f"{username}:{stored_hash}\n".encode("utf-8")
+        if role is None:
+            try:
+                existing, _ = _read_regular_at(
+                    directory, name, maximum=MAX_CREDENTIAL_BYTES)
+                role = _role_from_master_bytes(existing)
+            except OSError:
+                role = "master"
+        payload = f"{username}:{stored_hash}\n{role}\n".encode("utf-8")
         _atomic_write_at(directory, name, payload, mode=0o600)
     finally:
         os.close(directory)
@@ -717,6 +736,44 @@ def read_credentials(path):
     if not validate_stored_hash(stored):
         raise AuthenticationError("unsupported credential representation")
     return username, stored
+
+
+def read_role(path):
+    parent, name = os.path.split(os.path.abspath(path))
+    directory = _open_secure_directory(parent)
+    try:
+        data, _ = _read_regular_at(directory, name, maximum=MAX_CREDENTIAL_BYTES)
+    finally:
+        os.close(directory)
+    return _role_from_master_bytes(data)
+
+
+def ensure_role_line(path):
+    """Migrate a legacy one-line credential file to the role-aware format."""
+
+    parent, name = os.path.split(os.path.abspath(path))
+    directory = _open_secure_directory(parent)
+    try:
+        data, _ = _read_regular_at(directory, name, maximum=MAX_CREDENTIAL_BYTES)
+    finally:
+        os.close(directory)
+    try:
+        lines = data.decode("utf-8", errors="strict").splitlines()
+    except UnicodeError as error:
+        raise AuthenticationError("malformed credential file") from error
+    if len(lines) >= 2 and lines[1] in ("master", "architect"):
+        return lines[1]
+    username, stored = read_credentials(path)
+    atomic_write_credentials(path, username, stored, role="master")
+    return "master"
+
+
+def atomic_write_role(path, role):
+    if role not in ("master", "architect"):
+        raise ValueError("invalid system role")
+    username, stored = read_credentials(path)
+    atomic_write_credentials(path, username, stored, role=role)
+    return role
 
 
 def _ensure_tree_at(base, parts, *, mode=0o700, owner_uid=None, owner_gid=None):

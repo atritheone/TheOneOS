@@ -266,11 +266,8 @@ int main(int argc, char **argv)
 	}
 	credentials[credential_length] = '\0';
 	newline = strchr(credentials, '\n');
-	if (newline) {
-		if (newline[1] != '\0')
-			goto out;
+	if (newline)
 		*newline = '\0';
-	}
 	separator = strchr(credentials, ':');
 	if (!separator)
 		goto out;

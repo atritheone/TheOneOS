@@ -1344,6 +1344,12 @@ prepare_terminfo_runtime() {
         rescue 'I could not assign the network exchange runtime.'
     "$busybox" chmod 01733 "$ephemeral/network" || \
         rescue 'I could not protect the network exchange runtime.'
+    "$busybox" mkdir -m 02710 "$ephemeral/architect" || \
+        rescue 'I could not prepare the Architect service runtime.'
+    "$busybox" chown 0:1000 "$ephemeral/architect" || \
+        rescue 'I could not assign the Architect service runtime.'
+    "$busybox" chmod 02710 "$ephemeral/architect" || \
+        rescue 'I could not protect the Architect service runtime.'
     "$busybox" mkdir -m 02710 "$ephemeral/audio" || \
         rescue 'I could not prepare the private audio service runtime.'
     "$busybox" chown 0:1000 "$ephemeral/audio" || \

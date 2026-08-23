@@ -24,6 +24,7 @@ import stat
 import sys
 import tempfile
 import unittest
+from unittest import mock
 
 
 if os.name != "posix":
@@ -116,10 +117,42 @@ class BrokerTests(unittest.TestCase):
             self.assertTrue(result.migrated)
             _, migrated = broker.read_credentials(master)
             self.assertTrue(migrated.startswith("t1auth$v=1$"))
+            self.assertEqual(broker.read_role(master), "master")
             self.assertEqual(stat.S_IMODE(os.stat(master).st_mode), 0o600)
             self.assertEqual(
                 stat.S_IMODE(os.stat(os.path.dirname(master)).st_mode), 0o700
             )
+
+    @unittest.skipUnless(os.name == "posix", "role-file test requires POSIX")
+    def test_role_is_second_master_line_and_survives_credential_updates(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            master = os.path.join(temporary, "master", "master.txt")
+            first = broker.hash_password(self.password)
+            broker.atomic_write_credentials(master, "Alice", first)
+            self.assertEqual(
+                Path(master).read_text(encoding="utf-8").splitlines()[1],
+                "master",
+            )
+            broker.atomic_write_role(master, "architect")
+            self.assertEqual(broker.read_role(master), "architect")
+            second = broker.hash_password("replacement password")
+            broker.atomic_write_credentials(master, "Alice", second)
+            lines = Path(master).read_text(encoding="utf-8").splitlines()
+            self.assertEqual(lines[1], "architect")
+            self.assertTrue(broker.verify_password("replacement password", lines[0].split(":", 1)[1]))
+
+    @unittest.skipUnless(os.name == "posix", "role-file test requires POSIX")
+    def test_legacy_master_file_gains_a_master_role_line(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            master = os.path.join(temporary, "master", "master.txt")
+            stored = broker.hash_password(self.password)
+            os.makedirs(os.path.dirname(master), mode=0o700)
+            Path(master).write_text(
+                f"Alice:{stored}\n", encoding="utf-8")
+            os.chmod(master, 0o600)
+            self.assertEqual(broker.ensure_role_line(master), "master")
+            lines = Path(master).read_text(encoding="utf-8").splitlines()
+            self.assertEqual(lines, [f"Alice:{stored}", "master"])
 
     def test_safe_username_canonicalization(self):
         self.assertEqual(broker.canonicalize_username("  Alice-1  "), "Alice-1")
@@ -323,13 +356,134 @@ class BrokerTests(unittest.TestCase):
 
 @unittest.skipUnless(os.name == "posix", "Architect integration test requires POSIX")
 class ArchitectTests(unittest.TestCase):
-    def test_mutable_role_cannot_bypass_protected_paths(self):
+    def test_brick_modal_consumes_a_complete_text_event(self):
+        architect = load_module("t1os_architect_modal_test", ARCHITECT_PATH)
+
+        class Host:
+            MAXINPUT = 512
+            BLINKINTERVAL = 0.5
+            INPUTBUF = ""
+            CURSORPOS = 0
+
+            def __init__(self):
+                self.modal = 0
+                self.events = iter((["yes", "\n"],))
+
+            def guiprint(self, *args, **kwargs):
+                del args, kwargs
+
+            def pollchars(self, timeout_ms=0):
+                del timeout_ms
+                return next(self.events, [])
+
+            def drawcontent(self, cursor):
+                del cursor
+
+            def presentbrick(self):
+                return None
+
+            def enterinputmodal(self):
+                self.modal += 1
+
+            def exitinputmodal(self):
+                self.modal -= 1
+
+        host = Host()
+        self.assertEqual(architect.guiline("> continue ", host=host), "yes")
+        self.assertEqual(host.modal, 0)
+
+    def test_role_switching_and_protected_path_policy(self):
         architect = load_module("t1os_architect_test", ARCHITECT_PATH)
-        architect.currentrole = "architect"
+        architect.currentrole = "master"
         self.assertEqual(architect.loadrole(), "master")
         self.assertFalse(architect.check("/the one/build/anything"))
-        self.assertFalse(architect.changeroleprocess("architect", "unused"))
-        self.assertTrue(architect.saverole("master"))
+
+        with mock.patch.object(
+            architect, "requestrolechange",
+            return_value={"status": "ok", "role": "architect"},
+        ) as rolechange:
+            self.assertTrue(architect.changeroleprocess(
+                "architect", "correct horse battery staple"))
+            rolechange.assert_called_once_with(
+                "architect", "correct horse battery staple", timeout=8.0)
+
+        architect.currentrole = "architect"
+        self.assertEqual(architect.loadrole(), "architect")
+        self.assertTrue(architect.check("/the one/build/anything"))
+
+        with mock.patch.object(
+            architect, "requestrolechange",
+            return_value={"status": "ok", "role": "master"},
+        ) as rolechange:
+            self.assertTrue(architect.saverole(
+                "master", "correct horse battery staple"))
+            rolechange.assert_called_once_with(
+                "master", "correct horse battery staple", timeout=8.0)
+
+    def test_architect_role_boundary_authenticates_entry_and_allows_revert(self):
+        server = load_module("t1os_architect_service_test", ARCHITECT_PATH)
+        peer = {
+            "pid": 12, "uid": 1000, "gid": 1000,
+            "started": 24, "domain": "brick",
+        }
+        accepted = server.authbroker.AuthenticationResult(
+            True, username="Alice", migrated=True)
+        rejected = server.authbroker.AuthenticationResult(
+            False, retry_after=2.0, error="invalid-credential")
+
+        with mock.patch.object(
+            server.authbroker, "authenticate_master", return_value=accepted,
+        ) as authenticate, mock.patch.object(
+            server.authbroker, "atomic_write_role",
+        ) as writerole:
+            result = server.handlerolerequest({
+                "format": 1, "action": "change role",
+                "target": "architect",
+                "password": "correct horse battery staple",
+            }, peer)
+            self.assertEqual(result["status"], "ok")
+            self.assertEqual(result["role"], "architect")
+            authenticate.assert_called_once()
+            writerole.assert_called_once_with(server.MASTERFILE, "architect")
+
+        with mock.patch.object(
+            server.authbroker, "authenticate_master", return_value=rejected,
+        ), mock.patch.object(
+            server.authbroker, "atomic_write_role",
+        ) as writerole:
+            result = server.handlerolerequest({
+                "format": 1, "action": "change role",
+                "target": "architect",
+                "password": "incorrect password",
+            }, peer)
+            self.assertEqual(result["status"], "error")
+            self.assertEqual(result["retry_after"], 2.0)
+            writerole.assert_not_called()
+
+        with mock.patch.object(
+            server.authbroker, "authenticate_master", return_value=accepted,
+        ) as authenticate, mock.patch.object(
+            server.authbroker, "atomic_write_role",
+        ) as writerole:
+            result = server.handlerolerequest({
+                "format": 1, "action": "change role",
+                "target": "master",
+                "password": "correct horse battery staple",
+            }, peer)
+            self.assertEqual(result["status"], "ok")
+            self.assertEqual(result["role"], "master")
+            authenticate.assert_called_once()
+            writerole.assert_called_once_with(server.MASTERFILE, "master")
+
+    def test_architect_reads_the_t1os_process_domain_attribute(self):
+        server = load_module("t1os_architect_process_domain_test", ARCHITECT_PATH)
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            domain = root / "42" / "attr" / "t1os"
+            domain.mkdir(parents=True)
+            (domain / "current").write_text("t1os:brick\n", encoding="ascii")
+            with mock.patch.object(server, "PROCESSROOT", str(root)):
+                self.assertEqual(server.processdomain(42), "brick")
 
 
 class SourcePolicyTests(unittest.TestCase):
@@ -349,6 +503,33 @@ class SourcePolicyTests(unittest.TestCase):
         self.assertIn("t1os.developer=1) developer_request=1", init)
         self.assertIn("[ -f /t1os-developer-policy ]", init)
         self.assertIn("= enabled ]; then", init)
+        kernel = (PROJECT_ROOT / "source" / "entry" / "kernel" /
+                  "t1os_lsm.c").read_text(encoding="utf-8")
+        self.assertIn("T1OS_PR_GET_ARCHITECT", kernel)
+        self.assertIn("T1OS_ROLE_REFRESH_MILLISECONDS 500", kernel)
+        self.assertIn("T1OS_MASTER_FILE \"/the one/master/master.txt\"", kernel)
+        self.assertIn("t1os_refresh_architect_role", kernel)
+        self.assertIn("t1os_is_master_atomic_path", kernel)
+        self.assertIn('static const char deleted[] = " (deleted)";', kernel)
+        operations = (BUILD_ROOT / "operations" /
+                      "operationsserver.py").read_text(encoding="utf-8")
+        self.assertNotIn("ARCHITECT_ROLE_CHANGE", operations)
+        self.assertNotIn("handlearchitectrole", operations)
+        architect = ARCHITECT_PATH.read_text(encoding="utf-8")
+        self.assertIn("def handlerolerequest(request, peer):", architect)
+        self.assertIn("authbroker.atomic_write_role(MASTERFILE, target)", architect)
+        self.assertIn("os.path.join('t1os', 'current')", architect)
+        self.assertIn("oldmask = os.umask(0o117)", architect)
+        self.assertNotIn("os.fchown(directoryfd, 0, 1000)", architect)
+        goddess = (BUILD_ROOT / "GODDESS" / "GODDESS.py").read_text(
+            encoding="utf-8")
+        self.assertIn("('architect', ARCHITECTSCRIPT, 'behind')", goddess)
+        brick = (BUILD_ROOT / "brick" / "brick.py").read_text(encoding="utf-8")
+        self.assertIn("return arch.architect(args, host=sys.modules[__name__])", brick)
+        settings = (BUILD_ROOT / "settings" /
+                    "settings.py").read_text(encoding="utf-8")
+        self.assertIn("'master_role_change'", settings)
+        self.assertIn("'change role'", settings)
         disk_user = DISK_USER_PATH.read_text(encoding="utf-8")
         self.assertIn("provision-user", disk_user)
         self.assertIn("$password.Length -lt 4", disk_user)

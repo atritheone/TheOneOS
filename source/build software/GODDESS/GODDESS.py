@@ -1502,6 +1502,7 @@ WINDOWSERVERSCRIPT = '/the one/build/windows/windowserver.py'
 AUDIOSERVERSCRIPT = '/the one/build/audio/audioserver.py'
 EXPANSESCRIPT = '/the one/build/expanse/expanse.py'
 OPERATIONSSERVERSCRIPT = '/the one/build/operations/operationsserver.py'
+ARCHITECTSCRIPT = '/the one/build/architect/architect.py'
 PYTHONSCRIPT = '/the one/build/python/python.py'
 DRIVERSERVERSCRIPT = '/the one/build/drivers/driverserver.py'
 DRIVERMODULEROOT = '/the one/drivers/modules'
@@ -1589,6 +1590,7 @@ LOGPATHS = {
     'network': '/the one/logs/network.py.log',
     'expanse': '/the one/logs/expanse.py.log',
     'operations server': '/the one/logs/operationsserver.py.log',
+    'architect': '/the one/logs/architect.py.log',
     'driver server': '/the one/logs/driverserver.py.log',
     'media': MEDIADECODELOG,
     'boot animation': '/the one/logs/boot animation.py.log',
@@ -2468,6 +2470,7 @@ EARLYSYSTEMOPS = (
     if DRIVERSERVERENABLED else []
 )
 PRESTARTOPS = [
+    ('architect', ARCHITECTSCRIPT, 'behind'),
     ('network', NETWORKSCRIPT, 'behind'),
     ('python', PYTHONSCRIPT, 'behind'),
     ('input server', INPUTSERVERSCRIPT, 'behind'),
@@ -2485,6 +2488,7 @@ if os.path.isfile(GUESTADDITIONSSCRIPT) and os.path.exists('/the one/drivers/nod
     PRESTARTOPS.insert(0, ('virtualbox', GUESTADDITIONSSCRIPT, 'behind'))
 
 SERVICESECURITYPROFILES = {
+    'architect': 'architect',
     'media': 'video',
     'driver server': 'driver',
     'network': 'network',
@@ -5801,6 +5805,17 @@ def birth(ops):
 
             environment = None
             graphicsbackend = None
+            command = [script]
+            launchpath = script
+
+            if name == 'architect':
+                # Architect is ordinary read-only Python source. Bind its
+                # privileged service domain to the immutable interpreter, then
+                # let that measured process load Architect as data.
+                command = [
+                    T1OS_PYTHON_EXECUTABLE, '-B', script, '--service',
+                ]
+                launchpath = T1OS_PYTHON_EXECUTABLE
 
             if name == 'window server':
                 if (
@@ -5840,8 +5855,8 @@ def birth(ops):
                 })
 
             proc = popenisolated(
-                [script],
-                softwarepath=script,
+                command,
+                softwarepath=launchpath,
                 logpath=logpath,
                 security_profile=SERVICESECURITYPROFILES.get(name),
                 preexec_fn=(dropdesktopidentity if name == 'expanse' else None),
@@ -5876,6 +5891,8 @@ def birth(ops):
             'proc': proc,
             'role': role,
             'environment': environment,
+            'command': command,
+            'launch_path': launchpath,
             'started_at': time.monotonic(),
             'operational_failures': 0,
             'operational_failure_window': 0.0,
@@ -6959,7 +6976,7 @@ def supervise():
 
                     newproc = popenisolated(
                         command,
-                        softwarepath=script,
+                        softwarepath=info.get('launch_path', script),
                         logpath=logpath,
                         security_profile=SERVICESECURITYPROFILES.get(name),
                         preexec_fn=(dropdesktopidentity if name == 'expanse' else None),

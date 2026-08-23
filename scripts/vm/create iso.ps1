@@ -82,6 +82,10 @@ if ($LASTEXITCODE -ne 0 -or -not $wslTemporaryIsoOutput) {
     throw 'could not translate the temporary ISO path for WSL.'
 }
 $wslTemporaryIsoPath = ([string]($wslTemporaryIsoOutput | Select-Object -First 1)).Trim()
+$wslInitramfsStagePath = '/var/tmp/t1os-software-initramfs-{0}' -f [guid]::NewGuid().ToString('N')
+if ($wslInitramfsStagePath -notmatch '^/var/tmp/t1os-software-initramfs-[0-9a-f]{32}$') {
+    throw 'could not create a safe temporary initramfs staging path.'
+}
 
 function Invoke-LoggedWSL {
     param(
@@ -99,19 +103,26 @@ function Invoke-LoggedWSL {
 try {
     $dependencyExitCode = Invoke-LoggedWSL -Command (
         "command -v bash >/dev/null && command -v gzip >/dev/null && " +
+        "command -v cpio >/dev/null && command -v cp >/dev/null && " +
         "command -v grub-mkrescue >/dev/null && test -x '$wslEnvPath/initramfs/bin/busybox'"
     )
     if ($dependencyExitCode -ne 0) {
-        throw 'WSL is missing bash, gzip, grub-mkrescue, or the staged initramfs BusyBox executable.'
+        throw 'WSL is missing bash, gzip, cpio, cp, grub-mkrescue, or the staged initramfs BusyBox executable.'
     }
 
     Copy-Item -LiteralPath $initSource -Destination $initTarget -Force
     $filesystemUuid = Set-T1OSBootRootIdentity -ImagePath $rawImagePath -GrubConfigPath $grubConfigPath
 
     $initramfsExitCode = Invoke-LoggedWSL -Command (
-        "set -o pipefail && cd '$wslEnvPath/initramfs' && " +
-        "find . -print0 | ./bin/busybox cpio -0 -H newc -o | gzip -9 > ../initramfs.cpio.gz && " +
-        "test -s ../initramfs.cpio.gz && cp ../initramfs.cpio.gz ../iso/boot/initramfs"
+        "set -o pipefail && mkdir -m 0700 '$wslInitramfsStagePath' && " +
+        "cp -a '$wslEnvPath/initramfs/.' '$wslInitramfsStagePath/' && " +
+        "cd '$wslInitramfsStagePath' && " +
+        "rm -f bin/sh bin/mount bin/switch_root && " +
+        "cp bin/busybox bin/sh && cp bin/busybox bin/mount && cp bin/busybox bin/switch_root && " +
+        "find . -print0 | cpio --null --format=newc --create --owner=0:0 --renumber-inodes | " +
+        "gzip -9 > '$wslEnvPath/initramfs.cpio.gz' && " +
+        "test -s '$wslEnvPath/initramfs.cpio.gz' && " +
+        "cp '$wslEnvPath/initramfs.cpio.gz' '$wslEnvPath/iso/boot/initramfs'"
     )
     if ($initramfsExitCode -ne 0) {
         throw 'initramfs build failed; see bootiso_debug.log for details.'
@@ -144,6 +155,10 @@ catch {
     exit 1
 }
 finally {
+    if ($null -ne $wslInitramfsStagePath -and
+        $wslInitramfsStagePath -match '^/var/tmp/t1os-software-initramfs-[0-9a-f]{32}$') {
+        & wsl.exe --user root --exec rm -rf -- $wslInitramfsStagePath 2>$null
+    }
     if ($null -ne $temporaryIsoPath -and (Test-Path -LiteralPath $temporaryIsoPath)) {
         Remove-Item -LiteralPath $temporaryIsoPath -Force -ErrorAction SilentlyContinue
     }

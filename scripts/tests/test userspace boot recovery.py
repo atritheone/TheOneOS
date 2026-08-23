@@ -88,6 +88,9 @@ def main():
         'chown 0:1000 "$ephemeral/volumes"',
         'chmod 0750 "$ephemeral/volumes"',
         'mkdir -m 01733 "$ephemeral/network"',
+        'mkdir -m 02710 "$ephemeral/architect"',
+        'chown 0:1000 "$ephemeral/architect"',
+        'chmod 02710 "$ephemeral/architect"',
     )
     require(
         software_init,
@@ -99,6 +102,9 @@ def main():
         'chown 0:1000 "/mnt/.ephemeral/volumes"',
         'chmod 0750 "/mnt/.ephemeral/volumes"',
         'mkdir -m 01733 "/mnt/.ephemeral/network"',
+        'mkdir -m 02710 "/mnt/.ephemeral/architect"',
+        'chown 0:1000 "/mnt/.ephemeral/architect"',
+        'chmod 02710 "/mnt/.ephemeral/architect"',
     )
 
     goddess = source('source/build software/GODDESS/GODDESS.py')

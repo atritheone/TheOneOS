@@ -69,7 +69,8 @@ representations = {
 }
 for name, representation in representations.items():
     path = work / f'{name}.txt'
-    path.write_text(f'Architect:{representation}\n', encoding='utf-8')
+    path.write_text(
+        f'Architect:{representation}\narchitect\n', encoding='utf-8')
     path.chmod(0o600)
 legacy_parts = representations['legacy'].split('$')
 legacy_parts[2] = 'g' + legacy_parts[2][1:]

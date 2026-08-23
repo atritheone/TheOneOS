@@ -22,7 +22,12 @@ if __name__ == "__main__":
 
 import argparse
 import ast
+import codecs
+import os
 from pathlib import Path
+import secrets
+import stat
+import tempfile
 
 
 FILES = {
@@ -48,6 +53,37 @@ def function_source(tree, text, name):
 def require(text, *values):
     for value in values:
         assert value in text, f"missing security contract: {value}"
+
+
+def test_write_save_outside_home(tree):
+    """Exercise Write's real atomic writer in a non-home Linux directory."""
+
+    if os.name != "posix":
+        return
+    names = {
+        "encodingbom", "writefilesnapshotstream", "usersavepath",
+        "validateduserdirectory", "openusersaveparent",
+        "validateusersavetarget", "writeuserfilesnapshot",
+    }
+    selected = [
+        node for node in tree.body
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
+        and node.name in names
+    ]
+    assert {node.name for node in selected} == names
+    module = ast.Module(body=selected, type_ignores=[])
+    ast.fix_missing_locations(module)
+    namespace = {
+        "codecs": codecs, "os": os, "secrets": secrets, "stat": stat,
+    }
+    exec(compile(module, "<write-save-policy>", "exec"), namespace)
+    with tempfile.TemporaryDirectory(prefix="t1os-write-", dir="/tmp") as directory:
+        target = os.path.join(directory, "outside-home.txt")
+        saved = namespace["writeuserfilesnapshot"](
+            target, ["outside home", "allowed"], "utf-8", False, "\n")
+        assert saved == target
+        with open(target, "r", encoding="utf-8") as stream:
+            assert stream.read() == "outside home\nallowed"
 
 
 def main():
@@ -227,6 +263,33 @@ def main():
             f"Write still pre-denies an OS-readable path: {forbidden_read_root}")
     assert "'/the one/logs'" not in user_save_path, (
         "Write made the system log tier writable while admitting it for reading")
+    for retired_home_boundary in (
+        "os.path.commonpath", "active user home", "getusername()",
+        "f'/master/{username}'",
+    ):
+        assert retired_home_boundary not in user_save_path, (
+            "Write still confines saves to the user home: " +
+            retired_home_boundary)
+    save_document = function_source(
+        trees["write"], sources["write"], "savedocumenttofile")
+    require(save_document, "if not check(p):", "writeuserfilesnapshot(")
+    test_write_save_outside_home(trees["write"])
+    graphics_status = function_source(
+        trees["write"], sources["write"], "graphicsbuildstatusbar")
+    require(
+        graphics_status,
+        "if LAST_STATUS_MESSAGE == 'permission denied':",
+        "text = 'permission denied'",
+        "clearstatusifstale restores the filename after five seconds",
+    )
+    stale_status = function_source(
+        trees["write"], sources["write"], "clearstatusifstale")
+    require(
+        stale_status,
+        "timeout = 5",
+        "LAST_STATUS_MESSAGE = ''",
+        "redrawstatusbar()",
+    )
     read_payload = function_source(
         trees["write"], sources["write"], "readfilepayload")
     for forbidden_metadata_gate in (

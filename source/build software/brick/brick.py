@@ -11,6 +11,7 @@ brick is the shell of The One OS.
 import os
 import io
 import sys
+sys.dont_write_bytecode = True
 import ast
 import importlib.util
 import importlib.machinery
@@ -38,6 +39,8 @@ import struct
 import unicodedata
 import datetime
 import zoneinfo
+import traceback
+
 from pyroute2 import IPRoute
 from collections import deque
 try:
@@ -263,9 +266,14 @@ VIEWERPATH = '/the one/build/viewer/viewer.py'
 STOPKEY = '\x13'
 INVALIDPATH = '\0'
 
-# T1OS version
-with open('/the one/settings/t1osversion.txt') as f:
-    OSVERSION = f.read().strip()
+# T1OS version. Missing release metadata must not prevent the shell from
+# opening; production preparation still verifies and installs the canonical
+# value before an image is released.
+try:
+    with open('/the one/settings/t1osversion.txt', encoding='utf-8') as f:
+        OSVERSION = f.read().strip() or 'unknown'
+except OSError:
+    OSVERSION = 'unknown'
 
 # sockets
 WINDOWSOCKPATH = "/.ephemeral/windowserver/accept.sock"
@@ -4674,14 +4682,15 @@ def opensocket():
 
         s.connect(WINDOWSOCKPATH)
 
-        s.setblocking(True)
+        # Never let a partially responsive WindowServer leave Brick waiting
+        # forever during startup.
+        s.settimeout(5.0)
 
         return s
 
     except Exception as e:
 
-        print(formatlog('brick', f'window socket error {e}'))
-        return None
+        raise RuntimeError(f'window socket error {e}') from e
 
 
 def updatesocketevents(sock):
@@ -5243,6 +5252,9 @@ def initwindowmode():
         # open window server socket
         sock = opensocket()
 
+        if sock is None:
+            raise RuntimeError('window socket is unavailable')
+
         SOCK = sock
 
     except ConnectionRefusedError:
@@ -5434,44 +5446,58 @@ def initwindowmode():
 
     try:
 
-        # wait for WINDOW_CREATED
+        # Preserve bytes left after WELCOME and consume complete newline-delimited
+        # records.  In particular, do not discard an ERROR and block on a recv
+        # which can never complete.
         while True:
 
-            data = sock.recv(4096)
+            idx = buf.find(b"\n")
 
-            if not data:
+            if idx == -1:
+                data = sock.recv(4096)
 
-                guiprint(f'> window server closed during window create', colour=ERRORCOLOUR)
-                return
+                if not data:
+                    raise RuntimeError('window server closed during window create')
 
-            text = data.decode("utf-8", "ignore")
+                buf += data
+                continue
 
-            if "WINDOW_CREATED" in text:
+            raw = buf[:idx]
+            buf = buf[idx + 1:]
+            text = raw.decode("utf-8", "strict").strip()
 
-                msg = json.loads(text.strip())
+            if not text:
+                continue
 
-                bufpath = msg.get("buffer", None)
-                winid = msg.get("winid", None)
+            msg = json.loads(text)
+            operation = str(msg.get("op", ""))
 
-                break
+            if operation == "ERROR":
+                code = str(msg.get("code", "window error")).strip().lower()
+                detail = str(msg.get("detail", "request rejected")).strip().lower()
+                raise RuntimeError(f'window create failed — {code} — {detail}')
+
+            if operation != "WINDOW_CREATED":
+                continue
+
+            bufpath = msg.get("buffer", None)
+            winid = msg.get("winid", None)
+            break
 
     except json.JSONDecodeError:
 
         # bad json from window server
-        guiprint(f'> window server sent invalid json for window create', colour=ERRORCOLOUR)
-        return
+        raise RuntimeError('window server sent invalid json for window create')
 
     except TimeoutError:
 
         # create timeout
-        guiprint(f'> timed out waiting for window created', colour=ERRORCOLOUR)
-        return
+        raise RuntimeError('timed out waiting for window created')
 
     except Exception as e:
 
         # create receive error
-        guiprint(f'> error waiting for window created {e}', colour=ERRORCOLOUR)
-        return
+        raise RuntimeError(f'error waiting for window created — {e}') from e
 
 
     try:
@@ -13277,7 +13303,7 @@ def role(args=None):
     guiprint(f'> role {current}', colour=TEXTCOLOUR)
 
 
-def _retired_architectdir_legacy(args=None):
+def _legacy_architectdir_subprocess(args=None):
 
     try:
 
@@ -13484,14 +13510,8 @@ def _retired_architectdir_legacy(args=None):
 
 
 def architectdir(args=None):
-    guiprint(
-        '> global architect mode is retired; protected actions request one-time authorisation',
-        colour=TEXTCOLOUR)
-    return {
-        'ok': True,
-        'authorization': 'trusted software',
-        'message': 'protected actions request one-time authorisation.',
-    }
+
+    return arch.architect(args, host=sys.modules[__name__])
 
 
 def exitdir(args=None):
@@ -22742,7 +22762,6 @@ def main(startupfile=None, initialdirective=None):
 
     try:
 
-
         # load persisted Brick display preferences before window sizing
         loadbricksettings()
 
@@ -22758,6 +22777,9 @@ def main(startupfile=None, initialdirective=None):
 
         # initialise window server connection and backing buffer
         initwindowmode()
+
+        if SOCK is None or WINID is None or BUF is None:
+            raise RuntimeError('brick window startup did not complete')
 
         # initialise font subsystem
         initfont()
@@ -22869,6 +22891,8 @@ def main(startupfile=None, initialdirective=None):
     except Exception as e:
 
         # main loop errors
+        print(formatlog('brick', f'gui loop error {e}'), file=sys.stderr, flush=True)
+        traceback.print_exc(file=sys.stderr)
         guiprint(f'> gui loop error {e}', colour=ERRORCOLOUR)
 
     finally:

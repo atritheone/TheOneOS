@@ -32,6 +32,7 @@ from collections import OrderedDict
 sys.path.insert(0, '/the one/build')
 
 from GODDESS.GODDESS import formatlog
+from architect.architect import check
 from exchange.exchange import exset, exget
 from graphics.graphics import initbuffer, fillbufferfile, initttffont, drawtextttf, measuretext, clear, presentdirty, drawrect, setpixel, fillrect, fillrectfast, getdirty, resetdirty, measurelineadvances
 from graphics.graphics import managedstate, managedconfigure, manageddisable, managedmarkdamage, managedclear, managedtick, managedsubmit, managedresponse, uiscalefactor, displayuiscale
@@ -5165,15 +5166,23 @@ def graphicsbuildstatusbar(commands, clip):
 
     else:
 
-        parts = [str(FILE_NAME or 'untitled.txt')]
+        if LAST_STATUS_MESSAGE == 'permission denied':
 
-        if IS_DIRTY:
-            parts.append('(modified)')
+            # Permission denial temporarily owns the complete primary status
+            # line. clearstatusifstale restores the filename after five seconds.
+            text = 'permission denied'
 
-        if LAST_STATUS_MESSAGE:
-            parts.extend(('-', str(LAST_STATUS_MESSAGE)))
+        else:
 
-        text = ' '.join(parts)
+            parts = [str(FILE_NAME or 'untitled.txt')]
+
+            if IS_DIRTY:
+                parts.append('(modified)')
+
+            if LAST_STATUS_MESSAGE:
+                parts.extend(('-', str(LAST_STATUS_MESSAGE)))
+
+            text = ' '.join(parts)
 
     colour = STATUS_ERROR_COLOR if LAST_STATUS_MESSAGE == 'permission denied' else TEXT_COLOR
     texty = statusy + max(0, (statusheight - FONT_SIZE) // 2)
@@ -8863,7 +8872,7 @@ def writefilesnapshotstream(stream, lines, encoding, bom, newline):
 
 def usersavepath(raw):
 
-    """Return an absolute user-home save path and descriptor-walk parts."""
+    """Return an absolute save path and root-based descriptor-walk parts."""
 
     try:
         value = os.fspath(raw)
@@ -8876,20 +8885,11 @@ def usersavepath(raw):
     if not os.path.isabs(value):
         raise PermissionError('save path must be absolute')
 
-    username = getusername()
-    root = os.path.normpath(f'/master/{username}')
-    path = os.path.normpath(value)
-
-    try:
-        contained = os.path.commonpath((root, path)) == root
-    except ValueError:
-        contained = False
-
-    if not contained or path == root:
-        raise PermissionError('save path is outside the active user home')
-
-    relative = os.path.relpath(path, root)
-    parts = relative.split(os.sep)
+    root = os.path.abspath(os.sep)
+    path = os.path.abspath(os.path.normpath(value))
+    if path == root:
+        raise PermissionError('save path must name a file')
+    parts = path.removeprefix(root).split(os.sep)
 
     if (
         not parts or
@@ -8922,16 +8922,8 @@ def userreadpath(raw):
 def validateduserdirectory(fd):
 
     metadata = os.fstat(fd)
-    expecteduid = 1000
-
-    if os.geteuid() != expecteduid:
-        raise PermissionError('Write is not running as the desktop user')
-
-    if not stat.S_ISDIR(metadata.st_mode) or metadata.st_uid != expecteduid:
-        raise PermissionError('save directory is not owned by the desktop user')
-
-    if metadata.st_mode & (stat.S_IWGRP | stat.S_IWOTH):
-        raise PermissionError('save directory is writable by another identity')
+    if not stat.S_ISDIR(metadata.st_mode):
+        raise PermissionError('save parent is not a directory')
 
 
 def openusersaveparent(raw):
@@ -8962,7 +8954,7 @@ def openusersaveparent(raw):
         raise
 
 
-def validateusersavetarget(parentfd, name):
+def validateusersavetarget(parentfd, name, require_desktop_owner=False):
 
     try:
         metadata = os.stat(name, dir_fd=parentfd, follow_symlinks=False)
@@ -8972,16 +8964,16 @@ def validateusersavetarget(parentfd, name):
     if not stat.S_ISREG(metadata.st_mode):
         raise PermissionError('save target is not a regular file')
 
-    if metadata.st_uid != os.geteuid():
-        raise PermissionError('save target is owned by another identity')
-
-    if metadata.st_mode & (stat.S_IWGRP | stat.S_IWOTH):
-        raise PermissionError('save target is writable by another identity')
+    if require_desktop_owner:
+        if metadata.st_uid != 1000:
+            raise PermissionError('save target is owned by another identity')
+        if metadata.st_mode & (stat.S_IWGRP | stat.S_IWOTH):
+            raise PermissionError('save target is writable by another identity')
 
 
 def writeuserfilesnapshot(path, lines, encoding, bom, newline):
 
-    """Atomically save beneath the active user home without following links."""
+    """Atomically save an Architect- and LSM-approved path without links."""
 
     canonical, parentfd, name = openusersaveparent(path)
     temporary = f'.write-{os.getpid()}-{secrets.token_hex(16)}.tmp'
@@ -9012,8 +9004,7 @@ def writeuserfilesnapshot(path, lines, encoding, bom, newline):
                 os.close(descriptor)
 
         # Re-check immediately before the descriptor-relative replacement.  A
-        # changed target is still never followed, but must remain a regular,
-        # desktop-owned file.
+        # changed target is still never followed and must remain regular.
         validateusersavetarget(parentfd, name)
         os.replace(
             temporary,
@@ -9055,7 +9046,7 @@ def writeapplicationsettingssnapshot(payload):
             parentstate.st_mode & (stat.S_IWGRP | stat.S_IWOTH)
         ):
             raise PermissionError('unsafe Write settings directory')
-        validateusersavetarget(parentfd, name)
+        validateusersavetarget(parentfd, name, require_desktop_owner=True)
         descriptor = os.open(
             temporary,
             os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_CLOEXEC | os.O_NOFOLLOW,
@@ -9082,7 +9073,7 @@ def writeapplicationsettingssnapshot(payload):
         finally:
             os.close(descriptor)
 
-        validateusersavetarget(parentfd, name)
+        validateusersavetarget(parentfd, name, require_desktop_owner=True)
         os.replace(
             temporary,
             name,
@@ -9343,10 +9334,13 @@ def savedocumenttofile(path):
 
     try:
 
-        # Write is intentionally not a privileged file-mutation broker.  It
-        # can save only beneath the active desktop user's home; the actual
-        # write repeats this validation using a no-follow descriptor walk.
+        # Architect supplies the user-facing role policy and the kernel LSM plus
+        # DAC remain authoritative for the actual write.  Write adds only path,
+        # regular-file, and no-follow safety; it does not invent a home boundary.
         p, _root, _parts = usersavepath(path)
+        if not check(p):
+            setstatus('permission denied')
+            return False
 
         if APP_RUNNING:
             return startfileio(

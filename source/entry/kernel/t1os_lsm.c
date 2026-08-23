@@ -7,8 +7,10 @@
  * assigned by a trusted launcher using an open script descriptor and never by
  * inspecting userspace argv.
  *
- * Only specific immutable domains may write core paths.  There is no ambient
- * role-file or first-run bypass; bootstrap uses the same Startup ACL.
+ * Only specific immutable domains may write core paths while the user is in
+ * the Master role.  The measured Architect service may change the persistent
+ * system-wide role after it authenticates the user.  Bootstrap uses the same
+ * Startup ACL and cannot activate Architect.
  */
 
 #include <linux/init.h>
@@ -32,6 +34,7 @@
 #include <linux/uaccess.h>
 #include <linux/kernel_read_file.h>
 #include <linux/file.h>
+#include <linux/workqueue.h>
 #include <linux/cred.h>
 #include <linux/capability.h>
 #include <linux/ptrace.h>
@@ -79,6 +82,66 @@ static const char *forbidden_runtime_roots[] = {
  * while VFS directory locks are held and therefore must never perform a
  * nested pathname lookup to detect the real root. */
 static bool t1os_runtime_active;
+
+/* Architect is a deliberate system-wide user role.  The second line of
+ * master.txt is authoritative and is refreshed by a kernel worker every
+ * 500 ms; only the measured Architect service manages that line. */
+static bool t1os_architect_enabled;
+
+#define T1OS_MASTER_FILE "/the one/master/master.txt"
+#define T1OS_ROLE_REFRESH_MILLISECONDS 500
+#define T1OS_MASTER_FILE_MAXIMUM 4096
+
+static void t1os_refresh_architect_role(struct work_struct *work);
+static DECLARE_DELAYED_WORK(t1os_architect_role_work,
+			    t1os_refresh_architect_role);
+
+static bool t1os_architect_active(void)
+{
+	return READ_ONCE(t1os_architect_enabled);
+}
+
+static void t1os_refresh_architect_role(struct work_struct *work)
+{
+	struct file *file;
+	char *buffer;
+	char *role;
+	char *end;
+	loff_t position = 0;
+	ssize_t length;
+	bool architect = false;
+
+	(void)work;
+	buffer = kmalloc(T1OS_MASTER_FILE_MAXIMUM + 1, GFP_KERNEL);
+	if (!buffer) {
+		WRITE_ONCE(t1os_architect_enabled, false);
+		goto schedule;
+	}
+	file = filp_open(T1OS_MASTER_FILE, O_RDONLY | O_NOFOLLOW, 0);
+	if (IS_ERR(file))
+		goto update;
+	length = kernel_read(
+		file, buffer, T1OS_MASTER_FILE_MAXIMUM, &position);
+	filp_close(file, NULL);
+	if (length <= 0 || length > T1OS_MASTER_FILE_MAXIMUM)
+		goto update;
+	buffer[length] = '\0';
+	role = strchr(buffer, '\n');
+	if (!role)
+		goto update;
+	role++;
+	end = strpbrk(role, "\r\n");
+	if (end)
+		*end = '\0';
+	architect = !strcmp(role, "architect");
+update:
+	WRITE_ONCE(t1os_architect_enabled, architect);
+	kfree(buffer);
+schedule:
+	schedule_delayed_work(
+		&t1os_architect_role_work,
+		msecs_to_jiffies(T1OS_ROLE_REFRESH_MILLISECONDS));
+}
 
 
 enum t1os_domain {
@@ -149,6 +212,7 @@ static struct lsm_blob_sizes t1os_blob_sizes __ro_after_init = {
 };
 
 #define T1OS_PR_SET_DOMAIN       0x54510001
+#define T1OS_PR_GET_ARCHITECT    0x54510003
 #define LSM_ID_T1OS_LOCAL        114
 #define T1OS_RTC_RD_TIME          0x80247009U
 #define T1OS_RTC_SET_TIME         0x4024700aU
@@ -158,7 +222,6 @@ static struct lsm_blob_sizes t1os_blob_sizes __ro_after_init = {
 /* ------------------------------------------------------------------ */
 
 #define T1OS_STARTUP_SCRIPT          "/the one/build/startup/startup.py"
-#define T1OS_ARCHITECT_SCRIPT        "/the one/build/architect/architect.py"
 #define T1OS_GODDESS_SCRIPT          "/the one/build/GODDESS/GODDESS.py"
 #define T1OS_OPERATIONSSERVER_SCRIPT "/the one/build/operations/operationsserver.py"
 #define T1OS_OPERATIONS_SCRIPT       "/the one/build/operations/operations.py"
@@ -353,6 +416,11 @@ static bool t1os_is_operationsserver_process(void)
 	return t1os_domain_is(T1OS_DOMAIN_OPERATIONS);
 }
 
+static bool t1os_is_architect_process(void)
+{
+	return t1os_domain_is(T1OS_DOMAIN_ARCHITECT_HELPER);
+}
+
 static bool t1os_is_windowserver_process(void)
 {
 	return t1os_domain_is(T1OS_DOMAIN_WINDOW);
@@ -433,6 +501,12 @@ static bool t1os_is_bootanim_process(void)
 static bool t1os_check_path(const char *path)
 {
 	int i;
+
+	/* Architect bypasses the generic Master protected-path table.  Runtime
+	 * topology and daemon-owned special paths are checked separately and stay
+	 * protected in both roles. */
+	if (t1os_architect_active())
+		return true;
 
 	/* exact match blocked for master role */
 	for (i = 0; i < ARRAY_SIZE(prot_nonrec); i++) {
@@ -820,6 +894,25 @@ static bool t1os_is_efi_bootnext(const char *path)
 }
 
 
+static bool t1os_is_master_atomic_path(const char *path)
+{
+	static const char prefix[] = "/the one/master/.master.txt.";
+	static const char deleted[] = " (deleted)";
+	size_t length, deleted_length = sizeof(deleted) - 1;
+	size_t prefix_length = sizeof(prefix) - 1;
+
+	if (!path || strncmp(path, prefix, prefix_length))
+		return false;
+	length = strlen(path);
+	/* d_path() appends this kernel marker while rename/unlink evaluates the
+	 * disappearing source dentry. It is display state, not part of the name. */
+	if (length >= deleted_length &&
+	    !strcmp(path + length - deleted_length, deleted))
+		length -= deleted_length;
+	return length > prefix_length + 4 &&
+	       !strncmp(path + length - 4, ".new", 4);
+}
+
 /*
  * Return true if the CURRENT process is allowed to write this path,
  * according to your table.
@@ -900,13 +993,13 @@ static bool t1os_special_write_allowed(const char *path)
 	if (t1os_is_efi_bootnext(path))
 		return t1os_is_goddess_process();
 
-	/* The broker-owned credential directory itself is created and hardened only
-	 * by Startup. Operations may update its fixed credential record through an
-	 * already validated descriptor, but cannot mutate this directory object.
-	 * Children remain governed by the narrower rules below. */
+	/* Startup creates the credential directory.  The measured Architect service
+	 * needs directory write permission only so its descriptor-relative atomic
+	 * role-file replacement can create and rename a private temporary inode. */
 	if (!strcmp(path, "/the one/master") ||
 	    !strcmp(path, "/the one/master/"))
-		return t1os_is_startup_process();
+		return t1os_is_startup_process() ||
+		       t1os_is_architect_process();
 
 	/* The devpts instance is mode-restricted and contains only interactive
 	 * console endpoints. Brick opens the multiplexer; its executed children
@@ -923,10 +1016,20 @@ static bool t1os_special_write_allowed(const char *path)
 	if (!strcmp(path, "/the one/master/master.txt")) {
 		if (t1os_is_startup_process())
 			return true;
+		/* Operations retains credential updates, but no longer exposes or
+		 * implements system-role management. */
 		if (t1os_is_operationsserver_process())
+			return true;
+		if (t1os_is_architect_process())
 			return true;
 		return false;
 	}
+	/* broker._atomic_write_at uses this exact private filename family while
+	 * replacing master.txt. Architect receives no access to sibling secrets. */
+	if (t1os_is_master_atomic_path(path))
+		return t1os_is_architect_process() ||
+		       t1os_is_operationsserver_process() ||
+		       t1os_is_startup_process();
 
 	/* /the one/master/ and children → startup only (plus architect via role above) */
 	if (!strncmp(path, "/the one/master/", 16)) {
@@ -1136,6 +1239,17 @@ static bool t1os_confidential_read_allowed(const char *path)
 {
 	if (t1os_is_ephemeral_path(path))
 		return true;
+	if (!strcmp(path, T1OS_MASTER_FILE))
+		return t1os_is_goddess_process() ||
+		       t1os_is_startup_process() ||
+		       t1os_is_operationsserver_process() ||
+		       t1os_is_architect_process();
+	if (!strcmp(path, "/the one/master") ||
+	    !strcmp(path, "/the one/master/"))
+		return t1os_is_goddess_process() ||
+		       t1os_is_startup_process() ||
+		       t1os_is_operationsserver_process() ||
+		       t1os_is_architect_process();
 
 	if (!strcmp(path, "/master") || !strcmp(path, "/master/") ||
 	    !strncmp(path, "/master/", 8))
@@ -1189,6 +1303,7 @@ static bool t1os_process_reader_domain(void)
 	case T1OS_DOMAIN_GODDESS:
 	case T1OS_DOMAIN_STARTUP:
 	case T1OS_DOMAIN_OPERATIONS:
+	case T1OS_DOMAIN_ARCHITECT_HELPER:
 	case T1OS_DOMAIN_WINDOW:
 	case T1OS_DOMAIN_AUDIO:
 	case T1OS_DOMAIN_DRIVER:
@@ -1348,6 +1463,9 @@ static bool t1os_kernel_firmware_worker(void)
 
 static bool t1os_special_read_allowed(const char *path)
 {
+	if (!strcmp(path, T1OS_MASTER_FILE) &&
+	    t1os_kernel_firmware_worker())
+		return true;
 	if (t1os_confidential_read_path(path))
 		return t1os_confidential_read_allowed(path);
 
@@ -2351,6 +2469,8 @@ static bool t1os_packaged_application_path(const char *path)
 static bool t1os_service_launch(enum t1os_domain target, const char *path)
 {
 	switch (target) {
+	case T1OS_DOMAIN_ARCHITECT_HELPER:
+		return !strcmp(path, T1OS_PYTHON_BINARY);
 	case T1OS_DOMAIN_STARTUP:
 		return !strcmp(path, T1OS_STARTUP_SCRIPT);
 	case T1OS_DOMAIN_OPERATIONS:
@@ -2591,6 +2711,11 @@ static int t1os_task_prctl(int option, unsigned long arg2,
 	bool python_script;
 	int ret = -EACCES;
 
+	if (option == T1OS_PR_GET_ARCHITECT) {
+		if (arg2 || arg3 || arg4 || arg5)
+			return -EINVAL;
+		return t1os_architect_active() ? 1 : 0;
+	}
 	if (option != T1OS_PR_SET_DOMAIN)
 		return -ENOSYS;
 	if (arg5 || !t1os_domain_valid(arg2))
@@ -2603,8 +2728,7 @@ static int t1os_task_prctl(int option, unsigned long arg2,
 	t1os_clear_pending(security);
 	launcher = t1os_task_domain(current);
 	target = (enum t1os_domain)arg2;
-	if (target == T1OS_DOMAIN_ARCHITECT_HELPER ||
-	    target == T1OS_DOMAIN_MAINTENANCE ||
+	if (target == T1OS_DOMAIN_MAINTENANCE ||
 	    target == T1OS_DOMAIN_MODULE_LOADER)
 		return -EACCES;
 
@@ -3342,6 +3466,9 @@ static int __init t1os_lsm_init(void)
 	security_add_hooks(t1os_hooks,
 			   ARRAY_SIZE(t1os_hooks),
 			   &t1os_lsm_id);
+	schedule_delayed_work(
+		&t1os_architect_role_work,
+		msecs_to_jiffies(T1OS_ROLE_REFRESH_MILLISECONDS));
 	pr_info("T1OS LSM loaded: immutable process domains active\n");
 	return 0;
 }

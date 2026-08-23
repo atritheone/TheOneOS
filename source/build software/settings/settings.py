@@ -57,6 +57,8 @@ from operations.operations import (
     settings_recovery_authorize,
     settings_time_set,
 )
+from architect import architect as architectapi
+architect_role_change = architectapi.requestrolechange
 
 _prefer_build_root()
 
@@ -259,6 +261,9 @@ PYTHONLASTREFRESH = 0.0
 RECOVERY = {'action': ''}
 PASSWORDPROMPT = None
 PASSWORDPROMPTSEQUENCE = 0
+ROLEPROMPT = None
+ROLEPROMPTSEQUENCE = 0
+ROLEPASSWORD = ''
 
 DISPLAY = dict(DEFAULTDISPLAY)
 # Brightness, contrast, and saturation are edited as a draft so their sliders
@@ -282,6 +287,7 @@ MASTER = {
     'original_use_master_image': False,
     'image_path': '',
     'original_image_path': '',
+    'role': 'master',
 }
 MASTERNAMEEDITING = False
 PICKER_VERSION = 0
@@ -294,6 +300,7 @@ WIRELESSNETWORKS = []
 WIRELESSSTATEMTIME = 0.0
 NETWORKSTATEMTIME = 0.0
 LASTNETWORKPOLL = 0.0
+LASTROLEPOLL = 0.0
 RESOLUTIONS = []
 RESIZETARGET = None
 
@@ -2253,6 +2260,7 @@ def loadstate():
         'original_use_master_image': usemasterimage,
         'image_path': masterimagepath,
         'original_image_path': masterimagepath,
+        'role': currentuserrole(),
     }
     MASTERNAMEEDITING = False
     CLOCKEDITED = False
@@ -2880,10 +2888,128 @@ def cancelrecovery():
     redraw()
 
 
+def currentuserrole():
+
+    try:
+        role = str(architectapi.loadrole()).strip().lower()
+    except Exception:
+        role = 'master'
+    return role if role in ('master', 'architect') else 'master'
+
+
+def openroledialog(stage, target):
+
+    global ROLEPROMPT, ROLEPROMPTSEQUENCE
+    if ROLEPROMPT is not None or PASSWORDPROMPT is not None:
+        return False
+    if WINID is None:
+        setstatus('the role prompt is unavailable.', True, section='master')
+        return False
+    stage = str(stage)
+    target = str(target)
+    if stage != 'warning' or target != 'architect':
+        return False
+    message = (
+        'architect can modify anything in the operating system. '
+        'becoming so can lead to irreparable damage to the system.')
+    accept = 'continue'
+    ROLEPROMPTSEQUENCE += 1
+    dialogid = 'settings-role-{}-{}'.format(
+        os.getpid(), ROLEPROMPTSEQUENCE)
+    ROLEPROMPT = {
+        'dialog_id': dialogid,
+        'stage': stage,
+        'target': target,
+        'winid': None,
+    }
+    sendws({
+        'op': 'CREATE_DIALOG',
+        'parent': int(WINID),
+        'dialog_id': dialogid,
+        'title': 'change role',
+        'message': message,
+        'buttons': [
+            {'id': 'continue', 'label': accept},
+            {'id': 'cancel', 'label': 'cancel', 'cancel': True},
+        ],
+        'default': 1,
+    })
+    setstatus('review the role change.', section='master')
+    redraw()
+    return True
+
+
+def requestrolechange():
+
+    role = currentuserrole()
+    MASTER['role'] = role
+    if role == 'architect':
+        return openpasswordprompt(
+            'role_change_master',
+            'change role',
+            'enter the current master password to become master.',
+            'master',
+            submitlabel='continue')
+    return openroledialog('warning', 'architect')
+
+
+def applyrolechange(target, password=''):
+
+    global ROLEPASSWORD
+    try:
+        response = architect_role_change(
+            target, password, timeout=8.0)
+        role = str(response.get('role') or '').strip().lower()
+        if role != target:
+            raise RuntimeError('the role service returned an invalid role')
+        MASTER['role'] = role
+        setstatus('role changed to {}.'.format(role), section='master')
+        return True
+    except Exception as error:
+        setstatus(str(error).replace(':', ' ').strip().lower() or 'role change failed.',
+                  True, section='master')
+        return False
+    finally:
+        password = ''
+        ROLEPASSWORD = ''
+        redraw()
+
+
+def handlerolepromptresult(message):
+
+    global ROLEPROMPT, ROLEPASSWORD
+    pending = ROLEPROMPT
+    if pending is None or str(message.get('dialog_id', '')) != str(
+            pending.get('dialog_id', '')):
+        return False
+    ROLEPROMPT = None
+    if str(message.get('result', 'cancel')) != 'continue':
+        ROLEPASSWORD = ''
+        setstatus('role change cancelled.', section='master')
+        redraw()
+        return True
+    stage = str(pending.get('stage') or '')
+    target = str(pending.get('target') or '')
+    if stage == 'warning':
+        opened = openpasswordprompt(
+            'role_change_architect',
+            'change role',
+            'enter the current master password to become architect.',
+            'master',
+            submitlabel='continue')
+        if not opened:
+            ROLEPASSWORD = ''
+        return True
+    ROLEPASSWORD = ''
+    setstatus('the role change is no longer valid.', True,
+              section='master')
+    return True
+
+
 def openpasswordprompt(kind, title, message, section, submitlabel='continue'):
 
     global PASSWORDPROMPT, PASSWORDPROMPTSEQUENCE
-    if PASSWORDPROMPT is not None:
+    if PASSWORDPROMPT is not None or ROLEPROMPT is not None:
         return False
     if WINID is None:
         setstatus(
@@ -3056,7 +3182,7 @@ def requestmastersave():
 
 def handlepasswordpromptresult(message):
 
-    global PASSWORDPROMPT, MASTERNAMEEDITING
+    global PASSWORDPROMPT, MASTERNAMEEDITING, ROLEPASSWORD
     pending = PASSWORDPROMPT
     if pending is None:
         return False
@@ -3065,6 +3191,8 @@ def handlepasswordpromptresult(message):
     PASSWORDPROMPT = None
     section = str(pending.get('section', SECTION))
     if str(message.get('result', 'cancel')) != 'submit':
+        if str(pending.get('kind', '')).startswith('role_'):
+            ROLEPASSWORD = ''
         setstatus('password entry cancelled.', section=section)
         redraw()
         return True
@@ -3074,6 +3202,22 @@ def handlepasswordpromptresult(message):
         kind = str(pending.get('kind', ''))
         if kind == 'recovery':
             confirmrecovery(password)
+        elif kind in ('role_change_master', 'role_change_architect'):
+            ROLEPASSWORD = password
+            target = kind.removeprefix('role_change_')
+            if not openpasswordprompt(
+                'role_confirm_' + target,
+                'confirm password',
+                'enter the current master password again.',
+                'master',
+                submitlabel='change role'):
+                ROLEPASSWORD = ''
+        elif kind in ('role_confirm_master', 'role_confirm_architect'):
+            target = kind.removeprefix('role_confirm_')
+            if not secrets.compare_digest(ROLEPASSWORD, password):
+                ROLEPASSWORD = ''
+                raise ValueError('passwords do not match.')
+            applyrolechange(target, password)
         elif kind in ('master_name', 'master_changes'):
             MASTER['current_password'] = password
             savemaster()
@@ -3264,17 +3408,21 @@ def layout():
         else:
             controls['rows']['master_name_change'] = [
                 right - 150, 184, 150, 34]
+            controls['rows']['master_role'] = [
+                contentx, 234, max(120, rowwidth - 170), 44]
+            controls['rows']['master_role_change'] = [
+                right - 150, 239, 150, 34]
             controls['rows']['new_password'] = [
-                contentx, 286, rowwidth, 44]
+                contentx, 334, rowwidth, 44]
             controls['rows']['confirm_password'] = [
-                contentx, 342, rowwidth, 44]
+                contentx, 390, rowwidth, 44]
             controls['rows']['use_master_image'] = [
-                contentx, 398, rowwidth, 40]
+                contentx, 446, rowwidth, 40]
             if MASTER.get('use_master_image'):
                 controls['rows']['master_image_path'] = [
-                    contentx, 444, rowwidth, 44]
+                    contentx, 492, rowwidth, 44]
                 controls['rows']['master_image_choose'] = [
-                    right - 150, 496, 150, 34]
+                    right - 150, 544, 150, 34]
     elif SECTION == 'recovery':
         controls['save'] = None
         if RECOVERY.get('action'):
@@ -4125,7 +4273,12 @@ def paint():
                 COLOURMUTED, 13)
         else:
             button(rows['master_name_change'], 'change name')
-            drawtext(205, 250, 'change password', COLOURTEXT, 19)
+            MASTER['role'] = currentuserrole()
+            fieldrow(
+                'master_role', 'role', MASTER.get('role', 'master'),
+                rows['master_role'], disabled=True)
+            button(rows['master_role_change'], 'change role')
+            drawtext(205, 298, 'change password', COLOURTEXT, 19)
             fieldrow(
                 'new_password', 'new password',
                 MASTER.get('new_password', ''),
@@ -4148,7 +4301,7 @@ def paint():
                     'change image' if MASTER.get('image_path')
                     else 'choose image')
             drawtext(
-                205, 546,
+                205, 594,
                 'image changes apply directly; account changes require the current password.',
                 COLOURMUTED, 13)
     elif SECTION == 'recovery':
@@ -4773,6 +4926,9 @@ def handlebutton(message):
         if pointin(x, y, rows.get('master_name_change')):
             startmasternamechange()
             return
+        if pointin(x, y, rows.get('master_role_change')):
+            requestrolechange()
+            return
         if pointin(x, y, rows.get('use_master_image')):
             MASTER['use_master_image'] = not MASTER.get('use_master_image')
             redraw()
@@ -5347,7 +5503,7 @@ def bindbuffer(path, width, height):
 def handlews(message):
     global WINID, SCREENW, SCREENH, GRAPHICSBACKEND, GRAPHICSCONNECTOR
     global NEEDWINDOW, RUNNING, HASFOCUS, PICKER_VERSION, PICKER_PENDING
-    global PASSWORDPROMPT, RESIZETARGET
+    global PASSWORDPROMPT, ROLEPROMPT, ROLEPASSWORD, RESIZETARGET
     operation = str(message.get('op', ''))
     if operation in ('WELCOME', 'FB_SIZE'):
         framebuffer = message if operation == 'FB_SIZE' else message.get('fb', {})
@@ -5436,8 +5592,15 @@ def handlews(message):
             str(PASSWORDPROMPT.get('dialog_id', ''))
         ):
             PASSWORDPROMPT['winid'] = message.get('winid')
+        elif (
+            ROLEPROMPT is not None and
+            str(message.get('dialog_id', '')) ==
+            str(ROLEPROMPT.get('dialog_id', ''))
+        ):
+            ROLEPROMPT['winid'] = message.get('winid')
     elif operation == 'DIALOG_RESULT':
-        handlepasswordpromptresult(message)
+        if not handlerolepromptresult(message):
+            handlepasswordpromptresult(message)
     elif operation == 'PICKER_CREATED':
         if PICKER_PENDING is not None:
             PICKER_PENDING['request_id'] = str(
@@ -5500,6 +5663,16 @@ def handlews(message):
             'the window server password prompt is unavailable.',
             True, section=section)
         redraw()
+    elif operation == 'ERROR' and ROLEPROMPT is not None and (
+        str(message.get('dialog_id', '')) ==
+        str(ROLEPROMPT.get('dialog_id', '')) or
+        str(message.get('code', '')).startswith('dialog_')
+    ):
+        ROLEPROMPT = None
+        ROLEPASSWORD = ''
+        setstatus('the window server role prompt is unavailable.',
+                  True, section='master')
+        redraw()
     elif operation == 'CLOSE':
         RUNNING = False
         sendws({'op': 'CLOSE_ACK', 'pid': os.getpid()})
@@ -5517,6 +5690,13 @@ def handlews(message):
             section = str(PASSWORDPROMPT.get('section', SECTION))
             PASSWORDPROMPT = None
             setstatus('password entry cancelled.', section=section)
+        elif (
+            ROLEPROMPT is not None and
+            destroyed == ROLEPROMPT.get('winid')
+        ):
+            ROLEPROMPT = None
+            ROLEPASSWORD = ''
+            setstatus('role change cancelled.', section='master')
 
 
 def connectwindowserver():
@@ -5554,7 +5734,7 @@ def cleanup():
 
 
 def main():
-    global LASTNETWORKPOLL
+    global LASTNETWORKPOLL, LASTROLEPOLL
     signal.signal(signal.SIGTERM, terminate)
     signal.signal(signal.SIGINT, terminate)
     loadstate()
@@ -5573,6 +5753,12 @@ def main():
                     LASTNETWORKPOLL = now
                     interfaceschanged = refreshnetworkinterfaces()
                 if interfaceschanged or refreshwirelessnetworks() or refreshnetworkruntime():
+                    redraw()
+            elif SECTION == 'master' and time.monotonic() - LASTROLEPOLL >= 0.5:
+                LASTROLEPOLL = time.monotonic()
+                role = currentuserrole()
+                if role != MASTER.get('role'):
+                    MASTER['role'] = role
                     redraw()
             elif (
                 SECTION == 'python' and
@@ -5595,8 +5781,9 @@ def main():
 
 def diagnostic():
     global SYSTEMROOT, DISPLAYFILE, AUDIOFILE, MOUSEFILE, NETWORKDIR, NETWORKFILE, DNSFILE, ETHERNETNAMESFILE, NETWORKSTATE, FIREWALLSTATE, WIRELESSFILE, WIRELESSSCANSTATE, WIRELESSSCANREQUEST, NETWORKRECONFIGURE, INTERNETTIMEFILE, VIRTUALBOXTIMEFILE, TIMEZONEFILE, TERMINALNAMEFILE, MASTERSETTINGSFILE, MASTERHOMEBASE, ZONEINFODIR, DRMSTATE, NETSTATE, TERMINALNAME, MASTER
-    global service_secret_delete, service_secret_exists, service_secret_put, settings_account_get, settings_hostname_set, settings_master_update, settings_recovery_authorize, settings_time_set
+    global architect_role_change, service_secret_delete, service_secret_exists, service_secret_put, settings_account_get, settings_hostname_set, settings_master_update, settings_recovery_authorize, settings_time_set
     global UISCALE, WINW, WINH, SECTION, DISPLAYPAGE, NETWORKPAGE, CONTROLS
+    global WINID, PASSWORDPROMPT, ROLEPROMPT, ROLEPASSWORD
     if os.name == 'nt':
         result = {
             'passed': False,
@@ -5610,6 +5797,7 @@ def diagnostic():
         return 1
     original = (SYSTEMROOT, DISPLAYFILE, AUDIOFILE, MOUSEFILE, NETWORKDIR, NETWORKFILE, DNSFILE, ETHERNETNAMESFILE, NETWORKSTATE, FIREWALLSTATE, WIRELESSFILE, WIRELESSSCANSTATE, WIRELESSSCANREQUEST, NETWORKRECONFIGURE, INTERNETTIMEFILE, VIRTUALBOXTIMEFILE, TIMEZONEFILE, TERMINALNAMEFILE, MASTERSETTINGSFILE, MASTERHOMEBASE, ZONEINFODIR, DRMSTATE, NETSTATE)
     diagnosticoperationsoriginal = (
+        architect_role_change,
         service_secret_delete,
         service_secret_exists,
         service_secret_put,
@@ -5619,6 +5807,7 @@ def diagnostic():
         settings_recovery_authorize,
         settings_time_set,
     )
+    diagnosticarchitectroleoriginal = architectapi.currentrole
     diagnosticaccount = {
         'username': 'old-master',
         'password': 'current secret',
@@ -5628,6 +5817,7 @@ def diagnostic():
         'hostname': [],
         'master': [],
         'time': [],
+        'role': [],
     }
 
     def diagnosticprivilegedcall(*_arguments, **_keywords):
@@ -5637,6 +5827,17 @@ def diagnostic():
     def diagnosticaccountget(timeout=3.0):
         del timeout
         return {'username': diagnosticaccount['username']}
+
+    def diagnosticrolechange(target, password='', timeout=5.0):
+        del timeout
+        target = str(target).strip().lower()
+        if target not in ('master', 'architect'):
+            raise ValueError('role denied')
+        if password != 'current secret':
+            raise ValueError('authentication failed')
+        diagnosticcalls['role'].append((target, password))
+        architectapi.currentrole = target
+        return {'status': 'ok', 'role': target}
 
     def diagnostichostnameset(name, timeout=3.0):
         del timeout
@@ -5722,6 +5923,7 @@ def diagnostic():
         return {'motherboard_updated': False}
 
     (
+        architect_role_change,
         service_secret_delete,
         service_secret_exists,
         service_secret_put,
@@ -5731,6 +5933,7 @@ def diagnostic():
         settings_recovery_authorize,
         settings_time_set,
     ) = (
+        diagnosticrolechange,
         diagnosticsecretdelete,
         diagnosticsecretexists,
         diagnosticsecretput,
@@ -6038,6 +6241,72 @@ def diagnostic():
                 validatemastername('../escape')
             except ValueError:
                 result['checks']['master_name_validation'] = True
+            savedwinid = WINID
+            savedsection = SECTION
+            WINID = 1
+            SECTION = 'master'
+            architectapi.currentrole = 'master'
+            MASTER['role'] = 'master'
+            PASSWORDPROMPT = None
+            ROLEPROMPT = None
+            ROLEPASSWORD = ''
+            warningopened = requestrolechange()
+            warning = dict(ROLEPROMPT or {})
+            warningcontinued = handlerolepromptresult({
+                'dialog_id': warning.get('dialog_id'),
+                'result': 'continue',
+            })
+            passwordprompt = dict(PASSWORDPROMPT or {})
+            passwordcontinued = handlepasswordpromptresult({
+                'dialog_id': passwordprompt.get('dialog_id'),
+                'result': 'submit',
+                'value': 'current secret',
+            })
+            confirmation = dict(PASSWORDPROMPT or {})
+            confirmed = handlepasswordpromptresult({
+                'dialog_id': confirmation.get('dialog_id'),
+                'result': 'submit',
+                'value': 'current secret',
+            })
+            result['checks']['master_role_change_flow'] = (
+                warningopened is True
+                and warning.get('stage') == 'warning'
+                and warningcontinued is True
+                and passwordprompt.get('kind') == 'role_change_architect'
+                and passwordcontinued is True
+                and confirmation.get('kind') == 'role_confirm_architect'
+                and confirmed is True
+                and MASTER.get('role') == 'architect'
+                and diagnosticcalls['role'][-1]
+                == ('architect', 'current secret')
+                and ROLEPASSWORD == '')
+            revertopened = requestrolechange()
+            revert = dict(PASSWORDPROMPT or {})
+            revertcontinued = handlepasswordpromptresult({
+                'dialog_id': revert.get('dialog_id'),
+                'result': 'submit',
+                'value': 'current secret',
+            })
+            revertconfirmation = dict(PASSWORDPROMPT or {})
+            reverted = handlepasswordpromptresult({
+                'dialog_id': revertconfirmation.get('dialog_id'),
+                'result': 'submit',
+                'value': 'current secret',
+            })
+            result['checks']['master_role_revert_flow'] = (
+                revertopened is True
+                and revert.get('kind') == 'role_change_master'
+                and revertcontinued is True
+                and revertconfirmation.get('kind') == 'role_confirm_master'
+                and reverted is True
+                and MASTER.get('role') == 'master'
+                and diagnosticcalls['role'][-1]
+                == ('master', 'current secret'))
+            WINID = savedwinid
+            SECTION = savedsection
+            PASSWORDPROMPT = None
+            ROLEPROMPT = None
+            ROLEPASSWORD = ''
             DISPLAY.update({
                 'width': 1920,
                 'height': 1080,
@@ -6363,6 +6632,7 @@ def diagnostic():
     finally:
         (SYSTEMROOT, DISPLAYFILE, AUDIOFILE, MOUSEFILE, NETWORKDIR, NETWORKFILE, DNSFILE, ETHERNETNAMESFILE, NETWORKSTATE, FIREWALLSTATE, WIRELESSFILE, WIRELESSSCANSTATE, WIRELESSSCANREQUEST, NETWORKRECONFIGURE, INTERNETTIMEFILE, VIRTUALBOXTIMEFILE, TIMEZONEFILE, TERMINALNAMEFILE, MASTERSETTINGSFILE, MASTERHOMEBASE, ZONEINFODIR, DRMSTATE, NETSTATE) = original
         (
+            architect_role_change,
             service_secret_delete,
             service_secret_exists,
             service_secret_put,
@@ -6372,6 +6642,7 @@ def diagnostic():
             settings_recovery_authorize,
             settings_time_set,
         ) = diagnosticoperationsoriginal
+        architectapi.currentrole = diagnosticarchitectroleoriginal
     print(json.dumps(result, sort_keys=True, separators=(',', ':')))
     return 0 if result['passed'] else 1
 

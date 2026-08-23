@@ -74,6 +74,9 @@ mount -t tmpfs -o mode=1777,nosuid,nodev tmpfs "/mnt/.ephemeral" || exec /bin/bu
 /bin/busybox mkdir -m 0700 "/mnt/.ephemeral/operations" || exec /bin/busybox sh
 /bin/busybox chown 1000:1000 "/mnt/.ephemeral/operations" || exec /bin/busybox sh
 /bin/busybox chmod 0700 "/mnt/.ephemeral/operations" || exec /bin/busybox sh
+/bin/busybox mkdir -m 02710 "/mnt/.ephemeral/architect" || exec /bin/busybox sh
+/bin/busybox chown 0:1000 "/mnt/.ephemeral/architect" || exec /bin/busybox sh
+/bin/busybox chmod 02710 "/mnt/.ephemeral/architect" || exec /bin/busybox sh
 /bin/busybox mkdir -m 02710 "/mnt/.ephemeral/audio" || exec /bin/busybox sh
 /bin/busybox chown 0:1000 "/mnt/.ephemeral/audio" || exec /bin/busybox sh
 /bin/busybox chmod 02710 "/mnt/.ephemeral/audio" || exec /bin/busybox sh

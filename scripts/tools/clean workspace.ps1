@@ -231,6 +231,20 @@ function Remove-GitIgnoredBuildProducts {
             if ($LASTEXITCODE -ne 0) {
                 throw "icacls failed for $permissionRelative"
             }
+            # WSL can also leave the DOS read-only attribute on build
+            # directories. Git clean treats a read-only directory as a
+            # permission failure even after ownership and ACLs are repaired.
+            # Clear only that attribute, and only inside the ignored targets
+            # validated above; preserve OneDrive and all other file metadata.
+            $permissionItems = @(
+                Get-Item -LiteralPath $permissionPath -Force
+                Get-ChildItem -LiteralPath $permissionPath -Recurse -Force -ErrorAction Stop
+            )
+            foreach ($permissionItem in $permissionItems) {
+                if (($permissionItem.Attributes -band [System.IO.FileAttributes]::ReadOnly) -ne 0) {
+                    $permissionItem.Attributes = $permissionItem.Attributes -band (-bnot [System.IO.FileAttributes]::ReadOnly)
+                }
+            }
         }
         $output += @(& git -C $projectRoot @arguments)
         $cleanExitCode = $LASTEXITCODE
@@ -448,12 +462,13 @@ for mountpoint in /mnt/t1-* /mnt/t1audit /mnt/t1check /mnt/t1drive /mnt/t1fontch
     fi
 done
 
+apt_bytes=$(find /var/cache/apt/archives /var/lib/apt/lists -type f -printf '%s\n' 2>/dev/null |
+    awk '{s+=$1} END {print s+0}')
 if [ "$mode" = execute ]; then
     apt-get clean
     rm -rf --one-file-system -- /var/lib/apt/lists/*
-    echo 'REMOVED|0|APT download cache and package lists'
+    echo "REMOVED|$apt_bytes|APT download cache and package lists"
 else
-    apt_bytes=$(du -s -B1 /var/cache/apt /var/lib/apt/lists 2>/dev/null | awk '{s+=$1} END {print s+0}')
     echo "WOULD_REMOVE|$apt_bytes|APT download cache and package lists"
 fi
 '@

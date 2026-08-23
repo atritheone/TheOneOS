@@ -1,5 +1,3 @@
-
-
 """
 architect.py
 
@@ -11,10 +9,17 @@ architect handles permissions in The One OS.
 # imports
 import os
 import sys
+import json
+import socket
+import struct
+import stat
 import tty
 import time
 import termios
 import hashlib
+import ctypes
+import errno
+import secrets
 
 BUILD_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 if BUILD_ROOT not in sys.path:
@@ -48,6 +53,17 @@ ARCH_PROTECTED_RECURSIVE = [
 
 TEXTCOLOUR = 0xEFEFEF
 ERRORCOLOUR = 0xFF0000
+T1OS_PR_GET_ARCHITECT = 0x54510003
+MASTERFILE = '/the one/master/master.txt'
+ARCHITECTSOCKET = '/.ephemeral/architect/control.sock'
+PROCESSROOT = '/the one/drivers/processes'
+MAXIMUMREQUEST = 8192
+MAXIMUMRESPONSE = 8192
+
+
+class ArchitectRequestError(RuntimeError):
+
+    pass
 
 
 
@@ -262,20 +278,33 @@ def guipresentdiagnostic():
     }
 
 
-def guiline(prompt):
+def _promptcharacters(values):
 
+    for value in values or ():
+        if not isinstance(value, str):
+            continue
+        if value.startswith('<') and value.endswith('>'):
+            yield value
+            continue
+        for character in value:
+            yield character
+
+
+def guiline(prompt, host=None):
+
+    oldbuf = ''
+    oldpos = 0
     try:
 
-        from __main__ import (
-            guiprint,
-            pollchars,
-            drawcontent,
-            MAXINPUT,
-            BLINKINTERVAL,
-            enterinputmodal,
-            exitinputmodal,
-        )
-        import __main__
+        if host is None:
+            import __main__ as host
+        guiprint = host.guiprint
+        pollchars = host.pollchars
+        drawcontent = host.drawcontent
+        maxinput = host.MAXINPUT
+        blinkinterval = host.BLINKINTERVAL
+        enterinputmodal = host.enterinputmodal
+        exitinputmodal = host.exitinputmodal
         import time
 
         # take the modal lock so brick doesn't read keys
@@ -285,17 +314,17 @@ def guiline(prompt):
         guiprint(prompt)
 
         # save brick input state
-        oldbuf = getattr(__main__, 'INPUTBUF', '')
+        oldbuf = getattr(host, 'INPUTBUF', '')
 
-        oldpos = getattr(__main__, 'CURSORPOS', 0)
+        oldpos = getattr(host, 'CURSORPOS', 0)
 
         # local modal buffer
         buf = ''
 
         # render once
-        __main__.INPUTBUF = buf
+        host.INPUTBUF = buf
 
-        __main__.CURSORPOS = 0
+        host.CURSORPOS = 0
 
         # blink state
         last = time.monotonic()
@@ -304,7 +333,7 @@ def guiline(prompt):
 
         while True:
 
-            for ch in pollchars(timeout_ms=16):
+            for ch in _promptcharacters(pollchars(timeout_ms=16)):
 
                 if ch in ('\n', '\r'):
                     return buf.strip()
@@ -315,28 +344,28 @@ def guiline(prompt):
                         buf = buf[:-1]
 
                         # mirror into brick for visual echo
-                        __main__.INPUTBUF = buf
+                        host.INPUTBUF = buf
 
-                        __main__.CURSORPOS = len(buf)
+                        host.CURSORPOS = len(buf)
 
                     continue
 
                 if isinstance(ch, str) and 32 <= ord(ch) <= 126:
 
-                    if len(buf) < MAXINPUT:
+                    if len(buf) < maxinput:
 
                         buf += ch
 
                         # mirror into brick for visual echo
-                        __main__.INPUTBUF = buf
+                        host.INPUTBUF = buf
 
-                        __main__.CURSORPOS = len(buf)
+                        host.CURSORPOS = len(buf)
 
                     continue
 
             now = time.monotonic()
 
-            if now - last >= BLINKINTERVAL:
+            if now - last >= blinkinterval:
 
                 cursor_on = not cursor_on
 
@@ -344,7 +373,7 @@ def guiline(prompt):
 
             drawcontent(cursor_on)
 
-            guipresent()
+            guipresent(host)
 
             time.sleep(0.010)
 
@@ -357,38 +386,37 @@ def guiline(prompt):
     finally:
 
         # restore brick input state
-        import __main__
+        host.INPUTBUF = oldbuf
 
-        __main__.INPUTBUF = oldbuf
-
-        __main__.CURSORPOS = oldpos
+        host.CURSORPOS = oldpos
 
         exitinputmodal()
 
         try:
 
             drawcontent(True)
-            guipresent()
+            guipresent(host)
 
         except Exception:
 
             pass
 
 
-def guipass(prompt, ready=None):
+def guipass(prompt, ready=None, host=None):
 
+    oldbuf = ''
+    oldpos = 0
     try:
 
-        from __main__ import (
-            guiprint,
-            pollchars,
-            drawcontent,
-            MAXINPUT,
-            BLINKINTERVAL,
-            enterinputmodal,
-            exitinputmodal,
-        )
-        import __main__
+        if host is None:
+            import __main__ as host
+        guiprint = host.guiprint
+        pollchars = host.pollchars
+        drawcontent = host.drawcontent
+        maxinput = host.MAXINPUT
+        blinkinterval = host.BLINKINTERVAL
+        enterinputmodal = host.enterinputmodal
+        exitinputmodal = host.exitinputmodal
         import time
 
         enterinputmodal()
@@ -396,17 +424,17 @@ def guipass(prompt, ready=None):
         guiprint(prompt)
 
         # save brick input state
-        oldbuf = getattr(__main__, 'INPUTBUF', '')
+        oldbuf = getattr(host, 'INPUTBUF', '')
 
-        oldpos = getattr(__main__, 'CURSORPOS', 0)
+        oldpos = getattr(host, 'CURSORPOS', 0)
 
         # secret buffer (unmasked)
         buf = ''
 
         # initial mirror (masked)
-        __main__.INPUTBUF = ''
+        host.INPUTBUF = ''
 
-        __main__.CURSORPOS = 0
+        host.CURSORPOS = 0
 
         # The GUI input modal is now active and its secret buffer is ready.
         # Callers which drive a trusted test session can synchronize here
@@ -420,7 +448,7 @@ def guipass(prompt, ready=None):
 
         while True:
 
-            for ch in pollchars(timeout_ms=16):
+            for ch in _promptcharacters(pollchars(timeout_ms=16)):
 
                 if ch in ('\n', '\r'):
                     return buf
@@ -433,30 +461,30 @@ def guipass(prompt, ready=None):
                         # mirror masked bullets
                         masked = '●' * len(buf)
 
-                        __main__.INPUTBUF = masked
+                        host.INPUTBUF = masked
 
-                        __main__.CURSORPOS = len(masked)
+                        host.CURSORPOS = len(masked)
 
                     continue
 
                 if isinstance(ch, str) and 32 <= ord(ch) <= 126:
 
-                    if len(buf) < MAXINPUT:
+                    if len(buf) < maxinput:
 
                         buf += ch
 
                         # mirror masked bullets
                         masked = '●' * len(buf)
 
-                        __main__.INPUTBUF = masked
+                        host.INPUTBUF = masked
 
-                        __main__.CURSORPOS = len(masked)
+                        host.CURSORPOS = len(masked)
 
                     continue
 
             now = time.monotonic()
 
-            if now - last >= BLINKINTERVAL:
+            if now - last >= blinkinterval:
 
                 cursor_on = not cursor_on
 
@@ -464,7 +492,7 @@ def guipass(prompt, ready=None):
 
             drawcontent(cursor_on)
 
-            guipresent()
+            guipresent(host)
 
             time.sleep(0.010)
 
@@ -477,27 +505,25 @@ def guipass(prompt, ready=None):
     finally:
 
         # restore brick input state
-        import __main__
+        host.INPUTBUF = oldbuf
 
-        __main__.INPUTBUF = oldbuf
-
-        __main__.CURSORPOS = oldpos
+        host.CURSORPOS = oldpos
 
         exitinputmodal()
 
         try:
 
             drawcontent(True)
-            guipresent()
+            guipresent(host)
 
         except Exception:
 
             pass
 
 
-def readpass(prompt: str, ready=None):
+def readpass(prompt: str, ready=None, host=None):
 
-    pw = guipass(prompt, ready=ready)
+    pw = guipass(prompt, ready=ready, host=host)
 
     if pw != '':
         return pw
@@ -624,44 +650,120 @@ def verifypw(pw, stored):
 
 
 def loadrole():
-    # Ambient, process-global elevation is retired. Privileged operations use
-    # typed, process-bound broker capabilities in their requesting process.
-    return 'master'
-
-
-def saverole(role):
 
     global currentrole
-    if role != 'master':
-        guilog(
-            '> architect authorization must be issued after authentication',
-            colour=ERRORCOLOUR,
+    try:
+        operation = ctypes.CDLL(None, use_errno=True).prctl
+        operation.argtypes = (
+            ctypes.c_int,
+            ctypes.c_ulong,
+            ctypes.c_ulong,
+            ctypes.c_ulong,
+            ctypes.c_ulong,
         )
-        return False
-    currentrole = 'master'
-    return role == 'master'
+        operation.restype = ctypes.c_int
+        ctypes.set_errno(0)
+        result = operation(T1OS_PR_GET_ARCHITECT, 0, 0, 0, 0)
+        if result in (0, 1):
+            currentrole = 'architect' if result == 1 else 'master'
+            return currentrole
+        errornumber = ctypes.get_errno() or errno.EINVAL
+        if errornumber not in (errno.EINVAL, errno.ENOSYS, errno.EPERM):
+            raise OSError(errornumber, 'could not read the system role')
+    except (AttributeError, OSError):
+        pass
+
+    # Source diagnostics run on kernels without the T1OS role prctl. Keep the
+    # in-process value there; a real T1OS kernel always supplies the live role.
+    value = globals().get('currentrole', 'master')
+    currentrole = value if value in ('master', 'architect') else 'master'
+    return currentrole
+
+
+def saverole(role, pw=''):
+
+    return changeroleprocess(role, pw)
+
+
+def requestrolechange(target, password='', timeout=8.0, socketpath=None):
+
+    """Ask the measured Architect service to authenticate and persist a role."""
+
+    request = {
+        'format': 1,
+        'action': 'change role',
+        'target': str(target or '').strip().lower(),
+        'password': str(password),
+    }
+    encoded = (json.dumps(
+        request, sort_keys=True, separators=(',', ':')) + '\n').encode('utf-8')
+    if len(encoded) > MAXIMUMREQUEST:
+        raise ArchitectRequestError('architect request is too large')
+    connection = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    try:
+        connection.settimeout(max(0.1, float(timeout)))
+        connection.connect(str(socketpath or ARCHITECTSOCKET))
+        connection.sendall(encoded)
+        response = bytearray()
+        while len(response) < MAXIMUMRESPONSE:
+            block = connection.recv(min(4096, MAXIMUMRESPONSE - len(response)))
+            if not block:
+                break
+            response.extend(block)
+            if b'\n' in block:
+                break
+        line = bytes(response).split(b'\n', 1)[0]
+        if not line:
+            raise ArchitectRequestError('architect service closed without a response')
+        try:
+            result = json.loads(line.decode('utf-8', errors='strict'))
+        except (UnicodeError, ValueError, TypeError) as error:
+            raise ArchitectRequestError('architect service returned invalid data') from error
+        if not isinstance(result, dict) or result.get('status') != 'ok':
+            raise ArchitectRequestError(str(
+                result.get('message') if isinstance(result, dict) else ''
+            ) or 'role change failed')
+        return result
+    except ArchitectRequestError:
+        raise
+    except (FileNotFoundError, ConnectionRefusedError) as error:
+        raise ArchitectRequestError('architect service is unavailable') from error
+    except OSError as error:
+        raise ArchitectRequestError('architect request failed') from error
+    finally:
+        connection.close()
 
 
 # role change helpers
 def changeroleprocess(target, pw):
+
     global currentrole
-    currentrole = 'master'
-    if target == 'master':
+    target = str(target or '').strip().lower()
+    if target not in ('master', 'architect'):
+        guilog('> role must be master or architect', colour=ERRORCOLOUR)
+        return False
+    try:
+        response = requestrolechange(target, pw, timeout=8.0)
+        role = str(response.get('role') or '').strip().lower()
+        if role != target:
+            raise RuntimeError('the role service returned an invalid role')
+        currentrole = role
         return True
-    guilog(
-        '> global architect mode is retired; authorise the specific protected action',
-        colour=ERRORCOLOUR)
-    return False
+    except Exception as error:
+        message = str(error).replace(':', ' ').strip().lower() or 'role change failed'
+        guilog(f'> {message}', colour=ERRORCOLOUR)
+        return False
+    finally:
+        pw = ''
 
 
 # role functions
-def architect(args=None):
+def architect(args=None, host=None):
 
     # architect will set the global current role value
     global currentrole
 
-    # Expiry is checked on every entry; a stale display variable cannot retain
-    # privilege after its broker authorization has expired or been revoked.
+    # Read the LSM's cache of the authoritative second master-file line.
     currentrole = loadrole()
 
     # revert to master
@@ -670,7 +772,9 @@ def architect(args=None):
         try:
 
             # revert prompt
-            resp = guiline('> you are currently architect. revert to master? (yes/no) ')
+            resp = guiline(
+                '> you are currently architect. revert to master? (yes/no) ',
+                host=host)
 
         # revert cancel
         except (EOFError, KeyboardInterrupt):
@@ -680,16 +784,27 @@ def architect(args=None):
         # yes response
         if resp.lower() == 'yes':
 
-            # Revocation is always allowed and invalidates the backing token.
-            if changeroleprocess('master', ''):
+            password = readpass('> enter master password ', host=host)
+            confirmation = readpass('> confirm master password ', host=host)
+            if not secrets.compare_digest(password, confirmation):
+                password = ''
+                confirmation = ''
+                guilog('> passwords do not match', colour=ERRORCOLOUR)
+                return
+            if changeroleprocess('master', password):
 
                 # update in-process role
                 currentrole = 'master'
+
+                guilog('> role changed to master', colour=TEXTCOLOUR)
 
             else:
 
                 # helper failed
                 guilog('> remaining as architect', colour=TEXTCOLOUR)
+
+            password = ''
+            confirmation = ''
 
         else:
 
@@ -707,36 +822,35 @@ def architect(args=None):
             guilog('> architect can modify anything in the operating system. becoming so can lead to irreparable damage to the system.', colour=TEXTCOLOUR)
 
             # confirmation prompt
-            resp = guiline('  do you want to become architect? (yes/no) ')
+            resp = guiline(
+                '  do you want to become architect? (yes/no) ', host=host)
 
             if resp.lower() == 'yes':
 
-                confirm = guiline('> are you sure? (yes/no) ')
+                password = readpass('> enter master password ', host=host)
+                confirmation = readpass(
+                    '> confirm master password ', host=host)
+                if not secrets.compare_digest(password, confirmation):
+                    password = ''
+                    confirmation = ''
+                    guilog('> passwords do not match', colour=ERRORCOLOUR)
+                    return
 
-                if confirm.lower() == 'yes':
+                # call helper to perform the authenticated role-file update
+                if changeroleprocess('architect', password):
 
-                    # password check
-                    pw = readpass('> enter master password ')
+                    # set role to architect in-process while the LSM reaches
+                    # its next 500 ms master-file refresh.
+                    currentrole = 'architect'
 
-                    # call helper to perform privileged write
-                    if changeroleprocess('architect', pw):
-
-                        # set role to architect in-process
-                        currentrole = 'architect'
-
-                        # inform user
-                        guilog(
-                            '> architect authorization granted for five minutes',
-                            colour=TEXTCOLOUR,
-                        )
-
-                    else:
-
-                        guilog('> remaining as master', colour=TEXTCOLOUR)
+                    guilog('> role changed to architect', colour=TEXTCOLOUR)
 
                 else:
 
                     guilog('> remaining as master', colour=TEXTCOLOUR)
+
+                password = ''
+                confirmation = ''
 
             else:
 
@@ -752,8 +866,7 @@ def check(path):
 
     try:
 
-        # No userspace bearer or mutable role can bypass protected paths.
-        pass
+        role = loadrole()
 
     except NameError as e:
 
@@ -772,6 +885,9 @@ def check(path):
         guilog(f'> could not resolve path {path} {e}', colour=ERRORCOLOUR)
 
         return False
+
+    if role == 'architect':
+        return True
 
     try:
 
@@ -828,24 +944,216 @@ def requirepermission(fn):
     return wrapper
 
 
-# Derive display state from a live authorization; master.txt never persists it.
+# Derive display state from the LSM's 500 ms master-file refresh.
 currentrole = loadrole()
+
+
+def processstarttime(pid):
+
+    try:
+        with open(os.path.join(PROCESSROOT, str(int(pid)), 'stat'),
+                  'r', encoding='ascii') as stream:
+            value = stream.read(4096)
+        end = value.rfind(')')
+        fields = value[end + 2:].split()
+        return int(fields[19]) if end > 0 and len(fields) > 19 else 0
+    except (OSError, TypeError, ValueError):
+        return 0
+
+
+def processdomain(pid):
+
+    root = os.path.join(PROCESSROOT, str(int(pid)), 'attr')
+    for relative in (os.path.join('t1os', 'current'), 'current'):
+        try:
+            with open(os.path.join(root, relative),
+                      'r', encoding='ascii') as stream:
+                value = stream.read(128).strip()
+        except OSError:
+            continue
+        if value.startswith('t1os:'):
+            return value[5:].strip()
+    return ''
+
+
+def peeridentity(channel):
+
+    try:
+        raw = channel.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, 12)
+        pid, uid, gid = struct.unpack('3i', raw)
+    except (AttributeError, OSError, struct.error):
+        return None
+    started = processstarttime(pid)
+    domain = processdomain(pid)
+    if (
+        pid < 2 or uid != 1000 or gid != 1000 or not started or
+        domain not in ('brick', 'settings')
+    ):
+        return None
+    return {
+        'pid': pid, 'uid': uid, 'gid': gid,
+        'started': started, 'domain': domain,
+    }
+
+
+def handlerolerequest(request, peer):
+
+    try:
+        if (
+            not isinstance(peer, dict) or
+            int(peer.get('uid', -1)) != 1000 or
+            int(peer.get('gid', -1)) != 1000 or
+            str(peer.get('domain') or '') not in ('brick', 'settings') or
+            int(peer.get('pid', 0)) < 2 or int(peer.get('started', 0)) <= 0
+        ):
+            raise ValueError('role denied')
+        if not isinstance(request, dict) or int(request.get('format', 0)) != 1:
+            raise ValueError('role denied')
+        if str(request.get('action') or '').strip().lower() != 'change role':
+            raise ValueError('role denied')
+        target = str(request.get('target') or '').strip().lower()
+        if target not in ('master', 'architect'):
+            raise ValueError('role denied')
+        password = request.get('password')
+        if not isinstance(password, str) or len(password) > authbroker.MAX_PASSWORD_CHARS:
+            raise ValueError('role denied')
+        result = authbroker.authenticate_master(
+            MASTERFILE, password, scope='architect:change', migrate=True)
+        password = ''
+        if not result.ok:
+            return {
+                'status': 'error', 'message': 'authentication failed',
+                'retry_after': float(result.retry_after or 0.0),
+            }
+        authbroker.atomic_write_role(MASTERFILE, target)
+        return {
+            'status': 'ok', 'role': target,
+            'username': str(result.username or ''),
+            'migrated': bool(result.migrated),
+        }
+    except (OSError, ValueError, authbroker.AuthenticationError):
+        return {'status': 'error', 'message': 'role change failed'}
+
+
+def preparesocketdirectory(path):
+
+    directory = os.path.dirname(os.path.abspath(path))
+    parent = os.path.dirname(directory)
+    name = os.path.basename(directory)
+    flags = os.O_RDONLY | getattr(os, 'O_DIRECTORY', 0) | getattr(os, 'O_NOFOLLOW', 0)
+    parentfd = os.open(parent, flags)
+    try:
+        state = os.fstat(parentfd)
+        if not stat.S_ISDIR(state.st_mode) or state.st_uid != 0:
+            raise PermissionError('unsafe architect socket parent')
+        directoryfd = os.open(name, flags, dir_fd=parentfd)
+        try:
+            state = os.fstat(directoryfd)
+            if (
+                not stat.S_ISDIR(state.st_mode) or
+                state.st_uid != 0 or state.st_gid != 1000 or
+                stat.S_IMODE(state.st_mode) != 0o2710
+            ):
+                raise PermissionError('unsafe architect socket directory')
+        finally:
+            os.close(directoryfd)
+    finally:
+        os.close(parentfd)
+
+
+def handleserviceclient(channel, peer):
+
+    try:
+        payload = bytearray()
+        while len(payload) <= MAXIMUMREQUEST and b'\n' not in payload:
+            block = channel.recv(min(4096, MAXIMUMREQUEST + 1 - len(payload)))
+            if not block:
+                break
+            payload.extend(block)
+        line, separator, _remainder = bytes(payload).partition(b'\n')
+        if not separator or not line or len(line) > MAXIMUMREQUEST:
+            raise ValueError('invalid architect request')
+        request = json.loads(line.decode('utf-8', errors='strict'))
+        response = handlerolerequest(request, peer)
+    except Exception:
+        response = {'status': 'error', 'message': 'role change failed'}
+    encoded = (json.dumps(
+        response, sort_keys=True, separators=(',', ':')) + '\n').encode('utf-8')
+    try:
+        channel.sendall(encoded)
+    except OSError:
+        pass
+    finally:
+        channel.close()
+
+
+def serve():
+
+    authbroker.ensure_role_line(MASTERFILE)
+    preparesocketdirectory(ARCHITECTSOCKET)
+    if os.path.lexists(ARCHITECTSOCKET):
+        state = os.lstat(ARCHITECTSOCKET)
+        if not stat.S_ISSOCK(state.st_mode):
+            raise PermissionError('unsafe architect socket path')
+        os.unlink(ARCHITECTSOCKET)
+    listener = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    try:
+        oldmask = os.umask(0o117)
+        try:
+            listener.bind(ARCHITECTSOCKET)
+        finally:
+            os.umask(oldmask)
+        state = os.lstat(ARCHITECTSOCKET)
+        if (
+            not stat.S_ISSOCK(state.st_mode) or
+            state.st_uid != 0 or state.st_gid != 1000 or
+            stat.S_IMODE(state.st_mode) != 0o660
+        ):
+            raise PermissionError('unsafe architect socket permissions')
+        listener.listen(8)
+        guilog('architect service ready')
+        while True:
+            channel, _ = listener.accept()
+            peer = peeridentity(channel)
+            if peer is None:
+                channel.close()
+                continue
+            handleserviceclient(channel, peer)
+    finally:
+        listener.close()
 
 
 def changerolecli():
 
-    # Role-changing subprocesses were intentionally removed: persisting a
-    # process-global role made one password entry an indefinite elevation.
-    guilog(
-        '> architect elevation is available only in the requesting session',
-        colour=ERRORCOLOUR,
-    )
-    return 1
+    if len(sys.argv) != 2 or sys.argv[1] not in ('to-master', 'to-architect'):
+        guilog('> use architect.py to-master or architect.py to-architect',
+               colour=ERRORCOLOUR)
+        return 2
+    target = 'architect' if sys.argv[1] == 'to-architect' else 'master'
+    password = ''
+    try:
+        password = sys.stdin.readline(authbroker.MAX_PASSWORD_CHARS + 2)
+    except Exception:
+        password = ''
+    if not password.endswith('\n') or '\n' in password[:-1]:
+        guilog('> invalid password input', colour=ERRORCOLOUR)
+        return 1
+    password = password[:-1]
+    if not changeroleprocess(target, password):
+        password = ''
+        return 1
+    password = ''
+    guilog(f'> role changed to {target}', colour=TEXTCOLOUR)
+    return 0
 
 
 # execute change role
 if __name__ == '__main__':
 
-    code = changerolecli()
+    if len(sys.argv) == 1 or (len(sys.argv) == 2 and sys.argv[1] == '--service'):
+        serve()
+        code = 0
+    else:
+        code = changerolecli()
 
     sys.exit(code)
