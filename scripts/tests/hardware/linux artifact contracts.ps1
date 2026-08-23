@@ -257,6 +257,10 @@ busybox="$root/bin/busybox"
 protected_inventory="$root/protected-roots.tsv"
 profiled_inventory="$root/profiled-python-entrypoints.tsv"
 
+for applet in blkid mountpoint; do
+    "$busybox" --list | "$busybox" grep -Fxq "$applet"
+done
+
 secure_protected_directory "$root"
 secure_protected_file "$root/init" 0555
 secure_protected_file "$protected_inventory" 0444

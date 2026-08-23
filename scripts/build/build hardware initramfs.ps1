@@ -51,6 +51,27 @@ function ConvertTo-WslPath {
     return ([string]($output | Select-Object -First 1)).Trim()
 }
 
+function Get-RequiredBusyBoxApplets {
+    param([Parameter(Mandatory)][string[]]$Sources)
+
+    $applets = [Collections.Generic.SortedSet[string]]::new(
+        [StringComparer]::Ordinal
+    )
+    foreach ($sourcePath in $Sources) {
+        $sourceText = Get-Content -Raw -LiteralPath $sourcePath
+        foreach ($match in [regex]::Matches(
+            $sourceText,
+            '"\$busybox"\s+([A-Za-z0-9_\[.-]+)'
+        )) {
+            $null = $applets.Add($match.Groups[1].Value)
+        }
+    }
+    if ($applets.Count -eq 0) {
+        throw 'The hardware boot scripts expose no discoverable BusyBox applet contract.'
+    }
+    @($applets)
+}
+
 $requiredFiles = @($busyBoxSource, $initSource, $recoverySource, $recoveryAuthSource, $pythonManifest, $pythonReleaseLock, $pythonRuntimeConfig, $bootPolicyBuilder, $ntfsCheckerBuilder)
 if (-not $Candidate314) {
     $requiredFiles += $pythonVerifier
@@ -179,6 +200,31 @@ $wslNtfsChecker = ConvertTo-WslPath -WindowsPath $ntfsCheckerSource
 $wslStage = ConvertTo-WslPath -WindowsPath $stageRoot
 $wslOutput = ConvertTo-WslPath -WindowsPath $outputPath
 $candidateMode = if ($Candidate314) { '1' } else { '0' }
+$requiredBusyBoxApplets = @(Get-RequiredBusyBoxApplets -Sources @(
+    $initSource,
+    $recoverySource
+))
+foreach ($bootCriticalApplet in @('blkid', 'mountpoint')) {
+    if ($bootCriticalApplet -cnotin $requiredBusyBoxApplets) {
+        throw "The boot scripts no longer expose the required BusyBox applet $bootCriticalApplet."
+    }
+}
+$availableBusyBoxApplets = @(
+    & wsl.exe -d Ubuntu --exec $wslBusyBox --list
+)
+if ($LASTEXITCODE -ne 0) {
+    throw 'The hardware initramfs BusyBox applet inventory could not be read.'
+}
+$missingBusyBoxApplets = @($requiredBusyBoxApplets | Where-Object {
+    $_ -cnotin $availableBusyBoxApplets
+})
+if ($missingBusyBoxApplets.Count -ne 0) {
+    throw (
+        'The hardware initramfs BusyBox lacks applets invoked by the boot scripts: ' +
+        ($missingBusyBoxApplets -join ', ')
+    )
+}
+$requiredBusyBoxAppletArgument = $requiredBusyBoxApplets -join ','
 
 $buildCommand = @'
 set -euo pipefail
@@ -196,6 +242,7 @@ recovery_script=${10}
 profiled_python_config=${11}
 boot_policy_manifest=${12}
 recovery_auth_source=${13}
+required_busybox_applets=${14}
 umask 022
 export LC_ALL=C
 
@@ -231,6 +278,15 @@ cp -- "$recovery_script" "$rootfs/angel-recovery"
 cp -- "$busybox" "$rootfs/bin/sh"
 cp -- "$busybox" "$rootfs/bin/mdev"
 chmod 0755 "$rootfs/bin/busybox" "$rootfs/bin/sh" "$rootfs/bin/mdev" "$rootfs/init" "$rootfs/angel-recovery"
+saved_ifs=$IFS
+IFS=,
+for applet in $required_busybox_applets; do
+    "$rootfs/bin/busybox" --list | grep -Fxq "$applet" || {
+        echo "Staged initramfs BusyBox lacks required applet: $applet" >&2
+        exit 1
+    }
+done
+IFS=$saved_ifs
 
 # Destructive recovery must remain usable when the installed Python runtime is
 # the component which failed.  Build a small, initramfs-native verifier for the
@@ -725,7 +781,7 @@ sha256sum "$output"
 $buildExitCode = 1
 $normalizedBuildCommand = $buildCommand.Replace("`r", '') + "`n# end"
 $normalizedBuildCommand |
-    & wsl.exe -d Ubuntu -u root --exec bash -s -- $wslBusyBox $wslInit $wslFirmware $wslStage $wslOutput $wslPythonManifest $wslPythonReleaseLock $wslNtfsChecker $candidateMode $wslRecovery $wslPythonRuntimeConfig $wslBootPolicyManifest $wslRecoveryAuth
+    & wsl.exe -d Ubuntu -u root --exec bash -s -- $wslBusyBox $wslInit $wslFirmware $wslStage $wslOutput $wslPythonManifest $wslPythonReleaseLock $wslNtfsChecker $candidateMode $wslRecovery $wslPythonRuntimeConfig $wslBootPolicyManifest $wslRecoveryAuth $requiredBusyBoxAppletArgument
 $buildExitCode = $LASTEXITCODE
 if ($buildExitCode -ne 0) {
     throw "Hardware initramfs build failed (exit code $buildExitCode)."
