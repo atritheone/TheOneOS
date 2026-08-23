@@ -11,6 +11,4 @@ lock the identity folder.
 
 create brick executable language - bpr.
 
-create t1os updater.
-
 open source anti-virus.

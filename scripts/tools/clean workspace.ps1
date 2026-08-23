@@ -262,6 +262,7 @@ function Assert-RetainedProducts {
     $required = @(
         'command_centre.exe',
         't1os_usb_flasher.exe',
+        't1os_usb_updater.exe',
         'environment/software/storage.img',
         'environment/software/t1os-root.vdi',
         'environment/software/t1os-root.vmdk',
@@ -579,6 +580,9 @@ Remove-ElectronPackaging -ProjectRelative 'software/command centre' `
 Remove-ElectronPackaging -ProjectRelative 'software/usb flasher' `
     -PortableRelative 'software/usb flasher/release/The One OS USB Flasher Portable.exe' `
     -RetainedRelative 't1os_usb_flasher.exe'
+Remove-ElectronPackaging -ProjectRelative 'software/usb updater' `
+    -PortableRelative 'software/usb updater/release/The One OS USB Updater Portable.exe' `
+    -RetainedRelative 't1os_usb_updater.exe'
 
 if (-not $SkipUbuntu) {
     Invoke-UbuntuCleanup

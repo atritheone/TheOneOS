@@ -1,0 +1,78 @@
+{
+  "name": "t1os-usb-updater",
+  "productName": "The One OS USB Updater",
+  "version": "0.32.1",
+  "private": true,
+  "author": "The One OS project",
+  "description": "Update an existing The One OS USB without erasing its user data.",
+  "main": "dist-electron/main.js",
+  "scripts": {
+    "dev": "npm run build:main && concurrently -k \"vite --port 5175\" \"wait-on tcp:5175 && cross-env VITE_DEV_SERVER_URL=http://localhost:5175 electron .\"",
+    "build:main": "tsc -p tsconfig.electron.json",
+    "build": "npm run build:main && vite build",
+    "typecheck": "tsc --noEmit && tsc -p tsconfig.electron.json --noEmit",
+    "portable": "npm run build && electron-builder --win portable --x64"
+  },
+  "dependencies": {
+    "react": "^19.2.8",
+    "react-dom": "^19.2.8"
+  },
+  "devDependencies": {
+    "@types/node": "^26.2.0",
+    "@types/react": "^19.2.18",
+    "@types/react-dom": "^19.2.4",
+    "@vitejs/plugin-react": "^6.0.5",
+    "7zip-bin": "^5.2.0",
+    "concurrently": "^10.0.5",
+    "cross-env": "^10.1.0",
+    "electron": "^43.4.0",
+    "electron-builder": "^26.15.3",
+    "typescript": "^7.0.2",
+    "vite": "^8.2.1",
+    "wait-on": "^9.1.0"
+  },
+  "allowScripts": {
+    "electron@43.4.0": true
+  },
+  "build": {
+    "appId": "t1os.usb-updater",
+    "productName": "The One OS USB Updater",
+    "artifactName": "The One OS USB Updater Portable.${ext}",
+    "asar": true,
+    "directories": {
+      "output": "release",
+      "buildResources": "build"
+    },
+    "files": [
+      "dist/**/*",
+      "dist-electron/**/*",
+      "package.json"
+    ],
+    "extraResources": [
+      {
+        "from": "../../flash/T1OS Logo - Black Transparent.png",
+        "to": "t1os-logo-black-transparent.png"
+      },
+      {
+        "from": "../../scripts/deployment/apply t1os usb update.ps1",
+        "to": "scripts/apply t1os usb update.ps1"
+      },
+      {
+        "from": "node_modules/7zip-bin/win/x64/7za.exe",
+        "to": "tools/7za.exe"
+      }
+    ],
+    "win": {
+      "icon": "../../flash/T1OS Logo - Black Transparent.png",
+      "requestedExecutionLevel": "requireAdministrator",
+      "target": [
+        {
+          "target": "portable",
+          "arch": [
+            "x64"
+          ]
+        }
+      ]
+    }
+  }
+}

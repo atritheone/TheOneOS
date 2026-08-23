@@ -11,7 +11,9 @@
 # Locally packaged application binaries
 /command_centre.exe
 /t1os_usb_flasher.exe
-/flash/
+/t1os_usb_updater.exe
+/flash/*
+!/flash/T1OS Logo - Black Transparent.png
 
 # Generated and downloaded runtime payloads
 /source/software/
