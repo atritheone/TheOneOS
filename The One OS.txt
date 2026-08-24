@@ -2,6 +2,15 @@
 
 ## todo
 
+expand copying, replacing etc. in array.
+
+optimise web video playback.
+
+add recovery updated to usb updater.
+
+merge usb flasher and updater.
+
+add drag select box to expanse.
 
 add native rar compression and extraction.
 

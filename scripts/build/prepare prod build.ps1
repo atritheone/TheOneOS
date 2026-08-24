@@ -1,6 +1,8 @@
 [CmdletBinding()]
 param(
-    [string]$Version
+    [string]$Version,
+
+    [string]$ImagePath
 )
 
 $ErrorActionPreference = 'Stop'
@@ -10,6 +12,10 @@ $mountScript = Join-Path $PSScriptRoot '..\deployment\mount.ps1'
 $unmountScript = Join-Path $PSScriptRoot '..\deployment\unmount.ps1'
 $mountPoint = '/mnt/t1fs'
 $sourceSettings = Join-Path $projectRoot 'source\settings'
+if ([string]::IsNullOrWhiteSpace($ImagePath)) {
+    $ImagePath = Join-Path $projectRoot 'environment\software\storage.img'
+}
+$ImagePath = [IO.Path]::GetFullPath($ImagePath)
 
 foreach ($requiredScript in @($commonScript, $mountScript, $unmountScript)) {
     if (-not (Test-Path -LiteralPath $requiredScript -PathType Leaf)) {
@@ -43,16 +49,16 @@ try {
     Write-Host 'Checking the disk mount status...'
     if (-not (Test-T1OSDiskMounted -MountPoint $mountPoint)) {
         Write-Host 'The disk is unmounted. Mounting it now...'
-        & pwsh -NoLogo -NoProfile -NonInteractive -File $mountScript
+        & pwsh -NoLogo -NoProfile -NonInteractive -File $mountScript -ImagePath $ImagePath
         if ($LASTEXITCODE -ne 0) {
             throw "The disk could not be mounted (exit code $LASTEXITCODE)."
         }
     }
     else {
         Write-Host "The disk is already mounted at $mountPoint."
-        & pwsh -NoLogo -NoProfile -NonInteractive -File $mountScript
+        & pwsh -NoLogo -NoProfile -NonInteractive -File $mountScript -ImagePath $ImagePath
         if ($LASTEXITCODE -ne 0) {
-            throw "The existing mount could not be verified as storage.img (exit code $LASTEXITCODE)."
+            throw "The existing mount could not be verified as $ImagePath (exit code $LASTEXITCODE)."
         }
     }
 
@@ -489,7 +495,7 @@ catch {
 finally {
     if ($shouldUnmount) {
         Write-Host 'Unmounting the prepared production disk...'
-        & pwsh -NoLogo -NoProfile -NonInteractive -File $unmountScript
+        & pwsh -NoLogo -NoProfile -NonInteractive -File $unmountScript -ImagePath $ImagePath
         if ($LASTEXITCODE -ne 0) {
             $unmountError = "The disk could not be unmounted (exit code $LASTEXITCODE)."
         }

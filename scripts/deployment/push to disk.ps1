@@ -12,7 +12,9 @@ param(
 
     [switch]$Fast,
 
-    [switch]$Full
+    [switch]$Full,
+
+    [string]$ImagePath
 )
 
 $ErrorActionPreference = 'Stop'
@@ -55,7 +57,13 @@ $resourceSource = Join-Path $projectRoot 'resource'
 $logoSource = Join-Path $resourceSource 'logos'
 $driveIconSource = Join-Path $projectRoot 'flash\T1OS Logo - Black Transparent.ico'
 $fatalScreenSource = Join-Path $projectRoot 'flash\red_screen_of_death.png'
-$imagePath = Join-Path $projectRoot 'environment\software\storage.img'
+if ([string]::IsNullOrWhiteSpace($ImagePath)) {
+    $ImagePath = Join-Path $projectRoot 'environment\software\storage.img'
+}
+else {
+    $ImagePath = [IO.Path]::GetFullPath($ImagePath)
+}
+$imagePath = $ImagePath
 $mountPoint = if ($UsbDrive) { '/mnt/t1drive' } else { '/mnt/t1fs' }
 $buildDestination = "$mountPoint/the one/build"
 $bootDestination = "$mountPoint/boot"
@@ -278,7 +286,7 @@ $deploymentStatePath = if ($UsbDrive) {
     Join-Path $usbTarget.Root 'the one\settings\usb update state.json'
 }
 else {
-    Join-Path $projectRoot 'environment\software\storage.img update state.json'
+    "$imagePath update state.json"
 }
 $targetIdentity = if ($UsbDrive) {
     'usb|{0}|{1}|{2}|{3}' -f @(
@@ -451,7 +459,7 @@ try {
 
         Write-Host 'The disk is unmounted. It will remain mounted inside one controlled WSL process for the complete sync.'
         Assert-T1OSFilesystemHealthy -ImagePath $imagePath -Operation 'pushing files to it'
-        $wslImagePath = "$wslProjectRoot/environment/software/storage.img"
+        $wslImagePath = ConvertTo-WslPath -WindowsPath $imagePath
     }
     $wslBuildSource = "$wslProjectRoot/source/build software"
     $wslBootSource = "$wslProjectRoot/source/boot"

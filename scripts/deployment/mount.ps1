@@ -1,6 +1,8 @@
 [CmdletBinding()]
 param(
-    [switch]$ReadOnly
+    [switch]$ReadOnly,
+
+    [string]$ImagePath
 )
 
 $ErrorActionPreference = 'Stop'
@@ -9,7 +11,10 @@ $environmentRoot = Join-Path $projectRoot 'environment\software'
 . (Join-Path $PSScriptRoot '..\common.ps1')
 Set-Location -LiteralPath $environmentRoot
 
-$imagePath = Join-Path $environmentRoot 'storage.img'
+if ([string]::IsNullOrWhiteSpace($ImagePath)) {
+    $ImagePath = Join-Path $environmentRoot 'storage.img'
+}
+$imagePath = [IO.Path]::GetFullPath($ImagePath)
 $mountPoint = '/mnt/t1fs'
 $mountMode = if ($ReadOnly) { 'ro' } else { 'rw' }
 
@@ -21,18 +26,18 @@ Write-Host 'Locating the disk image in WSL...'
 $wslImageOutput = & wsl.exe --exec wslpath -a $imagePath
 $wslPathExitCode = $LASTEXITCODE
 if ($wslPathExitCode -ne 0 -or -not $wslImageOutput) {
-    throw 'Could not translate the storage.img path for WSL.'
+    throw "Could not translate the disk image path for WSL: $imagePath"
 }
 $wslImagePath = ([string]($wslImageOutput | Select-Object -First 1)).Trim()
 if ([string]::IsNullOrWhiteSpace($wslImagePath)) {
-    throw 'WSL returned an empty path for storage.img.'
+    throw "WSL returned an empty path for the disk image: $imagePath"
 }
 
 if (-not (Test-T1OSDiskMounted -MountPoint $mountPoint)) {
     Assert-T1OSFilesystemHealthy -ImagePath $imagePath -Operation "mounting it $mountMode"
 }
 
-Write-Host "Mounting storage.img at $mountPoint ($mountMode)..."
+Write-Host "Mounting $imagePath at $mountPoint ($mountMode)..."
 $mountCommand = @'
 set -eu
 
@@ -82,7 +87,7 @@ if nsenter -t 1 -m -- mountpoint -q "$mount_point"; then
         echo "$mount_point is mounted from a different source." >&2
         exit 1
     fi
-    echo "Disk is already mounted from storage.img."
+        echo "Disk is already mounted from the requested image."
     exit 0
 fi
 
@@ -101,7 +106,7 @@ fi
 if ! verify_image_mount; then
     nsenter -t 1 -m -- umount "$mount_point" 2>/dev/null || true
     cleanup_unmounted_image_loops
-    echo "storage.img did not remain mounted at $mount_point." >&2
+    echo "The requested disk image did not remain mounted at $mount_point." >&2
     exit 1
 fi
 
@@ -110,12 +115,12 @@ echo "Mounted $(nsenter -t 1 -m -- findmnt -rn -o SOURCE -T "$mount_point") from
 
 & wsl.exe -u root --exec sh -c $mountCommand sh $wslImagePath $mountPoint $mountMode
 if ($LASTEXITCODE -ne 0) {
-    throw "WSL could not mount storage.img (exit code $LASTEXITCODE)."
+    throw "WSL could not mount the disk image (exit code $LASTEXITCODE)."
 }
 
 & wsl.exe -u root --exec nsenter -t 1 -m -- sh -c 'mountpoint -q "$2" && source=$(findmnt -rn -o SOURCE -T "$2" | head -n 1) && source=${source%%\[*} && case "$source" in /dev/loop*) backing=$(losetup -n -O BACK-FILE "$source" | head -n 1); [ "$(readlink -f "$backing")" = "$(readlink -f "$1")" ] || exit 1;; *) exit 1;; esac && options=",$(findmnt -rn -o OPTIONS -T "$2" | head -n 1)," && case "$3:$options" in ro:*,ro,*|rw:*,rw,*) exit 0;; *) exit 1;; esac' sh $wslImagePath $mountPoint $mountMode
 if ($LASTEXITCODE -ne 0) {
-    throw "The mount command completed, but $mountPoint is not backed by storage.img in $mountMode mode."
+    throw "The mount command completed, but $mountPoint is not backed by $imagePath in $mountMode mode."
 }
 
 Write-Host "Disk mounted at $mountPoint ($mountMode)."

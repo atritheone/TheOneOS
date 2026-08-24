@@ -11,6 +11,9 @@ $removedBytes = [int64]0
 $plannedBytes = [int64]0
 $protected = [System.Collections.Generic.List[string]]::new()
 $actions = [System.Collections.Generic.List[object]]::new()
+$retainedProductPaths = [System.Collections.Generic.HashSet[string]]::new(
+    [System.StringComparer]::OrdinalIgnoreCase
+)
 
 function Get-DirectoryBytes {
     param([Parameter(Mandatory)][string]$Path)
@@ -68,6 +71,30 @@ function Add-ProtectedPath {
     Write-Host "PROTECTED: $message" -ForegroundColor Yellow
 }
 
+function Add-RetainedProductPath {
+    param([Parameter(Mandatory)][string]$Path)
+
+    $fullPath = [System.IO.Path]::GetFullPath($Path).TrimEnd('\')
+    [void](Get-ProjectRelativePath -Path $fullPath)
+    [void]$script:retainedProductPaths.Add($fullPath)
+}
+
+function Get-OverlappingRetainedProduct {
+    param([Parameter(Mandatory)][string]$Path)
+
+    $fullPath = [System.IO.Path]::GetFullPath($Path).TrimEnd('\')
+    $pathPrefix = $fullPath + [System.IO.Path]::DirectorySeparatorChar
+    foreach ($retainedPath in $retainedProductPaths) {
+        $retainedPrefix = $retainedPath + [System.IO.Path]::DirectorySeparatorChar
+        if ($fullPath.Equals($retainedPath, [System.StringComparison]::OrdinalIgnoreCase) -or
+            $fullPath.StartsWith($retainedPrefix, [System.StringComparison]::OrdinalIgnoreCase) -or
+            $retainedPath.StartsWith($pathPrefix, [System.StringComparison]::OrdinalIgnoreCase)) {
+            return $retainedPath
+        }
+    }
+    return $null
+}
+
 function Remove-ProjectTarget {
     param(
         [Parameter(Mandatory)][string]$Path,
@@ -78,6 +105,11 @@ function Remove-ProjectTarget {
         return
     }
     $relative = Get-ProjectRelativePath -Path $Path
+    $retainedPath = Get-OverlappingRetainedProduct -Path $Path
+    if ($null -ne $retainedPath) {
+        Add-ProtectedPath -Path $Path -Reason "overlaps retained product $(Get-ProjectRelativePath -Path $retainedPath)"
+        return
+    }
     $item = Get-Item -LiteralPath $Path -Force
     # OneDrive Files On-Demand marks ordinary hydrated entries as reparse
     # points. LinkType distinguishes actual junctions/symbolic links from that
@@ -259,16 +291,57 @@ function Remove-GitIgnoredBuildProducts {
 }
 
 function Assert-RetainedProducts {
+    function Assert-NonEmptyFile {
+        param([Parameter(Mandatory)][string]$Path)
+
+        $relative = Get-ProjectRelativePath -Path $Path
+        if (-not (Test-Path -LiteralPath $Path -PathType Leaf)) {
+            throw "Required retained product is missing: $relative"
+        }
+        if ((Get-Item -LiteralPath $Path).Length -eq 0) {
+            throw "Required retained product is empty: $relative"
+        }
+        Add-RetainedProductPath -Path $Path
+    }
+
+    function Get-LatestVersionedHardwareItem {
+        param(
+            [Parameter(Mandatory)][string]$NamePattern,
+            [switch]$Directory
+        )
+
+        $hardwarePath = Join-Path $projectRoot 'environment/hardware'
+        $items = if ($Directory) {
+            Get-ChildItem -LiteralPath $hardwarePath -Force -Directory
+        }
+        else {
+            Get-ChildItem -LiteralPath $hardwarePath -Force -File
+        }
+        $candidates = foreach ($item in $items) {
+            if ($item.Name -notmatch $NamePattern) {
+                continue
+            }
+            [pscustomobject]@{
+                Item = $item
+                NumericVersion = [decimal]::Parse(
+                    $Matches['numeric'],
+                    [System.Globalization.CultureInfo]::InvariantCulture
+                )
+                Suffix = $Matches['suffix'].ToLowerInvariant()
+            }
+        }
+        return $candidates |
+            Sort-Object NumericVersion, Suffix, @{ Expression = { $_.Item.LastWriteTimeUtc } } -Descending |
+            Select-Object -First 1 -ExpandProperty Item
+    }
+
     $required = @(
         'command_centre.exe',
         't1os_usb_flasher.exe',
         't1os_usb_updater.exe',
         'environment/software/storage.img',
-        'environment/software/t1os-root.vdi',
-        'environment/software/t1os-root.vmdk',
         'environment/software/t1os-boot.iso',
         'environment/hardware/t1os-hardware-usb.img',
-        'environment/hardware/The One OS 0.31.t1os',
         'environment/hardware/firmware.tar.zst',
         'environment/hardware/modules.tar.zst',
         'environment/hardware/boot/vmlinuz-hardware',
@@ -281,12 +354,49 @@ function Assert-RetainedProducts {
         'development/roothealth/engine/configure.ac'
     )
     foreach ($relative in $required) {
-        $path = Join-Path $projectRoot $relative
-        if (-not (Test-Path -LiteralPath $path -PathType Leaf)) {
-            throw "Required retained product is missing: $relative"
+        Assert-NonEmptyFile -Path (Join-Path $projectRoot $relative)
+    }
+
+    $virtualDisks = @(
+        'environment/software/t1os-root.vdi',
+        'environment/software/t1os-root.vmdk'
+    ) | ForEach-Object { Join-Path $projectRoot $_ } |
+        Where-Object { Test-Path -LiteralPath $_ -PathType Leaf }
+    if ($virtualDisks.Count -eq 0) {
+        throw 'Required retained virtual disk is missing: environment/software/t1os-root.(vdi|vmdk)'
+    }
+    foreach ($virtualDisk in $virtualDisks) {
+        Assert-NonEmptyFile -Path $virtualDisk
+    }
+
+    # Release names advance independently of this cleanup script. Retain the
+    # newest base release and, when present, the newest patch/update products.
+    $latestRelease = Get-LatestVersionedHardwareItem -NamePattern `
+        '^The One OS (?<numeric>[0-9]+\.[0-9]+)(?<suffix>[a-z]*)\.t1os$'
+    if ($null -eq $latestRelease) {
+        throw 'Required retained hardware release is missing: environment/hardware/The One OS <version>.t1os'
+    }
+    Assert-NonEmptyFile -Path $latestRelease.FullName
+
+    $latestUpdate = Get-LatestVersionedHardwareItem -NamePattern `
+        '^The One OS [0-9]+\.[0-9]+[a-z]* to (?<numeric>[0-9]+\.[0-9]+)(?<suffix>[a-z]*) Update\.t1os$'
+    if ($null -ne $latestUpdate) {
+        Assert-NonEmptyFile -Path $latestUpdate.FullName
+    }
+
+    $latestUpdaterBundle = Get-LatestVersionedHardwareItem -Directory -NamePattern `
+        '^(?<numeric>[0-9]+\.[0-9]+)(?<suffix>[a-z]*) USB Updater$'
+    if ($null -ne $latestUpdaterBundle) {
+        Add-RetainedProductPath -Path $latestUpdaterBundle.FullName
+        Assert-NonEmptyFile -Path (Join-Path $latestUpdaterBundle.FullName 'The One OS USB Updater Portable.exe')
+        $bundledUpdates = @(Get-ChildItem -LiteralPath $latestUpdaterBundle.FullName -Force -File |
+            Where-Object Name -Match '^The One OS [0-9]+\.[0-9]+[a-z]* to [0-9]+\.[0-9]+[a-z]* Update\.t1os$')
+        if ($bundledUpdates.Count -eq 0) {
+            $relative = Get-ProjectRelativePath -Path $latestUpdaterBundle.FullName
+            throw "Required update package is missing from retained USB updater bundle: $relative"
         }
-        if ((Get-Item -LiteralPath $path).Length -eq 0) {
-            throw "Required retained product is empty: $relative"
+        foreach ($bundledUpdate in $bundledUpdates) {
+            Assert-NonEmptyFile -Path $bundledUpdate.FullName
         }
     }
 }

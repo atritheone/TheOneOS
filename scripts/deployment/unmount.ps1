@@ -1,10 +1,15 @@
 [CmdletBinding()]
-param()
+param(
+    [string]$ImagePath
+)
 
 $ErrorActionPreference = 'Stop'
 $projectRoot = (Resolve-Path -LiteralPath (Join-Path $PSScriptRoot '..\..')).Path
 $environmentRoot = Join-Path $projectRoot 'environment\software'
-$imagePath = Join-Path $environmentRoot 'storage.img'
+if ([string]::IsNullOrWhiteSpace($ImagePath)) {
+    $ImagePath = Join-Path $environmentRoot 'storage.img'
+}
+$imagePath = [IO.Path]::GetFullPath($ImagePath)
 $mountPoint = '/mnt/t1fs'
 
 if (-not (Test-Path -LiteralPath $imagePath -PathType Leaf)) {
@@ -14,7 +19,7 @@ if (-not (Test-Path -LiteralPath $imagePath -PathType Leaf)) {
 $wslImageOutput = & wsl.exe --exec wslpath -a $imagePath
 $wslPathExitCode = $LASTEXITCODE
 if ($wslPathExitCode -ne 0 -or -not $wslImageOutput) {
-    throw 'Could not translate the storage.img path for WSL.'
+    throw "Could not translate the disk image path for WSL: $imagePath"
 }
 $wslImagePath = ([string]($wslImageOutput | Select-Object -First 1)).Trim()
 

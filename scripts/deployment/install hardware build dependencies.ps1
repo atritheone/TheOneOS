@@ -62,6 +62,7 @@ $packages = @(
     'python3-venv',
     'python3-mako',
     'python3-yaml',
+    'ncurses-term',
     'llvm-dev',
     'libclang-dev',
     'libpolly-18-dev',
@@ -129,6 +130,13 @@ fi
 for module_name in glib-2.0 gobject-2.0 gmodule-2.0; do
     pkg-config --exists "$module_name" || {
         echo "Installed package set is missing pkg-config module: $module_name" >&2
+        exit 127
+    }
+done
+
+for terminfo_entry in /usr/share/terminfo/l/linux /usr/share/terminfo/L/LFT-PC850; do
+    [ -s "$terminfo_entry" ] || {
+        echo "Installed package set is missing required terminfo entry: $terminfo_entry" >&2
         exit 127
     }
 done
