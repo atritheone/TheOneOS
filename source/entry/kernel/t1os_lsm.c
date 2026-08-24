@@ -1052,7 +1052,9 @@ static bool t1os_special_write_allowed(const char *path)
 		return false;
 	}
 
-	/* /master/<username>/... → startup only (plus architect via role above) */
+	/* User programs executed by the immutable Runner have the same ordinary
+	 * home-tree data access as graphical user applications.  The separate
+	 * protected-root and special-path rules still deny system mutation. */
 	if (!strncmp(path, "/master/", 8)) {
 		if (t1os_is_startup_process())
 			return true;
@@ -1060,7 +1062,8 @@ static bool t1os_special_write_allowed(const char *path)
 			return true;
 		if (t1os_is_goddess_process())
 			return true;
-		if (t1os_domain_is(T1OS_DOMAIN_DESKTOP) ||
+		if (t1os_domain_is(T1OS_DOMAIN_RUNNER) ||
+		    t1os_domain_is(T1OS_DOMAIN_DESKTOP) ||
 		    t1os_domain_is(T1OS_DOMAIN_BRICK) ||
 		    t1os_domain_is(T1OS_DOMAIN_VIDEO) ||
 		    t1os_domain_is(T1OS_DOMAIN_SETTINGS) ||
@@ -1259,6 +1262,10 @@ static bool t1os_confidential_read_allowed(const char *path)
 		return t1os_is_goddess_process() ||
 		       t1os_is_startup_process() ||
 		       t1os_is_operationsserver_process() ||
+		       /* Runner needs read-only access to the selected user source.
+			* Its immutable entry point separately confines targets to /master,
+			* /software, or mounted volumes; write policy remains unchanged. */
+		       t1os_domain_is(T1OS_DOMAIN_RUNNER) ||
 		       t1os_domain_is(T1OS_DOMAIN_EXPANSE) ||
 		       t1os_domain_is(T1OS_DOMAIN_DESKTOP) ||
 		       t1os_domain_is(T1OS_DOMAIN_BRICK) ||

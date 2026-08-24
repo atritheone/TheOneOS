@@ -76,6 +76,9 @@ def testpolicycontracts():
         'static bool t1os_runner_launch(',
         'launcher == T1OS_DOMAIN_BRICK',
         't1os_runner_launch(target, path)',
+        'Runner needs read-only access to the selected user source.',
+        'User programs executed by the immutable Runner have the same ordinary',
+        't1os_domain_is(T1OS_DOMAIN_RUNNER) ||',
     )
 
 
