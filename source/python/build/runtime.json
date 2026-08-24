@@ -120,6 +120,11 @@
       },
       {
         "root": "build_software",
+        "path": "runner/runner.py",
+        "destination": "/the one/build/runner/runner.py"
+      },
+      {
+        "root": "build_software",
         "path": "settings/settings.py",
         "destination": "/the one/build/settings/settings.py"
       },

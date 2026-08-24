@@ -30,6 +30,7 @@
     {"id":"angel.recovery-authenticator","script":"scripts/tests/test recovery authenticator.ps1","profile":"wsl","inputs":["source/entry/recoveryauth/**","source/build software/broker/broker.py"]},
     {"id":"angel.voice","script":"scripts/tests/test angel voice.py","profile":"pure"},
     {"id":"security.authentication-hardening","script":"scripts/tests/test authentication hardening.py","profile":"pure"},
+    {"id":"security.python-runner","script":"scripts/tests/test python runner.py","profile":"pure"},
     {"id":"boot.animation-lifecycle","script":"scripts/tests/test boot animation lifecycle.py","profile":"pure"},
     {"id":"chromium.fonts","script":"scripts/tests/test chromium fonts.ps1","profile":"wsl"},
     {"id":"chromium.media-decode-service","script":"scripts/tests/test chromium media decode service.py","profile":"pure"},

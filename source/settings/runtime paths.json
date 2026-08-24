@@ -1,5 +1,5 @@
 {
-  "schema": 1,
+  "schema": 2,
   "runtime_roots": {
     "boot": "/boot",
     "catalogue": "/the one/catalogue",
@@ -39,6 +39,67 @@
     "/opt",
     "/srv"
   ],
+  "minimum_production_inventory": {
+    "packaged_common": [
+      "/boot",
+      "/the one/build",
+      "/the one/catalogue",
+      "/the one/drivers/settings",
+      "/the one/drivers/tools",
+      "/the one/resources",
+      "/the one/settings/media",
+      "/the one/settings/network",
+      "/the one/settings/runtime paths.json",
+      "/the one/settings/t1osversion.txt",
+      "/the one/settings/terminfo",
+      "/the one/settings/virtualbox",
+      "/the one/software"
+    ],
+    "packaged_hardware_additions": [
+      "/the one/drivers/firmware",
+      "/the one/drivers/modules",
+      "/the one/settings/audio/audioserver.json",
+      "/the one/settings/hardware-root.marker",
+      "/the one/settings/recovery"
+    ],
+    "created_before_handoff": [
+      "/.ephemeral",
+      "/.rubbish",
+      "/software",
+      "/the one/drivers/control",
+      "/the one/drivers/nodes",
+      "/the one/drivers/processes",
+      "/the one/drivers/state",
+      "/the one/logs",
+      "/the one/software/python/pip"
+    ],
+    "created_by_goddess": [
+      "/the one/settings/array",
+      "/the one/settings/audio",
+      "/the one/settings/brick",
+      "/the one/settings/chromium",
+      "/the one/settings/display",
+      "/the one/settings/expanse",
+      "/the one/settings/mouse",
+      "/the one/settings/operations centre",
+      "/the one/settings/time",
+      "/the one/settings/write"
+    ],
+    "created_by_startup": [
+      "/master",
+      "/the one/master"
+    ],
+    "created_after_authentication": [
+      "/the one/settings/session"
+    ]
+  },
+  "creation_parent_metadata": {
+    "/": {"uid": 0, "gid": 0, "mode": "0755"},
+    "/the one": {"uid": 0, "gid": 0, "mode": "0755"},
+    "/the one/drivers": {"uid": 0, "gid": 0, "mode": "0755"},
+    "/the one/settings": {"uid": 0, "gid": 0, "mode": "0755"},
+    "/the one/software/python": {"uid": 0, "gid": 0, "mode": "0755"}
+  },
   "scope": {
     "t1os_runtime": true,
     "storage_image": true,

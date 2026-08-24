@@ -397,6 +397,9 @@ class ArchitectTests(unittest.TestCase):
         architect.currentrole = "master"
         self.assertEqual(architect.loadrole(), "master")
         self.assertFalse(architect.check("/the one/build/anything"))
+        self.assertFalse(architect.check("/the one/software/anything"))
+        self.assertFalse(architect.check("/the one/catalogue/anything"))
+        self.assertTrue(architect.check("/.ephemeral/anything"))
 
         with mock.patch.object(
             architect, "requestrolechange",
@@ -410,6 +413,8 @@ class ArchitectTests(unittest.TestCase):
         architect.currentrole = "architect"
         self.assertEqual(architect.loadrole(), "architect")
         self.assertTrue(architect.check("/the one/build/anything"))
+        self.assertTrue(architect.check("/the one/software/anything"))
+        self.assertTrue(architect.check("/the one/catalogue/anything"))
 
         with mock.patch.object(
             architect, "requestrolechange",

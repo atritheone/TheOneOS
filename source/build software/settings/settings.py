@@ -2910,7 +2910,7 @@ def openroledialog(stage, target):
     if stage != 'warning' or target != 'architect':
         return False
     message = (
-        'architect can modify anything in the operating system. '
+        'architect can modify near anything in the operating system. '
         'becoming so can lead to irreparable damage to the system.')
     accept = 'continue'
     ROLEPROMPTSEQUENCE += 1

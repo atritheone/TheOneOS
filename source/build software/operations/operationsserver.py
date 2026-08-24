@@ -106,6 +106,7 @@ MASTERIMAGEIMPORTROOT = '/the one/settings/master/images'
 MASTERIMAGEEXTERNALROOT = '/.ephemeral/volumes'
 MASTERIMAGEIMPORTMAXBYTES = 64 * 1024 * 1024
 DESKTOPACTIONWORKER = '/the one/build/expanse/expanse.py'
+PYTHONRUNNER = '/the one/build/runner/runner.py'
 DESKTOPACTIONTIMEOUT = 300.0
 DESKTOPACTIONMAXIMUMOUTPUT = 64 * 1024
 RTCSETTIME = 0x4024700A
@@ -127,7 +128,7 @@ APPLICATIONCATALOGUE = {
         'name': 'array', 'profile': 'desktop', 'arguments': 'array',
     },
     '/the one/build/brick/brick.py': {
-        'name': 'brick', 'profile': 'brick', 'arguments': 'brick',
+        'name': 'brick', 'profile': 'brick', 'arguments': 'none',
         'environment': {'BRICK_WINDOW': frozenset(('0', '1'))},
     },
     '/the one/build/calculator/calculator.py': {
@@ -153,6 +154,10 @@ APPLICATIONCATALOGUE = {
     },
     '/the one/build/snap/snap.py': {
         'name': 'snap', 'profile': 'snap', 'arguments': 'none',
+    },
+    PYTHONRUNNER: {
+        'name': 'python runner', 'profile': 'runner',
+        'arguments': 'python', 'public': False,
     },
     '/the one/build/viewer/viewer.py': {
         'name': 'viewer', 'profile': 'desktop', 'arguments': 'files',
@@ -949,7 +954,7 @@ def operationpermission(info):
 
 def dropsandboxidentity():
 
-    """Drop catalogue/untrusted children before their first Python opcode."""
+    """Drop catalogue/runner children before their first Python opcode."""
 
     resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
     resource.setrlimit(resource.RLIMIT_NOFILE, (1024, 1024))
@@ -1012,12 +1017,10 @@ def cataloguearguments(kind, arguments):
         if len(values) > 1:
             raise ValueError('arguments denied')
         return [userpath(value) for value in values]
-    if kind == 'brick':
-        if not values:
-            return []
-        if len(values) < 2 or values[0] != '--run-file':
+    if kind == 'python':
+        if not values or len(values) > 7:
             raise ValueError('arguments denied')
-        target = userpath(values[1])
+        target = userpath(values[0])
         if not target.lower().endswith('.py') or not (
             target == '/master' or target.startswith('/master/') or
             target == '/.ephemeral/volumes' or
@@ -1025,14 +1028,14 @@ def cataloguearguments(kind, arguments):
             target == '/software' or target.startswith('/software/')
         ):
             raise ValueError('Python file denied')
-        trailing = values[2:]
+        trailing = values[1:]
         if any(
             len(value.encode('utf-8')) > 256 or
             any(character in value for character in ('\x00', '\n', '\r'))
             for value in trailing
         ):
             raise ValueError('Python arguments denied')
-        return ['--run-file', target, *trailing]
+        return [target, *trailing]
     if kind == 'files':
         return [userpath(value) for value in values]
     if kind == 'array':
@@ -1588,6 +1591,8 @@ def handlecataloguelist(request):
         for path, policy in sorted(
                 APPLICATIONCATALOGUE.items(),
                 key=lambda item: str(item[1].get('name') or '').casefold()):
+            if policy.get('public', True) is not True:
+                continue
             name = str(policy.get('name') or '').strip().lower()
             applications.append({
                 'name': name,
@@ -1914,9 +1919,7 @@ def handlevmtestlaunch(request):
                 '/the one/build/array/array.py',
                 ['--open-item', VMTESTOPENGL], {}),
             'creep-self-test': (
-                '/the one/build/brick/brick.py',
-                ['--run-file', VMTESTCREEP, '--self-test'],
-                {'BRICK_WINDOW': '0'}),
+                PYTHONRUNNER, [VMTESTCREEP, '--self-test'], {}),
         }
         if application not in applications:
             raise ValueError('VM test application denied')
@@ -2001,7 +2004,7 @@ def handlevmtestclose(request):
                     str(fresh.get('identity', '')) or
                 processdomain(int(target)) not in (
                     'desktop', 'brick', 'video', 'settings', 'chromium',
-                    'picker', 'untrusted', 'snap')
+                    'picker', 'runner', 'snap')
             ):
                 continue
             try:
@@ -2407,7 +2410,7 @@ def handlevmteststatus(request):
 
 def handleprocedurelaunch(request):
 
-    """Launch one root-policy-selected procedure as an untrusted desktop task."""
+    """Launch one root-policy-selected procedure as a runner desktop task."""
 
     try:
         if set(request) - {
@@ -3253,7 +3256,7 @@ def handlesessionlogout(request):
             if (expected is None or fresh is None or
                     str(expected.get('identity', '')) != str(fresh.get('identity', '')) or
                     processdomain(int(target)) not in (
-                        'untrusted', 'expanse', 'desktop', 'brick', 'video',
+                        'runner', 'expanse', 'desktop', 'brick', 'video',
                         'settings', 'snap', 'chromium', 'picker', 'lockscreen')):
                 continue
             os.kill(int(target), signal.SIGTERM)
@@ -4280,7 +4283,7 @@ def handlesafestream(request, connection):
         path, arguments, name, environment = safelegacyrequest(request)
         command = [sys.executable, '-B', '-u', path, *arguments] if path.endswith('.py') else [path, *arguments]
         process = popensecured(
-            command, path, 'untrusted',
+            command, path, 'runner',
             stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
             stderr=subprocess.STDOUT, bufsize=0, close_fds=True,
             preexec_fn=dropsandboxidentity, start_new_session=True,
@@ -4500,8 +4503,8 @@ def handleregisterpid(request):
         peerdomain = str(request.get('_peer', {}).get('domain', ''))
         permitted = {
             'window': frozenset(('desktop', 'brick', 'video', 'settings', 'snap', 'chromium', 'picker', 'startup')),
-            'brick': frozenset(('untrusted', 'desktop', 'video')),
-            'desktop': frozenset(('untrusted', 'desktop', 'video')),
+            'brick': frozenset(('runner', 'desktop', 'video')),
+            'desktop': frozenset(('runner', 'desktop', 'video')),
             'video': frozenset(('video',)),
             'settings': frozenset(('settings',)),
             'snap': frozenset(('snap',)),
@@ -4698,7 +4701,7 @@ def handlekill(request):
                         str(expected_record.get('identity', '')) !=
                         str(fresh_record.get('identity', '')) or
                         processdomain(int(target)) not in (
-                            'untrusted', 'expanse', 'desktop', 'brick', 'video',
+                            'runner', 'expanse', 'desktop', 'brick', 'video',
                             'settings', 'snap', 'chromium', 'picker', 'lockscreen')):
                     continue
                 os.kill(int(target), chosen)
@@ -5400,18 +5403,18 @@ def diagnostic():
 
         softwarepython = '/software/opengltest2.py'
         if cataloguearguments(
-            'brick', ['--run-file', softwarepython]
-        ) != ['--run-file', softwarepython]:
+            'python', [softwarepython]
+        ) != [softwarepython]:
             raise RuntimeError('/software Python launch was not preserved')
         try:
             cataloguearguments(
-                'brick', ['--run-file', '/software/not-python.txt']
+                'python', ['/software/not-python.txt']
             )
         except ValueError:
             pass
         else:
             raise RuntimeError('non-Python /software launch was accepted')
-        result['checks']['software_python_through_brick'] = True
+        result['checks']['software_python_through_runner'] = True
 
         arraycontexttarget = '/master/diagnostic/expanse/item'
         for arraycontextaction in ARRAYCONTEXTACTIONS:
@@ -5424,7 +5427,7 @@ def diagnostic():
                     f'{arraycontextaction}')
         try:
             cataloguearguments('array', [
-                '--context-action', 'untrusted-action', arraycontexttarget,
+                '--context-action', 'runner-action', arraycontexttarget,
             ])
         except ValueError:
             pass

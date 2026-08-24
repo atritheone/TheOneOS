@@ -590,7 +590,7 @@ T1OS_DESKTOP_UID = 1000
 T1OS_DESKTOP_GID = 1000
 T1OS_PYTHON_EXECUTABLE = '/the one/software/python/bin/python'
 T1OS_SECURITY_PROFILES = {
-    'untrusted': 0,
+    'runner': 0,
     'goddess': 1,
     'startup': 2,
     'architect': 3,

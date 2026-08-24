@@ -1025,10 +1025,11 @@ PY
     fi
     test ! -e "$work/root/.terminfo"
     printf '%s\n' \
-        .ephemeral .remainder autorun.inf boot software 'the one' \
+        .remainder autorun.inf boot 'the one' \
         > "$work/root-entries.expected"
     if [ "$expected_production" != True ]; then
-        printf '%s\n' .rubbish >> "$work/root-entries.expected"
+        printf '%s\n' .ephemeral .rubbish software \
+            >> "$work/root-entries.expected"
         # A retained development image may already have an account home, while
         # a clean first-run image correctly has no /master until startup creates
         # the account. Production images must contain neither.
@@ -1069,23 +1070,32 @@ PY
     test ! -e "$work/root/the one/settings/terminfo/L"
     if [ "$expected_production" = True ]; then
         settings_root="$work/root/the one/settings"
-        chromium_settings="$work/root/the one/settings/chromium"
-        for directory in \
-            "$chromium_settings/profile" \
-            "$chromium_settings/config" \
-            "$chromium_settings/font-cache"; do
-            test -d "$directory"
-            [ -z "$(find "$directory" -mindepth 1 -print -quit)" ]
-            [ "$(stat -c '%u:%g:%a' "$directory")" = '1000:1000:700' ]
-        done
-        test ! -e "$chromium_settings/cache"
-        test ! -e "$chromium_settings/instance.lock"
-        test ! -e "$chromium_settings/instance.sock"
-        [ -z "$(find "$work/root/.ephemeral" -mindepth 1 -print -quit)" ]
-        for runtime_name in control nodes processes state; do
-            runtime_root="$work/root/the one/drivers/$runtime_name"
-            test -d "$runtime_root"
-            [ -z "$(find "$runtime_root" -mindepth 1 -print -quit)" ]
+        for runtime_path in \
+            "$work/root/.ephemeral" \
+            "$work/root/.rubbish" \
+            "$work/root/software" \
+            "$work/root/master" \
+            "$work/root/the one/master" \
+            "$work/root/the one/logs" \
+            "$work/root/the one/drivers/control" \
+            "$work/root/the one/drivers/nodes" \
+            "$work/root/the one/drivers/processes" \
+            "$work/root/the one/drivers/state" \
+            "$work/root/the one/settings/array" \
+            "$work/root/the one/settings/brick" \
+            "$work/root/the one/settings/chromium" \
+            "$work/root/the one/settings/display" \
+            "$work/root/the one/settings/expanse" \
+            "$work/root/the one/settings/mouse" \
+            "$work/root/the one/settings/operations centre" \
+            "$work/root/the one/settings/session" \
+            "$work/root/the one/settings/time" \
+            "$work/root/the one/settings/write" \
+            "$work/root/the one/software/python/pip"; do
+            test ! -e "$runtime_path" && test ! -L "$runtime_path" || {
+                echo "Production image retained a runtime-created path: $runtime_path" >&2
+                exit 1
+            }
         done
         python3 - "$settings_root" "$expected_root_label" "$expected_audio_codec" <<'PY'
 import json
@@ -1098,9 +1108,6 @@ audio_codec = sys.argv[3] or None
 version = root_label.removeprefix('T1OS ')
 expected_top_level = {
     'audio',
-    'brick',
-    'chromium',
-    'expanse',
     'hardware-root.marker',
     'media',
     'network',
@@ -1120,17 +1127,6 @@ if actual_top_level != expected_top_level:
 for path in root.rglob('*'):
     if path.is_symlink():
         raise SystemExit(f'production image settings contain a symbolic link: {path}')
-
-if any((root / 'brick').iterdir()):
-    raise SystemExit('production image retained Brick settings')
-if {entry.name for entry in (root / 'expanse').iterdir()} != {
-    'taskbarpins.json', 'taskbarorder.json'
-}:
-    raise SystemExit('production image retained unexpected Expanse settings')
-for name in ('taskbarpins.json', 'taskbarorder.json'):
-    with (root / 'expanse' / name).open('r', encoding='utf-8') as handle:
-        if json.load(handle) != []:
-            raise SystemExit(f'production image did not reset {name}')
 
 network_entries = {entry.name for entry in (root / 'network').iterdir()}
 if not {'cacerts.pem', 'network.txt'} <= network_entries:

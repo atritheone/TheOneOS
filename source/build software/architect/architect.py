@@ -36,19 +36,18 @@ ARCH_PROTECTED_NONRECURSIVE = [
     '/the one',
     '/.rubbish',
     '/.remainder',
-    '/.ephemeral',
     '/the one/settings',
     '/the one/logs',
-    '/the one/software',
     '/the one/resources',
     '/the one/drivers',
-    '/the one/catalogue',
 ]
 
 ARCH_PROTECTED_RECURSIVE = [
     '/boot',
     '/the one/master',
     '/the one/build',
+    '/the one/software',
+    '/the one/catalogue',
 ]
 
 TEXTCOLOUR = 0xEFEFEF
@@ -819,7 +818,7 @@ def architect(args=None, host=None):
         try:
 
             # warning prompt
-            guilog('> architect can modify anything in the operating system. becoming so can lead to irreparable damage to the system.', colour=TEXTCOLOUR)
+            guilog('> architect can modify near anything in the operating system. becoming so can lead to irreparable damage to the system.', colour=TEXTCOLOUR)
 
             # confirmation prompt
             resp = guiline(

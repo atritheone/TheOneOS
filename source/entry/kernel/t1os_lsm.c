@@ -146,7 +146,7 @@ schedule:
 
 
 enum t1os_domain {
-	T1OS_DOMAIN_UNTRUSTED = 0,
+	T1OS_DOMAIN_RUNNER = 0,
 	T1OS_DOMAIN_GODDESS = 1,
 	T1OS_DOMAIN_STARTUP = 2,
 	T1OS_DOMAIN_ARCHITECT_HELPER = 3,
@@ -229,6 +229,7 @@ static struct lsm_blob_sizes t1os_blob_sizes __ro_after_init = {
 #define T1OS_PROCEDURES_SCRIPT       "/the one/build/procedures/procedures.py"
 #define T1OS_WINDOWSERVER_SCRIPT     "/the one/build/windows/windowserver.py"
 #define T1OS_BRICK_SCRIPT            "/the one/build/brick/brick.py"
+#define T1OS_RUNNER_SCRIPT           "/the one/build/runner/runner.py"
 #define T1OS_AUDIOSERVER_SCRIPT      "/the one/build/audio/audioserver.py"
 #define T1OS_DRIVERSERVER_SCRIPT     "/the one/build/drivers/driverserver.py"
 #define T1OS_PLAYER_SCRIPT           "/the one/build/player/player.py"
@@ -278,7 +279,7 @@ static enum t1os_domain t1os_task_domain(const struct task_struct *task)
 {
 	struct t1os_task_security *security = t1os_task(task);
 
-	return security ? security->domain : T1OS_DOMAIN_UNTRUSTED;
+	return security ? security->domain : T1OS_DOMAIN_RUNNER;
 }
 
 static struct t1os_cred_security *t1os_cred(const struct cred *cred)
@@ -301,9 +302,9 @@ static int t1os_task_alloc(struct task_struct *task, u64 clone_flags)
 	(void)clone_flags;
 	if (!target)
 		return -ENOMEM;
-	target->domain = source ? source->domain : T1OS_DOMAIN_UNTRUSTED;
+	target->domain = source ? source->domain : T1OS_DOMAIN_RUNNER;
 	/* A transition is one-shot and never crosses fork/clone. */
-	target->pending_domain = T1OS_DOMAIN_UNTRUSTED;
+	target->pending_domain = T1OS_DOMAIN_RUNNER;
 	target->pending_device = 0;
 	target->pending_inode = 0;
 	target->pending_interpreter_device = 0;
@@ -320,6 +321,7 @@ static bool t1os_domain_valid(unsigned long domain)
 static const char *t1os_domain_name(enum t1os_domain domain)
 {
 	switch (domain) {
+	case T1OS_DOMAIN_RUNNER: return "runner";
 	case T1OS_DOMAIN_GODDESS: return "goddess";
 	case T1OS_DOMAIN_STARTUP: return "startup";
 	case T1OS_DOMAIN_ARCHITECT_HELPER: return "architect";
@@ -346,7 +348,7 @@ static const char *t1os_domain_name(enum t1os_domain domain)
 	case T1OS_DOMAIN_CHROMIUM: return "chromium";
 	case T1OS_DOMAIN_PICKER: return "picker";
 	case T1OS_DOMAIN_LOCKSCREEN: return "lockscreen";
-	default: return "untrusted";
+	default: return "runner";
 	}
 }
 
@@ -2489,6 +2491,12 @@ static bool t1os_packaged_application_path(const char *path)
 	return false;
 }
 
+static bool t1os_runner_launch(enum t1os_domain target, const char *path)
+{
+	return target == T1OS_DOMAIN_RUNNER && path &&
+	       !strcmp(path, T1OS_RUNNER_SCRIPT);
+}
+
 static bool t1os_service_launch(enum t1os_domain target, const char *path)
 {
 	switch (target) {
@@ -2538,6 +2546,13 @@ static bool t1os_transition_allowed(enum t1os_domain launcher,
 		return !strcmp(path, T1OS_GODDESS_SCRIPT);
 	if (launcher == T1OS_DOMAIN_GODDESS)
 		return t1os_service_launch(target, path);
+	/* Operations handles detached launches, while Brick retains the PTY for
+	 * foreground programs. Both may enter only this exact least-authority
+	 * runner; mutable user source never participates in the transition. */
+	if ((launcher == T1OS_DOMAIN_OPERATIONS ||
+	     launcher == T1OS_DOMAIN_BRICK) &&
+	    t1os_runner_launch(target, path))
+		return true;
 	if (launcher == T1OS_DOMAIN_OPERATIONS)
 		return (t1os_unprivileged_domain(target) &&
 			t1os_packaged_application_path(path)) ||
@@ -2563,8 +2578,9 @@ static bool t1os_transition_allowed(enum t1os_domain launcher,
 static bool t1os_unprivileged_launch(enum t1os_domain target,
 				     const char *path)
 {
-	return t1os_unprivileged_domain(target) &&
-	       t1os_packaged_application_path(path);
+	return t1os_runner_launch(target, path) ||
+	       (t1os_unprivileged_domain(target) &&
+		t1os_packaged_application_path(path));
 }
 
 static bool t1os_unprivileged_creds(const struct cred *cred,
@@ -2819,7 +2835,7 @@ static int t1os_task_prctl(int option, unsigned long arg2,
 	security->pending_inode = inode->i_ino;
 	security->pending = true;
 	/* The target has no authority before a successful exec commit. */
-	security->domain = T1OS_DOMAIN_UNTRUSTED;
+	security->domain = T1OS_DOMAIN_RUNNER;
 	ret = 0;
 out:
 	if (ret)
@@ -2900,7 +2916,7 @@ static void t1os_clear_pending(struct t1os_task_security *security)
 {
 	if (!security)
 		return;
-	security->pending_domain = T1OS_DOMAIN_UNTRUSTED;
+	security->pending_domain = T1OS_DOMAIN_RUNNER;
 	security->pending_device = 0;
 	security->pending_inode = 0;
 	security->pending_interpreter_device = 0;
@@ -2914,7 +2930,7 @@ static int t1os_bprm_check(struct linux_binprm *bprm)
 	struct t1os_cred_security *execsecurity;
 	enum t1os_domain domain = t1os_task_domain(current);
 	struct inode *inode;
-	enum t1os_domain pending_domain = T1OS_DOMAIN_UNTRUSTED;
+	enum t1os_domain pending_domain = T1OS_DOMAIN_RUNNER;
 	dev_t pending_device = 0;
 	unsigned long pending_inode = 0;
 	dev_t pending_interpreter_device = 0;
@@ -3122,7 +3138,7 @@ static void t1os_bprm_committing_creds(const struct linux_binprm *bprm)
 		return;
 	if (!t1os_exec_cred_class_allowed(
 		    bprm, (enum t1os_cred_class)execsecurity->cred_class)) {
-		security->domain = T1OS_DOMAIN_UNTRUSTED;
+		security->domain = T1OS_DOMAIN_RUNNER;
 		t1os_clear_pending(security);
 		return;
 	}
@@ -3214,7 +3230,7 @@ static int t1os_kernel_load_data(enum kernel_load_data_id id, bool contents)
 
 static bool t1os_application_domain(enum t1os_domain domain)
 {
-	return domain == T1OS_DOMAIN_UNTRUSTED ||
+	return domain == T1OS_DOMAIN_RUNNER ||
 	       domain == T1OS_DOMAIN_EXPANSE ||
 	       domain == T1OS_DOMAIN_DESKTOP || domain == T1OS_DOMAIN_BRICK ||
 	       domain == T1OS_DOMAIN_VIDEO || domain == T1OS_DOMAIN_SETTINGS ||
@@ -3376,7 +3392,7 @@ static int t1os_task_kill(struct task_struct *p,
 	if (source == T1OS_DOMAIN_DRIVER &&
 	    target == T1OS_DOMAIN_MODULE_LOADER)
 		return 0;
-	if (source != T1OS_DOMAIN_UNTRUSTED && source == target)
+	if (source != T1OS_DOMAIN_RUNNER && source == target)
 		return 0;
 	return -EACCES;
 }

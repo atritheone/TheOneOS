@@ -447,7 +447,7 @@ EXTERNALDRAGTARGET = None
 OPERATIONSSOCKET = "/.ephemeral/operations/control.sock"
 WRITEPROG = "/the one/build/write/write.py"
 PLAYERPROG = "/the one/build/player/player.py"
-BRICKPROG = "/the one/build/brick/brick.py"
+PYTHONRUNNERPROG = "/the one/build/runner/runner.py"
 VIEWERPROG = "/the one/build/viewer/viewer.py"
 AUDIOEXTENSIONS = MEDIAAUDIOEXTENSIONS
 VIDEOEXTENSIONS = MEDIAVIDEOEXTENSIONS
@@ -16442,12 +16442,12 @@ def runitem(path):
 
     try:
 
-        # User Python is data, not a catalogue executable.  Open the measured
-        # Brick shell and let its existing confined console run the file.
+        # User Python is data, not a catalogue executable. The measured runner
+        # receives the runner kernel profile before compiling the file.
         target = normalisepath(path)
         ispython = str(target).lower().endswith('.py')
-        prog = BRICKPROG if ispython else target
-        arguments = ['--run-file', target] if ispython else []
+        prog = PYTHONRUNNERPROG if ispython else target
+        arguments = [target] if ispython else []
 
     except Exception:
 
@@ -16478,7 +16478,7 @@ def runitem(path):
             user,
             "front",
             await_window=not ispython,
-            environment={'BRICK_WINDOW': '0'} if ispython else None,
+            environment=None,
         )
 
         if pid is None:
@@ -17126,18 +17126,18 @@ def graphicsdiagnostic():
 
             if (
                 len(associationcalls) != 1
-                or associationcalls[0].get("path") != BRICKPROG
-                or associationcalls[0].get("args") != ["--run-file", pythonpath]
+                or associationcalls[0].get("path") != PYTHONRUNNERPROG
+                or associationcalls[0].get("args") != [pythonpath]
                 or associationcalls[0].get("name") != "diagnostic script with spaces"
                 or associationcalls[0].get("log") is not None
                 or associationcalls[0].get("mode") != "front"
                 or associationcalls[0].get("await_window")
-                or associationcalls[0].get("environment") != {"BRICK_WINDOW": "0"}
+                or associationcalls[0].get("environment")
             ):
 
-                raise RuntimeError("Array Python association did not use confined Brick")
+                raise RuntimeError("Array Python association did not use the runner")
 
-            result["checks"]["python_association_through_brick"] = True
+            result["checks"]["python_association_through_runner"] = True
             associationcalls.clear()
             openitem(imagepath)
 

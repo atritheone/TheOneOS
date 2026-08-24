@@ -74,14 +74,8 @@ one_root="$mount_point/the one"
 build_root="$one_root/build"
 settings_root="$one_root/settings"
 logs_root="$one_root/logs"
-brick_settings="$settings_root/brick"
-expanse_settings="$settings_root/expanse"
-audio_settings="$settings_root/audio/audioserver.json"
-chromium_settings="$settings_root/chromium"
-chromium_profile="$chromium_settings/profile"
-chromium_config="$chromium_settings/config"
-chromium_font_cache="$chromium_settings/font-cache"
-chromium_legacy_settings="$settings_root/browser"
+drivers_root="$one_root/drivers"
+python_root="$one_root/software/python"
 rubbish_root="$mount_point/.rubbish"
 ephemeral_root="$mount_point/.ephemeral"
 software_root="$mount_point/software"
@@ -103,75 +97,12 @@ cleanup_settings_swap() {
 }
 trap cleanup_settings_swap EXIT HUP INT TERM
 
-tree_digest() {
-    python3 - "$1" <<'PY'
-import hashlib
-import os
-import stat
-import sys
-
-root = os.path.abspath(sys.argv[1])
-if not os.path.isdir(root) or os.path.islink(root):
-    raise SystemExit(f'protected tree is missing or unsafe: {root}')
-
-digest = hashlib.sha256()
-
-def add(value):
-    payload = value if isinstance(value, bytes) else str(value).encode('utf-8')
-    digest.update(len(payload).to_bytes(8, 'big'))
-    digest.update(payload)
-
-root_status = os.lstat(root)
-add('.')
-add('directory')
-add(stat.S_IMODE(root_status.st_mode))
-add(root_status.st_uid)
-add(root_status.st_gid)
-
-for directory, directories, filenames in os.walk(root, topdown=True, followlinks=False):
-    directories.sort()
-    filenames.sort()
-    entries = list(directories) + list(filenames)
-    for name in entries:
-        path = os.path.join(directory, name)
-        relative = os.path.relpath(path, root).replace(os.sep, '/')
-        status = os.lstat(path)
-        if stat.S_ISDIR(status.st_mode):
-            kind = 'directory'
-        elif stat.S_ISREG(status.st_mode):
-            kind = 'file'
-        elif stat.S_ISLNK(status.st_mode):
-            kind = 'symlink'
-        else:
-            raise SystemExit(f'protected tree contains a special file: {relative}')
-        add(relative)
-        add(kind)
-        add(stat.S_IMODE(status.st_mode))
-        add(status.st_uid)
-        add(status.st_gid)
-        if kind == 'file':
-            add(status.st_size)
-            with open(path, 'rb') as handle:
-                while True:
-                    block = handle.read(1024 * 1024)
-                    if not block:
-                        break
-                    digest.update(block)
-        elif kind == 'symlink':
-            add(os.readlink(path))
-
-print(digest.hexdigest())
-PY
-}
-
 mountpoint -q "$mount_point"
 [ -d "$build_root" ] || { echo "Build directory not found: $build_root" >&2; exit 1; }
 [ -d "$settings_root" ] || { echo "Settings directory not found: $settings_root" >&2; exit 1; }
 [ -d "$source_settings" ] || { echo "Source settings directory not found: $source_settings" >&2; exit 1; }
-[ -d "$software_root" ] || { echo "End-user test software directory not found: $software_root" >&2; exit 1; }
 [ ! -e "$settings_stage" ] && [ ! -L "$settings_stage" ]
 [ ! -e "$settings_previous" ] && [ ! -L "$settings_previous" ]
-software_digest_before=$(tree_digest "$software_root")
 
 echo 'Checking and disabling production debugging flags...'
 python3 - "$build_root" <<'PY'
@@ -219,90 +150,27 @@ fi
 echo 'Removing Python caches...'
 find "$build_root" -type d -name '__pycache__' -prune -exec rm -rf -- {} +
 
-echo 'Removing existing users and filesystem leftovers...'
-rm -rf -- "$mount_point/master" "$one_root/master" "$mount_point/lost+found"
-
-echo 'Clearing logs, Brick settings, rubbish, and ephemeral runtime state...'
-for directory in "$logs_root" "$brick_settings" "$rubbish_root" "$ephemeral_root"; do
-    mkdir -p "$directory"
-    find "$directory" -mindepth 1 -maxdepth 1 -exec rm -rf -- {} +
-done
-
-echo 'Clearing persistent placeholders for mounted driver runtime state...'
-for runtime_name in control nodes processes state; do
-    runtime_root="$one_root/drivers/$runtime_name"
-    mkdir -p "$runtime_root"
-    find "$runtime_root" -mindepth 1 -maxdepth 1 -exec rm -rf -- {} +
-done
-
-echo 'Resetting Chromium settings for a fresh end-user install...'
+echo 'Removing users and every boot-created runtime/state tier...'
 rm -rf -- \
-    "$chromium_settings" \
-    "$chromium_legacy_settings"
-mkdir -p "$chromium_settings"
-for directory in "$chromium_profile" "$chromium_config" "$chromium_font_cache"; do
-    mkdir -p "$directory"
-    chown 1000:1000 "$directory"
-    chmod 0700 "$directory"
-done
-chown 1000:1000 "$chromium_settings"
-chmod 0700 "$chromium_settings"
-
-echo 'Removing taskbar pins and saved taskbar ordering...'
-mkdir -p "$expanse_settings"
-printf '[]\n' > "$expanse_settings/taskbarpins.json"
-printf '[]\n' > "$expanse_settings/taskbarorder.json"
-
-echo 'Resetting the audio volume to 20%...'
-python3 - "$audio_settings" <<'PY'
-import json
-import os
-import sys
-
-path = sys.argv[1]
-directory = os.path.dirname(path)
-os.makedirs(directory, exist_ok=True)
-
-try:
-    with open(path, 'r', encoding='utf-8') as handle:
-        loaded = json.load(handle)
-except (FileNotFoundError, json.JSONDecodeError):
-    loaded = {}
-
-config = {
-    'autodevice': True,
-    'mastergain': 0.2,
-}
-
-temporary = path + '.tmp'
-try:
-    with open(temporary, 'w', encoding='utf-8') as handle:
-        json.dump(config, handle, indent=4, sort_keys=True)
-        handle.write('\n')
-        handle.flush()
-        os.fsync(handle.fileno())
-    os.replace(temporary, path)
-    directory_fd = os.open(directory, os.O_DIRECTORY)
-    try:
-        os.fsync(directory_fd)
-    finally:
-        os.close(directory_fd)
-finally:
-    if os.path.exists(temporary):
-        os.unlink(temporary)
-PY
+    "$mount_point/master" \
+    "$one_root/master" \
+    "$mount_point/lost+found" \
+    "$software_root" \
+    "$rubbish_root" \
+    "$ephemeral_root" \
+    "$logs_root" \
+    "$one_root/drivers/control" \
+    "$one_root/drivers/nodes" \
+    "$one_root/drivers/processes" \
+    "$one_root/drivers/state" \
+    "$one_root/software/python/pip" \
+    "$one_root/software/python/.t1pip"
 
 echo "Updating the on-disk version to $version..."
 printf '%s\n' "$version" > "$version_file"
 
 echo 'Replacing the complete settings namespace with production defaults...'
 mkdir -p \
-    "$settings_stage/audio" \
-    "$settings_stage/brick" \
-    "$settings_stage/chromium/profile" \
-    "$settings_stage/chromium/config" \
-    "$settings_stage/chromium/font-cache" \
-    "$settings_stage/expanse" \
     "$settings_stage/media" \
     "$settings_stage/network" \
     "$settings_stage/virtualbox"
@@ -340,70 +208,57 @@ fi
 }
 cp -a -- "$settings_root/terminfo" "$settings_stage/terminfo"
 
-printf '{\n    "autodevice": true,\n    "mastergain": 0.2\n}\n' \
-    > "$settings_stage/audio/audioserver.json"
-printf '[]\n' > "$settings_stage/expanse/taskbarpins.json"
-printf '[]\n' > "$settings_stage/expanse/taskbarorder.json"
 printf '%s\n' "$version" > "$settings_stage/t1osversion.txt"
 
 chown -R 0:0 "$settings_stage"
 find "$settings_stage" -type d -exec chmod 0755 {} +
 find "$settings_stage" -type f -exec chmod 0644 {} +
-for directory in \
-    "$settings_stage/chromium" \
-    "$settings_stage/chromium/profile" \
-    "$settings_stage/chromium/config" \
-    "$settings_stage/chromium/font-cache"; do
-    chown 1000:1000 "$directory"
-    chmod 0700 "$directory"
-done
-
 mv -- "$settings_root" "$settings_previous"
 mv -- "$settings_stage" "$settings_root"
 settings_swap_active=1
 
-# Rebind paths after the atomic settings-tree replacement.
-brick_settings="$settings_root/brick"
-expanse_settings="$settings_root/expanse"
-audio_settings="$settings_root/audio/audioserver.json"
-chromium_settings="$settings_root/chromium"
-chromium_profile="$chromium_settings/profile"
-chromium_config="$chromium_settings/config"
-chromium_font_cache="$chromium_settings/font-cache"
-chromium_legacy_settings="$settings_root/browser"
+# These are the only persistent parents beneath which first boot creates
+# top-level state.  Keep them root-owned and traversable but not writable by
+# the desktop identity; PID 1 creates the children before or through the LSM.
+chown 0:0 "$mount_point" "$one_root" "$drivers_root" "$settings_root" "$python_root"
+chmod 0755 "$mount_point" "$one_root" "$drivers_root" "$settings_root" "$python_root"
+
+# Rebind the version path after the atomic settings-tree replacement.
 version_file="$settings_root/t1osversion.txt"
 
 echo 'Verifying the production cleanup...'
-[ ! -e "$mount_point/master" ]
-[ ! -e "$one_root/master" ]
-[ ! -e "$mount_point/lost+found" ]
 [ -z "$(find "$build_root" -type d -name '__pycache__' -print -quit)" ]
-for directory in "$logs_root" "$brick_settings" "$rubbish_root" "$ephemeral_root"; do
-    [ -z "$(find "$directory" -mindepth 1 -print -quit)" ]
+for runtime_path in \
+    "$mount_point/master" \
+    "$one_root/master" \
+    "$mount_point/lost+found" \
+    "$software_root" \
+    "$rubbish_root" \
+    "$ephemeral_root" \
+    "$logs_root" \
+    "$one_root/drivers/control" \
+    "$one_root/drivers/nodes" \
+    "$one_root/drivers/processes" \
+    "$one_root/drivers/state" \
+    "$one_root/software/python/pip" \
+    "$one_root/software/python/.t1pip"; do
+    [ ! -e "$runtime_path" ] && [ ! -L "$runtime_path" ] || {
+        echo "Production image retained a runtime-created path: $runtime_path" >&2
+        exit 1
+    }
 done
-for runtime_name in control nodes processes state; do
-    runtime_root="$one_root/drivers/$runtime_name"
-    [ -z "$(find "$runtime_root" -mindepth 1 -print -quit)" ]
-done
-for directory in "$chromium_profile" "$chromium_config" "$chromium_font_cache"; do
-    [ -z "$(find "$directory" -mindepth 1 -print -quit)" ]
-    [ "$(stat -c '%u:%g:%a' "$directory")" = '1000:1000:700' ]
-done
-[ "$(find "$chromium_settings" -mindepth 1 -maxdepth 1 -printf '%f\n' | sort | tr '\n' ' ')" = 'config font-cache profile ' ]
-[ "$(stat -c '%u:%g:%a' "$chromium_settings")" = '1000:1000:700' ]
-[ ! -e "$chromium_legacy_settings" ] && [ ! -L "$chromium_legacy_settings" ]
-[ "$(tr -d '[:space:]' < "$expanse_settings/taskbarpins.json")" = '[]' ]
-[ "$(tr -d '[:space:]' < "$expanse_settings/taskbarorder.json")" = '[]' ]
-python3 - "$audio_settings" <<'PY'
-import json
-import sys
-
-with open(sys.argv[1], 'r', encoding='utf-8') as handle:
-    config = json.load(handle)
-if config != {'autodevice': True, 'mastergain': 0.2}:
-    raise SystemExit('audio settings were not reset to production defaults')
-PY
 [ "$(cat "$version_file")" = "$version" ]
+for creation_parent in \
+    "$mount_point" \
+    "$one_root" \
+    "$drivers_root" \
+    "$settings_root" \
+    "$python_root"; do
+    [ "$(stat -c '%u:%g:%a' "$creation_parent")" = '0:0:755' ] || {
+        echo "Production creation parent has unsafe metadata: $creation_parent" >&2
+        exit 1
+    }
+done
 
 python3 - "$settings_root" <<'PY'
 import json
@@ -412,10 +267,6 @@ import sys
 
 root = Path(sys.argv[1])
 expected_top_level = {
-    'audio',
-    'brick',
-    'chromium',
-    'expanse',
     'media',
     'network',
     'runtime paths.json',
@@ -434,23 +285,6 @@ for path in root.rglob('*'):
     if path.is_symlink():
         raise SystemExit(f'production settings contain a symbolic link: {path}')
 
-if any((root / 'brick').iterdir()):
-    raise SystemExit('Brick settings were not emptied')
-for name in ('profile', 'config', 'font-cache'):
-    if any((root / 'chromium' / name).iterdir()):
-        raise SystemExit(f'Chromium {name} settings were not emptied')
-if {entry.name for entry in (root / 'chromium').iterdir()} != {
-    'profile', 'config', 'font-cache'
-}:
-    raise SystemExit('Chromium settings contain an unexpected entry')
-if {entry.name for entry in (root / 'expanse').iterdir()} != {
-    'taskbarpins.json', 'taskbarorder.json'
-}:
-    raise SystemExit('Expanse settings contain an unexpected entry')
-if {entry.name for entry in (root / 'audio').iterdir()} != {
-    'audioserver.json'
-}:
-    raise SystemExit('Audio settings contain an unexpected entry')
 PY
 
 cmp -s -- "$source_settings/runtime paths.json" "$settings_root/runtime paths.json"
@@ -469,13 +303,6 @@ fi
 [ "$(find "$settings_root/media" -mindepth 1 -maxdepth 1 -printf '%f\n' | sort | tr '\n' ' ')" = 'hardware diagnostics.json video decode service.json ' ]
 [ "$(find "$settings_root/virtualbox" -mindepth 1 -maxdepth 1 -printf '%f\n' | sort | tr '\n' ' ')" = 'version.txt ' ]
 [ -n "$(find "$settings_root/terminfo" -type f -print -quit)" ]
-
-software_digest_after=$(tree_digest "$software_root")
-[ "$software_digest_after" = "$software_digest_before" ] || {
-    echo '/software changed during production preparation; rolling back settings and failing.' >&2
-    exit 1
-}
-printf 'Preserved /software tree SHA-256: %s\n' "$software_digest_after"
 
 rm -rf -- "$settings_previous"
 settings_swap_active=0

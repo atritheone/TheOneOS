@@ -88,6 +88,7 @@ MASTERSETTINGSFILE = '/the one/settings/master/settings.json'
 ARRAYSETTINGSFILE = '/the one/settings/array/settings.json'
 ARRAYPROGRAM = '/the one/build/array/array.py'
 BRICKPROGRAM = '/the one/build/brick/brick.py'
+PYTHONRUNNERPROGRAM = '/the one/build/runner/runner.py'
 PLAYERPROGRAM = '/the one/build/player/player.py'
 VIEWERPROGRAM = '/the one/build/viewer/viewer.py'
 WRITEPROGRAM = '/the one/build/write/write.py'
@@ -9178,8 +9179,8 @@ def desktoprunitem(sock, target):
         return False
     if target.lower().endswith(".py"):
         launched = launchsoftware({
-            "label": "brick", "name": "brick", "path": BRICKPROGRAM,
-            "args": ["--run-file", target], "env": {"BRICK_WINDOW": "0"},
+            "label": "python runner", "name": "python runner",
+            "path": PYTHONRUNNERPROGRAM, "args": [target], "env": {},
         })
         if not launched:
             desktopmessage(sock, "run", "the Python file could not be opened")

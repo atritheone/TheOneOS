@@ -529,31 +529,32 @@ foreach ($runtimeDriverRoot in @('nodes', 'state', 'control', 'processes')) {
 }
 $productionPreparerText = Get-Content -LiteralPath $productionPreparer -Raw
 foreach ($requiredText in @(
-    'chromium_profile="$chromium_settings/profile"',
-    'chromium_config="$chromium_settings/config"',
-    'chromium_font_cache="$chromium_settings/font-cache"',
-    'chromium_legacy_settings="$settings_root/browser"',
-    'rm -rf -- \
-    "$chromium_settings" \
-    "$chromium_legacy_settings"',
-    'chown 1000:1000 "$directory"',
-    '[ ! -e "$chromium_legacy_settings" ] && [ ! -L "$chromium_legacy_settings" ]',
-    "[ `"`$(stat -c '%u:%g:%a' `"`$directory`")`" = '1000:1000:700' ]"
+    'Removing users and every boot-created runtime/state tier',
+    '"$software_root"',
+    '"$rubbish_root"',
+    '"$ephemeral_root"',
+    '"$logs_root"',
+    '"$one_root/drivers/control"',
+    '"$one_root/drivers/nodes"',
+    '"$one_root/drivers/processes"',
+    '"$one_root/drivers/state"',
+    '"$one_root/software/python/pip"'
 )) {
     if (-not $productionPreparerText.Contains($requiredText)) {
-        throw "Production preparation does not scrub Chromium-owned state: $requiredText"
+        throw "Production preparation does not omit runtime-created state: $requiredText"
     }
 }
 foreach ($requiredText in @(
     'settings_stage="$one_root/.settings.production-new-$$"',
-    'software_digest_before=$(tree_digest "$software_root")',
-    'software_digest_after=$(tree_digest "$software_root")',
     'Replacing the complete settings namespace with production defaults',
-    "'audio',",
-    "'brick',",
+    "'media',",
     "'network',",
+    "'runtime paths.json',",
+    "'t1osversion.txt',",
     "'terminfo',",
-    'runtime_name in control nodes processes state',
+    "'virtualbox',",
+    'Production image retained a runtime-created path',
+    'Production creation parent has unsafe metadata',
     'expected_network_entries=''cacerts.pem network.txt '''
 )) {
     if (-not $productionPreparerText.Contains($requiredText)) {
@@ -577,17 +578,18 @@ foreach ($requiredText in @(
     'production image settings inventory mismatch',
     'production image retained user/runtime network settings',
     'production image audio settings are not release defaults',
-    'find "$work/root/.ephemeral"',
-    'runtime_name in control nodes processes state'
+    'Production image retained a runtime-created path',
+    '"$work/root/.ephemeral"',
+    '"$work/root/the one/drivers/processes"'
 )) {
     if (-not $imageValidatorText.Contains($requiredText)) {
         throw "Hardware image validation does not prove complete production settings hygiene: $requiredText"
     }
 }
 foreach ($requiredText in @(
-    'chromium_profile="$chromium_settings/profile"',
-    'chromium_legacy_cache="$chromium_settings/cache"',
-    'test ! -e "$chromium_settings/instance.sock"',
+    'Production image retained a runtime-created path',
+    '"$work/root/the one/settings/chromium"',
+    '"$work/root/the one/software/python/pip"',
     'expected_production=${23}',
     '[ "$expected_production" = True ]',
     'ntfs-3g "${loop}p3" "$work/root" -o ro,permissions,windows_names'

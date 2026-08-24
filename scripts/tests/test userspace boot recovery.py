@@ -19,6 +19,7 @@ if __name__ == "__main__":
 import ast
 import datetime
 import hashlib
+import json
 import os
 from pathlib import Path
 import re
@@ -94,6 +95,13 @@ def main():
     )
     require(
         software_init,
+        '"/mnt/.rubbish"',
+        '"/mnt/software"',
+        'chown 1000:1000 "/mnt/software" "/mnt/.rubbish"',
+        'chmod 0755 "/mnt/software"',
+        'chmod 0700 "/mnt/.rubbish"',
+        "stat -c '%u:%g:%a' \"/mnt/software\"",
+        "stat -c '%u:%g:%a' \"/mnt/.rubbish\"",
         'mode=1777,nosuid,nodev',
         'mkdir -m 02710 "/mnt/.ephemeral/exchange"',
         'chown 0:1000 "/mnt/.ephemeral/exchange"',
@@ -106,6 +114,69 @@ def main():
         'chown 0:1000 "/mnt/.ephemeral/architect"',
         'chmod 02710 "/mnt/.ephemeral/architect"',
     )
+
+    runtime_contract = json.loads(source('source/settings/runtime paths.json'))
+    minimum = runtime_contract['minimum_production_inventory']
+    packaged_common = set(minimum['packaged_common'])
+    packaged_hardware = set(minimum['packaged_hardware_additions'])
+    created = {
+        path
+        for category, paths in minimum.items()
+        if not category.startswith('packaged_')
+        for path in paths
+    }
+    assert runtime_contract['schema'] == 2
+    assert packaged_common.isdisjoint(created)
+    assert packaged_hardware.isdisjoint(created)
+    assert {
+        '/.ephemeral',
+        '/.rubbish',
+        '/software',
+        '/the one/drivers/control',
+        '/the one/drivers/nodes',
+        '/the one/drivers/processes',
+        '/the one/drivers/state',
+        '/the one/logs',
+        '/the one/software/python/pip',
+    } == set(minimum['created_before_handoff'])
+    assert {'/master', '/the one/master'} == set(
+        minimum['created_by_startup']
+    )
+    assert {'/the one/settings/session'} == set(
+        minimum['created_after_authentication']
+    )
+    assert runtime_contract['creation_parent_metadata'] == {
+        path: {'uid': 0, 'gid': 0, 'mode': '0755'}
+        for path in (
+            '/',
+            '/the one',
+            '/the one/drivers',
+            '/the one/settings',
+            '/the one/software/python',
+        )
+    }
+
+    production_prepare = source('scripts/build/prepare prod build.ps1')
+    preparation_names = {
+        '/.ephemeral': '"$ephemeral_root"',
+        '/.rubbish': '"$rubbish_root"',
+        '/software': '"$software_root"',
+        '/the one/logs': '"$logs_root"',
+    }
+    for path in created:
+        if path in preparation_names:
+            expected = preparation_names[path]
+        elif path.startswith('/the one/'):
+            expected = '"$one_root/' + path.removeprefix('/the one/') + '"'
+        elif path == '/the one':
+            expected = '"$one_root"'
+        else:
+            expected = '"$mount_point/' + path.removeprefix('/') + '"'
+        # Settings descendants disappear through the complete atomic settings
+        # replacement rather than needing a separate rm argument.
+        if path.startswith('/the one/settings/'):
+            continue
+        require(production_prepare, expected)
 
     goddess = source('source/build software/GODDESS/GODDESS.py')
     early = function(goddess, 'main')
@@ -219,8 +290,10 @@ def main():
         "authentication = authbroker.authenticate_master(",
         "recovery_token=token",
         'zoneinfo.ZoneInfo.from_file(stream, key=name)',
-        "if kind == 'brick':",
-        "return ['--run-file', target, *trailing]",
+        "if kind == 'python':",
+        "return [target, *trailing]",
+        "PYTHONRUNNER = '/the one/build/runner/runner.py'",
+        "'profile': 'runner'",
         "MASTERIMAGEEXTERNALROOT = '/.ephemeral/volumes'",
         'def openmasterimagesource(',
         'def importmasterimage(',
@@ -347,8 +420,8 @@ def main():
     assert '"op": "RUN"' not in typedlaunch
     require(
         function(array, 'runitem'),
-        'prog = BRICKPROG if ispython else target',
-        "arguments = ['--run-file', target] if ispython else []",
+        'prog = PYTHONRUNNERPROG if ispython else target',
+        'arguments = [target] if ispython else []',
     )
     exchange = source('source/build software/exchange/exchange.py')
     require(
@@ -379,12 +452,39 @@ def main():
         function(brick, 'opsrun'),
         'if target in RUNAPPLICATIONPATHS:',
         "'op': 'LAUNCH_CATALOGUE'",
+        "'path': PYTHONRUNNERPATH",
+        "'args': [target]",
     )
+    require(
+        function(brick, 'consolechild'),
+        "os.path.realpath(sys.executable), '-I'",
+        'PYTHONRUNNERPATH, str(prog)',
+    )
+    assert 'def runfilewithoutwindow(' not in brick
+    assert '"--run-file"' not in brick
     require(
         function(brick, 'run'),
         'RUNAPPLICATIONALIASES.get',
         'if iscatalogueapplication:',
         "opsrun(prog, prog_args, name, logpath, user, 'front')",
+    )
+
+    runner = source(
+        'source/build software/runner/runner.py')
+    require(
+        runner,
+        '#!"/the one/software/python/bin/python" -B',
+        "if currentdomain() != 'runner':",
+        'T1OS_RUNNER_DOMAIN = 0',
+        "getattr(os, 'O_NOFOLLOW', 0)",
+        "compile(b''.join(chunks), target, 'exec'",
+    )
+
+    expanse = source('source/build software/expanse/expanse.py')
+    require(
+        function(expanse, 'desktoprunitem'),
+        '"path": PYTHONRUNNERPROGRAM',
+        '"args": [target]',
     )
 
     operationscentre = source(
@@ -396,7 +496,6 @@ def main():
         "< 2 and SORTCOLUMN == 'name'",
     )
 
-    expanse = source('source/build software/expanse/expanse.py')
     require(
         function(expanse, 'masterimagesettingstick'),
         'loadmasterimagesettings()',

@@ -326,7 +326,7 @@ def startprocedures():
         ops = getops()
 
     # Front and background procedures both cross the Operations boundary.
-    # Operations always drops them to the untrusted desktop identity before
+    # Operations always drops them to the runner desktop identity before
     # exec; Procedures never forks or executes configured paths as root.
     for path, mode in pairs:
 

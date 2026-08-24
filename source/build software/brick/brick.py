@@ -252,6 +252,7 @@ SHOWHIDDEN = False
 HEADLESS = False
 DRIVENUMBER = 1
 BRICKPATH = os.path.join(SOURCEBUILD, 'brick', 'brick.py')
+PYTHONRUNNERPATH = '/the one/build/runner/runner.py'
 SETTINGSAPPPATH = os.path.join(SOURCEBUILD, 'settings', 'settings.py')
 RUNAPPLICATIONALIASES = {
     'settings': SETTINGSAPPPATH,
@@ -1582,10 +1583,13 @@ def consolechild(prog, args, slavepath, rows, cols, environment):
             limit = 1024
         os.closerange(3, max(4, limit))
         if str(prog).endswith('.py'):
-            # Resolve the running executable before a confined child exec so
-            # arbitrary Python programs use the immutable canonical system
-            # interpreter accepted by the kernel policy.
-            command = [os.path.realpath(sys.executable), '-u', str(prog)] + [str(value) for value in (args or [])]
+            # The immutable runner performs the descriptor-bound transition
+            # before it opens or compiles the user-selected Python file.
+            command = [
+                os.path.realpath(sys.executable), '-I',
+                PYTHONRUNNERPATH, str(prog),
+                *[str(value) for value in (args or [])],
+            ]
         else:
             command = [str(prog)] + [str(value) for value in (args or [])]
         os.execvpe(command[0], command, environment)
@@ -1640,7 +1644,16 @@ def startconsole(prog, args, name, logpath, user, cmdline):
         SEL.register(master, selectors.EVENT_READ, data={'kind': 'console'})
     except Exception:
         pass
-    opsregisterpid(pid, name, prog, logpath, user, 'front')
+    registered = opsregisterpid(pid, name, prog, logpath, user, 'front')
+    if str(prog).endswith('.py') and not registered:
+        # The child starts in Brick only long enough to exec the measured
+        # runner and commit its runner label. Registration must observe the
+        # committed domain, never authorize the transitional Brick identity.
+        deadline = time.monotonic() + 0.5
+        while time.monotonic() < deadline:
+            time.sleep(0.01)
+            if opsregisterpid(pid, name, prog, logpath, user, 'front'):
+                break
     session['job'] = jobadd(cmdline, [pid], 'running', 'front', logpath)
     clearselection(None)
     DIRTY_SCROLL = True
@@ -6411,9 +6424,8 @@ def opsrun(path, args, name, log, user, mode):
                 'environment': {},
             }
         # Python files outside the immutable application catalogue are data,
-        # not executable identities. Ask Operations to launch the measured
-        # Brick entry in its no-window runner mode instead of using the retired
-        # arbitrary-path RUN protocol.
+        # not executable identities. Operations launches one measured runner
+        # whose kernel profile is runner before the file is compiled.
         elif target.lower().endswith('.py') and (
             target == '/master' or target.startswith('/master/') or
             target == '/.ephemeral/volumes' or target.startswith('/.ephemeral/volumes/') or
@@ -6421,9 +6433,9 @@ def opsrun(path, args, name, log, user, mode):
         ):
             payload = {
                 'op': 'LAUNCH_CATALOGUE',
-                'path': BRICKPATH,
-                'args': ['--run-file', target] + [str(value) for value in (args or [])],
-                'environment': {'BRICK_WINDOW': '0'},
+                'path': PYTHONRUNNERPATH,
+                'args': [target] + [str(value) for value in (args or [])],
+                'environment': {},
             }
         else:
             # Non-catalogue executables remain fail-closed. Operations owns
@@ -13418,7 +13430,7 @@ def _legacy_architectdir_subprocess(args=None):
         try:
 
             # warning prompt
-            guiprint('> architect can modify anything in the operating system. becoming so can lead to irreparable damage to the system.', colour=TEXTCOLOUR)
+            guiprint('> architect can modify near anything in the operating system. becoming so can lead to irreparable damage to the system.', colour=TEXTCOLOUR)
 
             first = arch.guiline('  do you want to become architect? (yes/no) ')
 
@@ -22908,39 +22920,6 @@ def main(startupfile=None, initialdirective=None):
         close()
 
 
-def runfilewithoutwindow(path, arguments=None):
-
-    """Run an Array-opened Python file without exposing Brick's own window."""
-
-    target = os.path.abspath(os.path.normpath(str(path)))
-
-    if not target.lower().endswith('.py') or not os.path.isfile(target):
-        print(formatlog('brick', 'the selected python file is unavailable'), file=sys.stderr)
-        return 1
-
-    command = [os.path.realpath(sys.executable), '-u', target]
-    command.extend(str(value) for value in (arguments or []))
-
-    try:
-        process = subprocess.Popen(command)
-        opsregisterpid(
-            process.pid,
-            os.path.splitext(os.path.basename(target))[0],
-            target,
-            f'/the one/logs/{os.path.basename(target)}.log',
-            'session',
-            'front',
-        )
-        status = int(process.wait())
-        opscompletepid(process.pid, status)
-        return status
-
-    except Exception as error:
-        print(formatlog('brick', f'could not run selected python file — {error}'), file=sys.stderr)
-        return 1
-
-
-
 # execute main
 if __name__ == '__main__':
 
@@ -22967,14 +22946,7 @@ if __name__ == '__main__':
 
         sys.exit(consolediagnosticcommand())
 
-    if len(sys.argv) >= 3 and str(sys.argv[1]).strip().lower() == "--run-file":
-
-        if str(os.environ.get('BRICK_WINDOW', '1')).strip() == '0':
-            sys.exit(runfilewithoutwindow(sys.argv[2], sys.argv[3:]))
-
-        main(sys.argv[2])
-
-    elif len(sys.argv) >= 3 and str(sys.argv[1]).strip().lower() == "--directive":
+    if len(sys.argv) >= 3 and str(sys.argv[1]).strip().lower() == "--directive":
 
         main(initialdirective=shlex.join(str(value) for value in sys.argv[2:]))
 

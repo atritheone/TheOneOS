@@ -289,17 +289,32 @@ mount -o ro "$loop" "$work"
 
 for required in \
     "$work/boot" \
-    "$work/software" \
     "$work/the one/build" \
     "$work/the one/catalogue/image" \
     "$work/the one/catalogue/python" \
     "$work/the one/drivers" \
-    "$work/the one/logs" \
     "$work/the one/resources/fonts" \
     "$work/the one/settings/terminfo" \
     "$work/the one/software/chromium" \
     "$work/the one/software/python"; do
     [ -d "$required" ] || { echo "Required rebuilt directory is missing: $required" >&2; exit 1; }
+done
+for runtime_path in \
+    "$work/.ephemeral" \
+    "$work/.rubbish" \
+    "$work/software" \
+    "$work/master" \
+    "$work/the one/master" \
+    "$work/the one/logs" \
+    "$work/the one/drivers/control" \
+    "$work/the one/drivers/nodes" \
+    "$work/the one/drivers/processes" \
+    "$work/the one/drivers/state" \
+    "$work/the one/software/python/pip"; do
+    [ ! -e "$runtime_path" ] && [ ! -L "$runtime_path" ] || {
+        echo "Runtime-created path was packaged in the rebuilt image: $runtime_path" >&2
+        exit 1
+    }
 done
 [ ! -e "$work/lost+found" ]
 [ -s "$work/the one/settings/terminfo/l/linux" ]

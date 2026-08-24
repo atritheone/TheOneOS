@@ -1225,28 +1225,6 @@ test ! -e "$root_mount/the one/software/drivers"
 chown 0:0 "$root_mount/the one/software/chromium/program/chrome-sandbox"
 chmod 4755 "$root_mount/the one/software/chromium/program/chrome-sandbox"
 test "$(stat -c '%u:%g:%a' "$root_mount/the one/software/chromium/program/chrome-sandbox")" = '0:0:4755'
-if [ "$production" = 1 ]; then
-    chromium_settings="$root_mount/the one/settings/chromium"
-    chromium_profile="$chromium_settings/profile"
-    chromium_config="$chromium_settings/config"
-    chromium_font_cache="$chromium_settings/font-cache"
-    chromium_legacy_cache="$chromium_settings/cache"
-    mkdir -p "$chromium_settings"
-    rm -rf -- \
-        "$chromium_profile" \
-        "$chromium_config" \
-        "$chromium_font_cache" \
-        "$chromium_legacy_cache" \
-        "$chromium_settings/instance.lock" \
-        "$chromium_settings/instance.sock"
-    for directory in "$chromium_profile" "$chromium_config" "$chromium_font_cache"; do
-        mkdir -p "$directory"
-        chown 1000:1000 "$directory"
-        chmod 0700 "$directory"
-    done
-    chown 1000:1000 "$chromium_settings"
-    chmod 0700 "$chromium_settings"
-fi
 if find "$root_mount" -xdev -type l -print -quit | grep -q .; then
     echo 'T1OS root filesystem contains a forbidden symbolic link.' >&2
     find "$root_mount" -xdev -type l -print | head -20 >&2
@@ -1276,6 +1254,7 @@ try:
 except FileNotFoundError:
     pass
 config['autodevice'] = True
+config['mastergain'] = 0.2
 config['preferredcodec'] = codec or None
 temporary = path + '.tmp'
 with open(temporary, 'w', encoding='utf-8') as handle:
@@ -1287,16 +1266,30 @@ os.replace(temporary, path)
 PY
 
 if [ "$production" = 1 ]; then
-    rm -rf -- "$root_mount/master" "$root_mount/the one/master" "$root_mount/.rubbish"
-    find "$root_mount/the one/logs" -mindepth 1 -maxdepth 1 -exec rm -rf -- {} +
+    rm -rf -- \
+        "$root_mount/.ephemeral" \
+        "$root_mount/.rubbish" \
+        "$root_mount/master" \
+        "$root_mount/software" \
+        "$root_mount/the one/master" \
+        "$root_mount/the one/logs" \
+        "$root_mount/the one/drivers/control" \
+        "$root_mount/the one/drivers/nodes" \
+        "$root_mount/the one/drivers/processes" \
+        "$root_mount/the one/drivers/state" \
+        "$root_mount/the one/settings/array" \
+        "$root_mount/the one/settings/brick" \
+        "$root_mount/the one/settings/chromium" \
+        "$root_mount/the one/settings/display" \
+        "$root_mount/the one/settings/expanse" \
+        "$root_mount/the one/settings/mouse" \
+        "$root_mount/the one/settings/operations centre" \
+        "$root_mount/the one/settings/session" \
+        "$root_mount/the one/settings/time" \
+        "$root_mount/the one/settings/write" \
+        "$root_mount/the one/software/python/pip" \
+        "$root_mount/the one/software/python/.t1pip"
     find "$root_mount/the one/build" -type d -name __pycache__ -prune -exec rm -rf -- {} +
-    for directory in "$chromium_profile" "$chromium_config" "$chromium_font_cache"; do
-        [ -z "$(find "$directory" -mindepth 1 -print -quit)" ]
-        [ "$(stat -c '%u:%g:%a' "$directory")" = '1000:1000:700' ]
-    done
-    test ! -e "$chromium_legacy_cache"
-    test ! -e "$chromium_settings/instance.lock"
-    test ! -e "$chromium_settings/instance.sock"
 fi
 
 # Recovery must not depend on the writable root it repairs. Remove the legacy

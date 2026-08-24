@@ -31,11 +31,23 @@ mount "$root" /mnt
 
 /bin/busybox mkdir -p \
     "/mnt/.ephemeral" \
+    "/mnt/.rubbish" \
+    "/mnt/software" \
     "/mnt/the one/drivers/nodes" \
     "/mnt/the one/drivers/state" \
     "/mnt/the one/drivers/control" \
     "/mnt/the one/drivers/processes" \
     "/mnt/the one/logs"
+
+# These persistent desktop tiers are intentionally absent from a production
+# first-boot image.  Create and verify them before switch_root, while the
+# initramfs still owns the root filesystem and before the T1OS LSM runtime
+# boundary becomes active.
+/bin/busybox chown 1000:1000 "/mnt/software" "/mnt/.rubbish" || exec /bin/busybox sh
+/bin/busybox chmod 0755 "/mnt/software" || exec /bin/busybox sh
+/bin/busybox chmod 0700 "/mnt/.rubbish" || exec /bin/busybox sh
+[ "$(/bin/busybox stat -c '%u:%g:%a' "/mnt/software")" = "1000:1000:755" ] || exec /bin/busybox sh
+[ "$(/bin/busybox stat -c '%u:%g:%a' "/mnt/.rubbish")" = "1000:1000:700" ] || exec /bin/busybox sh
 
 # The release image keeps persistent system directories sealed between boots.
 # Open only the LSM-governed log tier for the root and desktop service group;
