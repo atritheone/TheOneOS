@@ -818,7 +818,7 @@ def architect(args=None, host=None):
         try:
 
             # warning prompt
-            guilog('> architect can modify near anything in the operating system. becoming so can lead to irreparable damage to the system.', colour=TEXTCOLOUR)
+            guilog('> architect can modify near anything in the operating system. becoming so can lead to serious damage to the system.', colour=TEXTCOLOUR)
 
             # confirmation prompt
             resp = guiline(

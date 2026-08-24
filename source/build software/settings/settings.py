@@ -2911,7 +2911,7 @@ def openroledialog(stage, target):
         return False
     message = (
         'architect can modify near anything in the operating system. '
-        'becoming so can lead to irreparable damage to the system.')
+        'becoming so can lead to serious damage to the system.')
     accept = 'continue'
     ROLEPROMPTSEQUENCE += 1
     dialogid = 'settings-role-{}-{}'.format(

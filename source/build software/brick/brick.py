@@ -13430,7 +13430,7 @@ def _legacy_architectdir_subprocess(args=None):
         try:
 
             # warning prompt
-            guiprint('> architect can modify near anything in the operating system. becoming so can lead to irreparable damage to the system.', colour=TEXTCOLOUR)
+            guiprint('> architect can modify near anything in the operating system. becoming so can lead to serious damage to the system.', colour=TEXTCOLOUR)
 
             first = arch.guiline('  do you want to become architect? (yes/no) ')
 
