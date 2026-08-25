@@ -1,4 +1,22 @@
-# The One OS
+<p align="center">
+  <img src="flash/t1os_logo.png" alt="The One OS logo" width="520" />
+</p>
+
+<h1 align="center">The One OS</h1>
+
+<p align="center">
+  An experimental, Python-first operating system built on a 64-bit Linux kernel.
+</p>
+
+<p align="center">
+  <a href="https://atritheone.com/theoneos">Website</a>
+  ·
+  <a href="#design">Design</a>
+  ·
+  <a href="#components">Components</a>
+  ·
+  <a href="LICENCE.md">MIT license</a>
+</p>
 
 **The One OS** (T1OS) is an experimental operating system built almost entirely in Python on top of a 64-bit Linux kernel.
 
