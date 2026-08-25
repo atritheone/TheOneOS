@@ -1,5 +1,8 @@
 <p align="center">
-  <img src="flash/T1OS%20Logo%20-%20Black%20Transparent.png" alt="The One OS logo" width="520" />
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="flash/T1OS%20Logo%20-%20White%20Transparent.png" />
+    <img src="flash/T1OS%20Logo%20-%20Black%20Transparent.png" alt="The One OS logo" width="300" />
+  </picture>
 </p>
 
 <h1 align="center">The One OS</h1>
