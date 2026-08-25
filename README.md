@@ -1,5 +1,5 @@
 <p align="center">
-  <img src="flash/t1os_logo.png" alt="The One OS logo" width="520" />
+  <img src="flash/T1OS%20Logo%20-%20Black%20Transparent.png" alt="The One OS logo" width="520" />
 </p>
 
 <h1 align="center">The One OS</h1>
