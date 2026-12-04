@@ -479,6 +479,7 @@ DIRECTIVESPECS = []
 LASTDIRECTIVERESULT = {'ok': True, 'code': 'ready', 'message': '', 'items': [], 'data': {}}
 DIRECTIVEACTIVE = False
 DIRECTIVEFAILED = False
+GODDESSOUTPUT = None
 
 # bounded recursive output
 RECURSIVERESULTLIMIT = 2000
@@ -4445,6 +4446,7 @@ def contentlayout():
         screen_w = getattr(gfx, '_xres', 1920)
 
         screen_h = getattr(gfx, '_yres', 1080)
+        waiting_row = bool(GODDESSINDICATOR)
 
         cachekey = (
             SCROLL.generation,
@@ -4466,6 +4468,7 @@ def contentlayout():
             SCROLLBAR_WIDTH,
             SCROLLBAR_MARGIN,
             playbackheight(),
+            waiting_row,
         )
 
         if cachekey == CONTENTLAYOUTKEY and CONTENTLAYOUTCACHE is not None:
@@ -4492,13 +4495,13 @@ def contentlayout():
             avail_cols = max(1, avail_px // max(1, SPACEW))
             visualrows = wrappedscrollrows(avail_cols)
             promptrows = wrappedpromptrows(avail_cols)
-            promptcapacity = max(1, (screen_h - top - reserved) // LINEHEIGHT - 1)
+            promptcapacity = max(1, (screen_h - top - reserved) // LINEHEIGHT - 1 - waiting_row)
             promptrows = visiblepromptrows(promptrows, promptcapacity)
             rows = max(
                 0,
                 (screen_h - top - reserved) // LINEHEIGHT
                 - len(promptrows)
-                - 1,
+                - 1 - waiting_row,
             )
             new_vbar_visible = len(visualrows) > rows
 
@@ -4518,13 +4521,13 @@ def contentlayout():
         avail_cols = max(1, avail_px // max(1, SPACEW))
         visualrows = wrappedscrollrows(avail_cols)
         promptrows = wrappedpromptrows(avail_cols)
-        promptcapacity = max(1, (screen_h - top - reserved) // LINEHEIGHT - 1)
+        promptcapacity = max(1, (screen_h - top - reserved) // LINEHEIGHT - 1 - waiting_row)
         promptrows = visiblepromptrows(promptrows, promptcapacity)
         rows = max(
             0,
             (screen_h - top - reserved) // LINEHEIGHT
             - len(promptrows)
-            - 1,
+            - 1 - waiting_row,
         )
         total = len(visualrows)
         vbar_visible = total > rows
@@ -4560,7 +4563,8 @@ def contentlayout():
 
         drawn = end - start
 
-        prompty = y0 + (drawn * LINEHEIGHT)
+        statusy = y0 + (drawn * LINEHEIGHT)
+        prompty = statusy + waiting_row * LINEHEIGHT
 
         result = {
             "top": top,
@@ -4574,6 +4578,7 @@ def contentlayout():
             "prompt_x0": promptx0,
             "y0": y0,
             "prompty": prompty,
+            "statusy": statusy,
             "wrap_cols": avail_cols,
             "visual_rows": visualrows,
             "visible_rows": visualrows[start:end],
@@ -4601,6 +4606,7 @@ def contentlayout():
             SCROLLBAR_WIDTH,
             SCROLLBAR_MARGIN,
             playbackheight(),
+            waiting_row,
         )
         CONTENTLAYOUTCACHE = result
         return result
@@ -8065,7 +8071,8 @@ def graphicsbuildscene():
     visiblerows = layout.get("visible_rows", [])
     promptyvalue = int(layout.get("prompty", y + ((end - start) * LINEHEIGHT)))
     contenttop = int(layout.get("top", y))
-    contentclip = graphicsclip([0, contenttop, width, max(1, promptyvalue - contenttop)], width, height)
+    statusy = int(layout.get('statusy', promptyvalue))
+    contentclip = graphicsclip([0, contenttop, width, max(1, statusy - contenttop)], width, height)
     renderedimages = set()
 
     for row in visiblerows:
@@ -8146,6 +8153,9 @@ def graphicsbuildscene():
             graphicstext(commands, x0, y, line, colour, fontpath, clip)
 
         y += LINEHEIGHT
+
+    if GODDESSINDICATOR:
+        graphicstext(commands, x0, statusy, GODDESSINDICATOR, TEXTCOLOUR, graphicsfont(), clip)
 
     promptselectionstart = None
     promptselectionend = None
@@ -8381,6 +8391,11 @@ def guiprint(*values, sep=' ', end='\n', file=None, flush=False, colour=None, bg
             # error writing to file
             appendline(f'> error writing to file {e}')
         return
+
+    if GODDESSOUTPUT is not None:
+        remaining = goddesspilot.TOOL_OUTPUT_LIMIT - GODDESSOUTPUT.tell()
+        if remaining > 0:
+            GODDESSOUTPUT.write(final[:remaining])
 
     try:
 
@@ -8653,8 +8668,8 @@ def handleinput(cursor_on):
 
     for ch in chars:
 
-        if ch in (STOPKEY, '<STOP>') and GODDESSREQUEST is not None:
-            cancelgoddess("I'VE STOPPED WORKING ON THAT REQUEST.")
+        if ch in (STOPKEY, '<STOP>') and (GODDESSREQUEST is not None or GODDESSAPPROVAL is not None):
+            cancelgoddess()
             continue
 
         if ch == '\x1b':
@@ -8724,7 +8739,8 @@ def handleinput(cursor_on):
 
                 line = ""
 
-            if lines_to_run is None and line and submitgoddess(line):
+            goddessline = '\n'.join(lines_to_run) if lines_to_run else line
+            if goddessline and submitgoddess(goddessline, echo_line=line):
                 INPUTBUF = ''
                 CURSORPOS = 0
                 DIRTY_PROMPT = True
@@ -9999,8 +10015,8 @@ def drawcontent(cursor_on):
             # band.  Retained scenes keep the background and scrollback
             # nodes intact, so repainting the complete window here defeats
             # compositor damage tracking and creates large frame spikes.
-            top = max(0, min(height - 1, int(layout.get("prompty", height - LINEHEIGHT))))
-            promptheight = max(1, len(layout.get('prompt_rows', []))) * LINEHEIGHT
+            top = max(0, min(height - 1, int(layout.get('statusy', height - LINEHEIGHT))))
+            promptheight = (max(1, len(layout.get('prompt_rows', []))) + bool(GODDESSINDICATOR)) * LINEHEIGHT
 
             if PLAYBACK:
 
@@ -10051,7 +10067,7 @@ def drawcontent(cursor_on):
 
         # --- draw scrollback (only visible rows) ---
         y = top
-        contentbottom = int(layout.get('prompty', top))
+        contentbottom = int(layout.get('statusy', top))
         renderedimages = set()
 
         if DIRTY_SCROLL:
@@ -10150,6 +10166,9 @@ def drawcontent(cursor_on):
             if not DIRTY_SCROLL:
                 fillrectfast(0, y, screen_w, screen_h - y, BACKGROUNDCOLOUR)
 
+            if GODDESSINDICATOR:
+                drawtextline(x0, y, GODDESSINDICATOR)
+                y += LINEHEIGHT
             drawwrappedpromptandinput(y, cursor_on, layout)
 
             drawplayback()
@@ -10564,7 +10583,7 @@ def incontent(x, y):
         if y < lay["y0"]:
             return False
 
-        if y >= lay["prompty"]:
+        if y >= lay.get('statusy', lay['prompty']):
             return False
 
         return True
@@ -14533,6 +14552,11 @@ def backtier(target):
 
 
 GODDESSREQUEST = None
+GODDESSINDICATOR = ''
+GODDESSHISTORY = []
+GODDESSSESSION = None
+GODDESSRUN = None
+GODDESSAPPROVAL = None
 
 
 def goddesstier():
@@ -14565,60 +14589,212 @@ def goddesssession():
     return None
 
 
-def submitgoddess(line):
-    global GODDESSREQUEST
-    command, _, question = line.partition(' ')
-    if command.lower() != 'goddess' or os.environ.get('T1OS_VM_TEST') != '1':
+def bricksegment(segment):
+    try:
+        parts = shlex.split(segment)
+    except ValueError:
         return False
-    if GODDESSREQUEST is not None:
-        guiprint("GODDESS> I'M STILL WORKING ON YOUR LAST QUESTION.")
+    command, count = matcheddirective(parts)
+    if command is None:
+        return False
+    args = parts[count:]
+    if not args:
         return True
-    question = question.strip()
-    if not question or len(question) > 2000:
-        guiprint('GODDESS> ASK ME A QUESTION OF UP TO 2000 CHARACTERS.')
+    spec = directivespec(command)
+    name = spec['name']
+    if all(usage == name for usage in spec['usages']):
+        return False
+    path_syntax = re.compile(r'[/\\*]|\.[\w-]+\??$|^-$')
+    if segment.endswith('?') and not any(path_syntax.search(value) for value in args):
+        return False
+    if command != name:
         return True
+
+    # A quoted, qualified, or existing path distinguishes shell operands from prose.
+    quoted = re.match(r"^\s*(?:\S+\s+){%d}['\"]" % count, segment)
+    grammar = spec['grammar']
+    words = [value.casefold() for value in args]
+    if grammar.get('source') and quoted:
+        return True
+    if grammar.get('source'):
+        try:
+            if os.path.lexists(resolvepath(' '.join(args))):
+                return True
+        except (OSError, ValueError):
+            pass
+    if words[0] in {'a', 'an', 'about', 'another', 'everything', 'how', 'me', 'my', 'of',
+                    'please', 'some', 'something', 'the', 'this', 'us', 'what', 'why'}:
+        return False
+    if re.search(r'\b(?:about|for me|and (?:then )?(?:explain|show|summari[sz]e|tell))\b', ' '.join(words)):
+        return False
+    if name == 'run' and words[0] in RUNAPPLICATIONALIASES:
+        return True
+    if grammar.get('source') and any(path_syntax.search(value) for value in args):
+        return True
+    if count > 1 or len(args) == 1:
+        return True
+    if name in ('compare', 'copy', 'move', 'rename') and len(args) == 2:
+        return True
+    connector = {'compare': 'with', 'copy': 'to', 'move': 'to', 'rename': 'to', 'search': 'in'}.get(name)
+    if connector in words[1:-1]:
+        split = words.index(connector, 1)
+        operands = [args[split + 1:]] if name == 'search' else [args[:split]]
+        if name == 'compare':
+            operands.append(args[split + 1:])
+        try:
+            return all(os.path.lexists(resolvepath(' '.join(operand))) for operand in operands)
+        except (OSError, ValueError):
+            return False
+    if name == 'read':
+        return parsereadarguments(args) is not None and (
+            words[0] == 'last' or words[-2:] == ['with', 'numbers'] or
+            'from' in words and 'to' in words)
+    terms = grammar.get('terms', ())
+    return words[0] in terms or words[-1] in terms
+
+
+def brickinput(line):
+    segments = [segment for row in line.splitlines() for segment in splitchain(row)]
+    return bool(segments) and all(bricksegment(segment) for segment in segments)
+
+
+def submitgoddess(line, *, echo_line):
+    global GODDESSHISTORY, GODDESSSESSION, GODDESSAPPROVAL
+    fields = line.split(maxsplit=1)
+    if not fields or os.environ.get('T1OS_VM_TEST') != '1':
+        return False
+    if line in ('/approve', '/cancel'):
+        guiprint(f'{PROMPT} {echo_line}', colour=TEXTCOLOUR)
+        if line == '/cancel':
+            cancelgoddess()
+            guiprint('I CANCELLED THE REQUEST.')
+        elif GODDESSAPPROVAL is None:
+            guiprint("I DON'T HAVE A DIRECTIVE AWAITING APPROVAL.")
+        else:
+            GODDESSAPPROVAL['approved'] = True
+        return True
+    GODDESSAPPROVAL = None
+    command = fields[0].lower()
+    if line.startswith('!'):
+        runchain(line[1:].strip())
+        return True
+    if command != 'goddess' and brickinput(line):
+        return False
+    question = (fields[1] if len(fields) > 1 else '/help') if command == 'goddess' else line
+    control = question.strip()
+    if GODDESSREQUEST is not None and control not in ('', '/exit', '/new', '/help'):
+        return True
+    # Continuation lines were echoed when Shift+Enter accepted them.
+    if echo_line:
+        guiprint(f'{PROMPT} {echo_line}', colour=TEXTCOLOUR)
     session = goddesssession()
     if session is None:
-        guiprint('GODDESS> SIGN IN TO THE TEST SESSION SO I CAN HELP YOU.')
+        guiprint('SIGN IN TO THE TEST SESSION SO I CAN HELP YOU.')
+        return True
+    if session != GODDESSSESSION:
+        GODDESSHISTORY = []
+        GODDESSSESSION = session
+    if control in ('/exit', '/new'):
+        cancelgoddess()
+        GODDESSHISTORY = []
+        return True
+    if control == '/help':
+        guiprint('TYPE A BRICK DIRECTIVE OR ASK ME A QUESTION. USE /NEW TO RESET OUR CONVERSATION. '
+                 'USE /THINK FOR HARDER QUESTIONS OR /READ "PATH" QUESTION TO ASK ABOUT A SHORT TEXT FILE. '
+                 'WHEN I PROPOSE A DIRECTIVE, USE /APPROVE TO RUN IT OR /CANCEL TO DECLINE.')
+        return True
+    question = control
+    document = None
+    thinking = question.startswith('/think ')
+    if thinking:
+        question = question.removeprefix('/think ').strip()
+    if question.startswith('/read '):
+        try:
+            file_and_question = shlex.split(question.removeprefix('/read '))
+            label = file_and_question[0]
+            question = ' '.join(file_and_question[1:])
+            document = resolvepath(label), label
+        except (IndexError, OSError, ValueError):
+            guiprint('GIVE ME A TEXT FILE PATH AND A QUESTION ABOUT IT.')
+            return True
+    if not question or len(question) > goddesspilot.QUESTION_LIMIT:
+        guiprint('ASK ME A QUESTION OF UP TO 2000 CHARACTERS.')
         return True
     snapshot = None
-    if re.search(r'\b(tier am i|current tier|ct back.*\bhere)\b', question, re.I):
+    if (document is None and re.match(r'\s*(?:what|where|which|tell me|show me)\b', question, re.I) and
+            re.search(r'\b(tier am i|current tier|ct back.*\bhere)\b', question, re.I)):
         snapshot = goddesstier()
 
-    pending = {'cancel': threading.Event(), 'session': session, 'snapshot': snapshot, 'result': deque()}
+    startgoddess(question, session, snapshot=snapshot, document=document, thinking=thinking)
+    return True
+
+
+def goddessrun():
+    marker = goddesspilot.read_message(os.path.join(goddesspilot.SHARE, 'pilot.json'), 1024)
+    run = marker.get('run', '')
+    if not isinstance(run, str) or not goddesspilot.IDENTIFIER.fullmatch(run):
+        raise ValueError('Invalid pilot session')
+    return run
+
+
+def startgoddess(question, session, *, snapshot=None, document=None, thinking=False, tool_result=None, tool_run=None):
+    global GODDESSREQUEST
+    pending = {'cancel': threading.Event(), 'session': session, 'snapshot': snapshot, 'result': deque(),
+               'question': question, 'started': time.monotonic(), 'cwd': os.getcwd(), 'tool_result': tool_result}
+    history, previous_run = GODDESSHISTORY, GODDESSRUN
 
     def exchange():
         try:
-            marker = goddesspilot.read_message(os.path.join(goddesspilot.SHARE, 'pilot.json'), 1024)
-            run = marker.get('run', '')
-            if not isinstance(run, str) or not goddesspilot.IDENTIFIER.fullmatch(run):
-                raise ValueError('Invalid pilot session')
+            run = goddessrun()
+            if tool_run is not None and run != tool_run:
+                raise ValueError('Worker changed after the Brick directive')
             with open(__file__, 'rb') as source:
                 digest = hashlib.file_digest(source, 'sha256').hexdigest()
             request = {'version': goddesspilot.VERSION, 'run': run, 'id': uuid.uuid4().hex,
-                       'question': question, 'snapshot': snapshot, 'brick_sha256': digest}
+                       'question': question, 'snapshot': snapshot, 'brick_sha256': digest,
+                       'history': history if run == previous_run else [], 'thinking': thinking,
+                       'brick_tools': tool_result is None}
+            pending['run'] = run
             pending['id'] = request['id']
+            if tool_result is not None:
+                request['tool_result'] = tool_result
+            if document:
+                try:
+                    request['document'] = goddesspilot.read_document(*document)
+                except (OSError, ValueError):
+                    pending['result'].append({'status': 'unavailable',
+                                              'answer': "I COULDN'T READ THAT FILE AS A SHORT UTF-8 DOCUMENT."})
+                    return
             reply = goddesspilot.request_reply(goddesspilot.SHARE, request, pending['cancel'])
             pending['result'].append(reply or {'status': 'timeout',
                                                 'answer': "I COULDN'T GET AN ANSWER IN TIME. YOU CAN ASK ME AGAIN."})
-        except (OSError, ValueError):
+        except (OSError, ValueError) as error:
+            print(formatlog('brick', f'GODDESS transport {type(error).__name__}'), file=sys.stderr, flush=True)
             pending['result'].append({'status': 'unavailable',
                                       'answer': "I CAN'T REACH MY DESKTOP WORKER RIGHT NOW."})
 
     GODDESSREQUEST = pending
+    setgoddessindicator(goddesspilot.thinking_text(0))
     pending['thread'] = threading.Thread(target=exchange, daemon=True)
     pending['thread'].start()
-    guiprint("GODDESS> I'M THINKING. PRESS CTRL+S IF YOU WANT ME TO STOP.")
-    return True
 
 
-def cancelgoddess(message=None):
-    global GODDESSREQUEST
+def setgoddessindicator(text):
+    global GODDESSINDICATOR, DIRTY_SCROLL, DIRTY_PROMPT
+    if text != GODDESSINDICATOR:
+        DIRTY_SCROLL = DIRTY_SCROLL or bool(text) != bool(GODDESSINDICATOR)
+        DIRTY_PROMPT = True
+        GODDESSINDICATOR = text
+
+
+def cancelgoddess():
+    global GODDESSREQUEST, GODDESSAPPROVAL
+    GODDESSAPPROVAL = None
     if GODDESSREQUEST is not None:
         GODDESSREQUEST['cancel'].set()
+        print(formatlog('brick', 'GODDESS request cancelled'), file=sys.stderr, flush=True)
         GODDESSREQUEST = None
-        if message:
-            guiprint('GODDESS> ' + message)
+        setgoddessindicator('')
 
 
 def goddessreceipt(request, **fields):
@@ -14633,42 +14809,115 @@ def goddessreceipt(request, **fields):
         pass
 
 
+def goddesscommand(call):
+    name, args = goddesspilot.directive_call(call)
+    spec = directivespec(name)
+    if spec is None or args and all(usage == spec['name'] for usage in spec['usages']):
+        raise ValueError('Unregistered directive or unexpected arguments')
+    command = shlex.join([*name.split(), *args])
+    if matcheddirective(shlex.split(command)) != (name, len(name.split())):
+        raise ValueError('Arguments match a different Brick directive')
+    return command
+
+
+def goddessactionscope(pending):
+    try:
+        return (pending['session'] == goddesssession() and pending['cwd'] == os.getcwd() and
+                pending.get('run') == goddessrun())
+    except (OSError, ValueError):
+        return False
+
+
+def executegoddessaction(approval):
+    global GODDESSOUTPUT
+    pending, command = approval['pending'], approval['command']
+    if time.monotonic() >= approval['expires'] or not goddessactionscope(pending):
+        guiprint('THAT APPROVAL EXPIRED OR BRICK CHANGED CONTEXT. PLEASE ASK ME AGAIN.')
+        return
+
+    addhistory(command)
+    capture = io.StringIO()
+    spec = directivespec(approval['call']['directive'])
+    if spec['name'] not in ('architect', 'change master password'):
+        GODDESSOUTPUT = capture
+    try:
+        outcome = rundirective(command, echo=False)
+    finally:
+        GODDESSOUTPUT = None
+    output = goddesspilot.plain_text(capture.getvalue()).strip()
+    result = {'call': approval['call'], 'ok': bool(outcome['ok']) and not outputfailed(output.splitlines()),
+              'code': str(outcome['code'])[:80], 'output': output}
+    if RUNNING and pending['session'] == goddesssession():
+        startgoddess(pending['question'], pending['session'], tool_result=result, tool_run=pending['run'])
+
+
 def pollgoddess():
-    global GODDESSREQUEST
+    global GODDESSREQUEST, GODDESSHISTORY, GODDESSRUN, GODDESSSESSION, GODDESSAPPROVAL
     pending = GODDESSREQUEST
+    if (pending is not None or GODDESSHISTORY or GODDESSAPPROVAL) and GODDESSSESSION != goddesssession():
+        cancelgoddess()
+        GODDESSHISTORY, GODDESSRUN, GODDESSSESSION = [], None, None
+        return
+    if GODDESSAPPROVAL and GODDESSAPPROVAL.get('approved'):
+        approval, GODDESSAPPROVAL = GODDESSAPPROVAL, None
+        executegoddessaction(approval)
+        return
     if pending is None:
         return
     if pending['session'] != goddesssession():
         cancelgoddess()
         return
     if not pending['result']:
+        setgoddessindicator(goddesspilot.thinking_text(time.monotonic() - pending['started']))
         return
     reply = pending['result'].popleft()
     GODDESSREQUEST = None
+    setgoddessindicator('')
+    if reply.get('status') == 'brick_action':
+        try:
+            if pending.get('tool_result') is not None or not goddessactionscope(pending):
+                raise ValueError('Brick tool request no longer applies')
+            action = reply.get('action')
+            command = goddesscommand(action)
+        except ValueError:
+            reply = {'status': 'invalid_action', 'answer': "I COULDN'T PREPARE THAT BRICK DIRECTIVE."}
+        else:
+            GODDESSAPPROVAL = {'call': action, 'command': command, 'pending': pending,
+                               'expires': time.monotonic() + goddesspilot.TOOL_APPROVAL_SECONDS}
+            message = (f'I CAN RUN `{command}`. TYPE /APPROVE TO RUN IT AND LET ME READ ITS OUTPUT, '
+                       'OR /CANCEL TO DECLINE.')
+            guiprint(message)
+            goddessreceipt(pending, status='brick_action', answer=message.upper(), display_answer=message,
+                            action=action, metrics=reply.get('metrics'))
+            return
     answer = reply.get('answer')
     if not isinstance(answer, str):
         answer = "I COULDN'T READ THE ANSWER FROM MY DESKTOP WORKER."
     answer = goddesspilot.plain_text(answer).upper()
     snapshot = pending['snapshot']
     if snapshot is not None and snapshot != goddesstier():
-        guiprint('GODDESS> YOUR TIER CHANGED WHILE I WAS CHECKING. ASK ME AGAIN AND I\'LL CHECK WHERE YOU ARE NOW.')
         goddessreceipt(pending, status='stale')
         return
-    display_answer = answer
+    display_answer = goddesspilot.render_answer(reply.get('answer') if isinstance(reply.get('answer'), str) else answer)
     if snapshot is not None:
         view = reply.get('tier_view')
         if view in ('current', 'preview'):
             display_answer = goddesspilot.tier_reply(snapshot, view == 'preview', include_paths=True)
         elif snapshot.get('current'):
             display_answer += ' ' + goddesspilot.tier_reply(snapshot, include_paths=True)
-    guiprint('GODDESS> ' + display_answer)
-    citations = reply.get('citations')
-    if isinstance(citations, list):
-        for citation in citations[:3]:
-            if isinstance(citation, str):
-                guiprint(goddesspilot.plain_text(citation))
+    tool_result = pending.get('tool_result')
+    if tool_result is not None and reply.get('status') != 'ok':
+        effect = 'BRICK REPORTED NO ERROR' if tool_result['ok'] else 'BRICK REPORTED A FAILURE'
+        display_answer = f"{effect}. I COULDN'T SUMMARISE THE RESULT."
+    guiprint(display_answer)
+    if reply.get('status') == 'ok':
+        if GODDESSRUN != pending.get('run'):
+            GODDESSHISTORY = []
+        GODDESSRUN = pending.get('run')
+        GODDESSHISTORY = goddesspilot.remember(GODDESSHISTORY, pending['question'], display_answer)
     goddessreceipt(pending, status=reply.get('status'), answer=answer, display_answer=display_answer, snapshot=snapshot,
-                    citations=citations, metrics=reply.get('metrics'))
+                    citations=reply.get('citations'), metrics=reply.get('metrics'), calculation=reply.get('calculation'),
+                    tool_result={key: tool_result[key] for key in ('call', 'ok', 'code')} if tool_result else None)
 
 
 def changetier(args=None):

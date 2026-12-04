@@ -163,7 +163,7 @@ $steps = @(
     },
     [pscustomobject]@{
         Name = 'validate the bundle at multiple USB capacities'
-        Script = 'test hardware usb bundle.ps1'
+        Script = 'validate hardware usb bundle.ps1'
         Arguments = @()
     }
 )
@@ -174,7 +174,7 @@ if ($ArtifactsOnly) {
         'create hardware usb image.ps1',
         'validate hardware usb image.ps1',
         'create hardware usb bundle.ps1',
-        'test hardware usb bundle.ps1'
+        'validate hardware usb bundle.ps1'
     )
     $steps = @($steps | Where-Object { $_.Script -in $artifactStepScripts })
 

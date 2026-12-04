@@ -65,6 +65,7 @@ interface UsbTargetList {
 
   interface Window {
     t1os: {
+    getAvailableCommands: () => Promise<CommandId[]>
     runCommand: (
       id: CommandId,
       input?: CreateUserRequest | ChangeUserRequest | RemoveUserRequest | FlashUsbRequest | WirelessRequest,

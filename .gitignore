@@ -64,7 +64,6 @@ desktop.ini
 
 # Python caches and test/tool caches
 **/__pycache__/
-/scripts/tests/.test-state/
 *.py[cod]
 .pytest_cache/
 .mypy_cache/
@@ -101,3 +100,26 @@ desktop.ini
 *.p12
 *credentials*.json
 !*credentials.example.json
+
+# Local verification suites and fixtures
+/scripts/tests/
+/scripts/fixtures/
+/scripts/test.ps1
+/scripts/test *.ps1
+/scripts/roothealth journal fixtures.py
+/scripts/vm/prepare vm test vbox.ps1
+/scripts/vm/run monitored vm test.ps1
+/scripts/roothealth-repair/check-*.py
+/scripts/roothealth-repair/test*.sh
+/scripts/roothealth-repair/**/*selftest.c
+/scripts/roothealth-repair/**/*fixture*.py
+/scripts/roothealth-repair/**/test-*.ps1
+/scripts/roothealth-repair/**/verify.ps1
+/scripts/roothealth-repair/orchestration-v0.3.0/verify.py
+/scripts/roothealth-repair/system-index-authority/verify.sh
+/development/roothealth/engine/tests/
+/development/roothealth/engine/create-release-cut.sh
+/development/GODDESS/training/goddess-v1-eval.jsonl
+/resource/tests/
+/source/native/video/tests/
+/source/python/tests/

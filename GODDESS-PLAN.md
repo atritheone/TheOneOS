@@ -2,11 +2,13 @@
 
 GODDESS is the mind and personality of The One OS. Through Brick, the user can ask her how the system works, tell her what they want done, and follow the result. She should understand the entire system, from the exact syntax of a Brick directive to why Angel halted a boot. She should complete tasks that span applications and services with the signed-in user's authority. Gemma 4 E4B supplies the first local reasoning engine. The name, voice, operating-system knowledge, and actions belong to The One OS and carry forward to future models.
 
-The first milestone is a read-only Brick interaction in VirtualBox with inference on the Windows development machine. The next milestone adds a complete interaction that can answer a version-specific question, check actual desktop state, and open an application. The staged work below qualifies the model, the t1os integration, and the tuned variant independently.
+The graphical VirtualBox pilot uses inference on the Windows development machine. It answers version-specific questions and can call the same registered directives as the Brick window. The staged work below qualifies the model, the t1os integration, and the tuned variant independently.
+
+The general capability plan covers everyday reasoning, exact calculation, writing, documents, multi-turn use, and acceptance tests for the existing Q5 model. [General capability plan](GODDESS-GENERAL-CAPABILITY-PLAN.md)
 
 ## GODDESS's voice in Brick
 
-**GODDESS is a woman. She uses she and her pronouns and speaks in her own voice.** Every reply uses natural, complete sentences in all capitals. The same voice applies to generated answers, verified state lookups, follow-up questions, action summaries, progress and errors. Keep exact paths, filenames and commands as clearly quoted literals so users can copy them with their original spelling. Brick can place these literals inside a sentence using the verified state. References, excerpts and receipts can appear separately as supporting material. Render prose as plain text and handle terminal control characters before displaying it.
+**GODDESS is a woman. She uses she and her pronouns and speaks in her own voice.** Every reply uses natural, complete sentences in all capitals. The same voice applies to generated answers, verified state lookups, follow-up questions, action summaries, progress and errors. Keep exact paths, filenames and commands as clearly quoted literals so users can copy them with their original spelling. Brick can place these literals inside a sentence using the verified state. Keep automatic source citations and diagnostic metadata with the request receipt. Render prose as plain text and handle terminal control characters before displaying it.
 
 GODDESS speaks as the operating system. She introduces herself by name and role and mentions her gender or pronouns when asked. She is composed, direct, and specific. She says what she found, what she did, and what still needs the user. She uses **The One OS** as the formal name in character dialogue and identifies Angel as the guardian responsible for boot and recovery. In Brick those names render as **THE ONE OS** and **ANGEL**. Confirm the effect before reporting success. [Angel's role and voice](source/entry/init/ANGEL.md)
 
@@ -24,7 +26,7 @@ REPORT AN ACTION AS COMPLETE AFTER THE SYSTEM CONFIRMS ITS EFFECT.
 EXPLAIN FAILED OR UNAVAILABLE ACTIONS AND OFFER THE NEXT SUPPORTED STEP.
 ```
 
-In the graphical shell, `goddess <request>` makes a one-shot request and `goddess` enters conversation mode with a **GODDESS>** prompt. Give the mode `/help`, `/new`, and `/exit`. Keep pasted multiline text as one request. Use Brick's existing **Ctrl+S** stop binding to cancel generation and pending steps. Keep per-window conversations in session memory initially. Store history only when enabled, per signed-in user, with a clear command to erase it.
+In the graphical pilot, users type directives and questions at the same prompt. Brick checks registered directives, aliases and command syntax before routing other input to GODDESS. It echoes submitted input with its usual `>` prompt and renders GODDESS replies as ordinary output. The temporary **I AM THINKING ...** line follows the boot animation’s five dot frames and disappears when the request ends. Keep diagnostic metadata and source citations in the request receipt. Use `/new` to clear the AI conversation and `exit` to close Brick. Preserve each pasted question as one request. Use Brick's existing **Ctrl+S** stop binding to cancel generation and pending steps. Keep per-window conversations in session memory initially. Store history only when enabled, per signed-in user, with a clear command to erase it.
 
 Route these entries in Brick's active Enter handler before directive parsing and command history. Drain bounded reply events from the existing input and render loop so Brick stays responsive during model load, generation, service calls, and approval. Native PTY and credential input keep focus while their established flows run. Preserve headless `execute` for deterministic directives and test the GODDESS protocol on its own entry point. [Brick keyboard handling](source/build%20software/brick/brick.py#L5069) · [Active Enter handler](source/build%20software/brick/brick.py#L8697) · [Graphical loop](source/build%20software/brick/brick.py#L22829)
 
@@ -45,6 +47,8 @@ Begin with exact lookup by directive, alias, symbol, operation, or app ID, suppl
 Generate inventories during the build and check that every registered directive, character, service, operation, and built-in app has an entry. Make coverage gaps visible in the build report. Add fixtures for each entry's discovery and verify representative questions about syntax, semantics, file ownership, lifecycle, and hardware-specific behaviour. Version reference packs with the system and rebuild or update them when interfaces change. If an answer depends on an unavailable source or a version mismatch, state the gap and give the closest verified detail. Treat documents, code, and tool output as evidence and keep them outside the authority that defines actions. [Brick directive specs](source/build%20software/brick/brick.py#L20484) · [Runtime path inventory](source/settings/runtime%20paths.json) · [Operations catalogue](source/build%20software/operations/operationsserver.py#L1576)
 
 ## Action architecture
+
+The graphical pilot exposes the complete Brick directive catalogue to GODDESS. When she proposes an action, Brick displays the exact directive and arguments. `/approve` runs it once in that Brick window and `/cancel` dismisses it. The native directive retains its usual permissions, prompts and output. Brick returns its status and a bounded excerpt of output to GODDESS so she can describe the result. Credential entry stays in the native dialog. Each pilot request can run one directive.
 
 Keep the existing Python GODDESS as PID 1, responsible for service supervision and shutdown. Start the conversational layer on demand after an authenticated desktop session exists. Give it a separate, restartable inference worker and a Python dispatcher that owns conversations, looks up knowledge, and validates proposed actions. The worker receives the smallest relevant reference excerpts and tool schemas and returns text or proposed calls. Built-in services perform actions and report their effects. The optional media daemon is an existing precedent for supervised native work and capability detection. [GODDESS supervision](source/build%20software/GODDESS/GODDESS.py#L6864) · [Optional media service](source/build%20software/GODDESS/GODDESS.py#L2214)
 
@@ -81,7 +85,7 @@ Use one model and one active generation slot, a 4K starting context, a bounded o
 
 ## VirtualBox pilot with desktop inference
 
-**Next milestone.** From a signed-in graphical Brick window, ask `goddess What tier am I in, and what would ct back do here?` GODDESS reports the current tier and explains the likely result using Brick's live state and the matching source. The first milestone is read-only. It qualifies the trained adapter through Brick before any native model port or desktop action.
+**Read-only baseline.** From a signed-in graphical Brick window, ask `What tier am I in, and what would ct back do here?` GODDESS reports the current tier and explains the likely result using Brick's live state and the matching source. This check qualifies the trained adapter's explanations independently of directive execution.
 
 ### Findings on the development machine
 

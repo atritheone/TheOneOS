@@ -47,6 +47,7 @@ def directive_examples(source=None):
             "answer": f"THE {name.upper()} DIRECTIVE WILL {meaning.upper()}.",
             "source": f"{DIRECTIVES}:{entry.lineno}",
             "directive": name, "aliases": aliases, "handler": entry.args[4].id,
+            "description": meaning, "usages": usages,
         }
 
 

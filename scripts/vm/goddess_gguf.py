@@ -15,8 +15,9 @@ import uuid
 
 
 ROOT = Path(__file__).resolve().parents[2]
-RUNTIME = ROOT / 'development/GODDESS/Gemma 4 E4B/runtime/llama-server.exe'
-MODEL_DIRECTORY = Path(os.environ.get('LOCALAPPDATA', str(Path.home()))) / 'T1OS/GODDESS/models'
+RUNTIME = Path(os.environ.get('T1OS_GODDESS_RUNTIME', ROOT / 'development/GODDESS/Gemma 4 E4B/runtime/llama-server.exe'))
+MODEL_DIRECTORY = Path(os.environ.get('T1OS_GODDESS_MODEL_DIRECTORY',
+                                      Path(os.environ.get('LOCALAPPDATA', Path.home())) / 'T1OS/GODDESS/models'))
 GPU_RESERVE_MIB = 2048
 GPU_START_MIB = GPU_RESERVE_MIB + 4096
 
@@ -130,7 +131,17 @@ class GgufBackend:
         with urllib.request.urlopen(req, timeout=timeout) as response:
             return json.load(response)
 
-    def generate(self, turns, max_tokens, cache_prompt=False):
+    def generate(self, turns, max_tokens, cache_prompt=False, *, thinking=False):
+        if thinking:
+            response = self.request('/chat/completions', {
+                'messages': turns, 'chat_template_kwargs': {'enable_thinking': True},
+                'reasoning_format': 'deepseek', 'reasoning_budget': 192,
+                'temperature': 0, 'seed': 42, 'max_tokens': max_tokens,
+                'cache_prompt': cache_prompt,
+            })
+            choice = response['choices'][0]
+            return {'content': choice['message'].get('content') or '',
+                    'timings': response.get('timings', {}), 'stop_type': choice.get('finish_reason')}
         return self.complete(self.format_turns(turns), max_tokens, cache_prompt)
 
     def format_turns(self, turns):

@@ -60,11 +60,11 @@ The Linux kernel provides the low-level foundation, while The One OS defines the
 
 The One OS is under active development. Interfaces, APIs, filesystem structures, and internal components may change as the operating system develops.
 
-## Testing
+## Local verification
 
-Test, validation, and audit scripts use content-addressed incremental execution.
-Existing commands run only cases whose implementation, inputs, parameters,
-artifacts, or relevant environment have changed. See
+Development test suites and fixtures are kept outside Git. In a workspace with
+the local suites installed, test, validation, and audit scripts use content-addressed
+incremental execution. See
 [scripts/INCREMENTAL TESTING.md](scripts/INCREMENTAL%20TESTING.md).
 
 ## Goal

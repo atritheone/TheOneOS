@@ -1006,6 +1006,9 @@ app.whenReady().then(() => {
     applicationVersion: app.getVersion(),
     iconPath: appIconPath,
   })
+  ipcMain.handle('command:available', () =>
+    Object.entries(commands).filter(([, definition]) => existsSync(definition.script)).map(([id]) => id),
+  )
   ipcMain.handle('command:run', (_event, id: unknown, input?: unknown) => runCommand(id, input))
   ipcMain.handle('command:cancel', () => cancelActiveCommand())
   ipcMain.handle('disk:get-status', () => refreshDiskStatus())

@@ -67,14 +67,19 @@ export default function App() {
   const consoleOutputRef = useRef<HTMLDivElement>(null)
   const previousDiskStatus = useRef<string>('checking')
   const previousDiskHealth = useRef<DiskHealth>('unavailable')
+  const [availableCommands, setAvailableCommands] = useState<ReadonlySet<CommandId> | null>(null)
+  const availableActions = useMemo(
+    () => availableCommands ? actions.filter((action) => availableCommands.has(action.id)) : actions,
+    [availableCommands],
+  )
   const visibleActions = useMemo(() => {
     const query = search.trim().toLowerCase()
-    return actions.filter((action) => {
+    return availableActions.filter((action) => {
       if (action.advanced && !showAdvanced) return false
       if (!query) return true
       return `${action.label} ${action.detail} ${action.group}`.toLowerCase().includes(query)
     })
-  }, [search, showAdvanced])
+  }, [availableActions, search, showAdvanced])
 
   const addLine = (output: CommandOutput) => {
     setLines((current) => [
@@ -116,6 +121,9 @@ export default function App() {
     const removeLastPushListener = window.t1os.onLastPush(setLastPush)
     const removeOutputListener = window.t1os.onCommandOutput(addLine)
     const removeStateListener = window.t1os.onCommandState((state) => setRunning(state.running ? state : null))
+    void window.t1os.getAvailableCommands()
+      .then((ids) => setAvailableCommands(new Set(ids)))
+      .catch((error: Error) => addLine({ line: `could not load available workflows: ${error.message}`, stream: 'stderr' }))
     void window.t1os.getDiskStatus()
     void window.t1os.getDiskHealth().then(setDiskHealth)
     void window.t1os.getDiskUser().then(setDiskUser)
@@ -549,7 +557,7 @@ export default function App() {
           />
           <span>advanced workflows</span>
         </label>
-        <span className="command-count">{visibleActions.length} of {actions.length} workflows</span>
+        <span className="command-count">{visibleActions.length} of {availableActions.length} workflows</span>
       </section>
 
       <section className="workspace" aria-label="development commands">

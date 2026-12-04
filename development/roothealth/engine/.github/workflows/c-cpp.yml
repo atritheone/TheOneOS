@@ -1,4 +1,4 @@
-name: ntfsprogs-plus test CI
+name: ntfsprogs-plus build CI
 
 on:
   push:
@@ -27,7 +27,3 @@ jobs:
         ./configure
         make
         sudo make install
-    - name: check ntfs test images
-      run: |
-        cd tests
-        ./test_all_images.sh

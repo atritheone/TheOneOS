@@ -434,7 +434,7 @@ export const commandCatalogue = {
   }),
   'test-hardware-bundle': command({
     label: 'validate usb bundle', detail: 'materialise and verify the bundle at multiple target capacities', group: 'validation',
-    script: 'test hardware usb bundle.ps1',
+    script: 'validate hardware usb bundle.ps1',
   }),
   'test-hardware-qemu': command({
     label: 'boot-test usb in qemu', detail: 'validate then UEFI/xHCI boot the physical-hardware image', group: 'validation',

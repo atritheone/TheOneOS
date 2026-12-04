@@ -9,6 +9,7 @@ function subscribe<T>(channel: string, listener: Listener<T>) {
 }
 
 contextBridge.exposeInMainWorld('t1os', {
+  getAvailableCommands: () => ipcRenderer.invoke('command:available'),
   runCommand: (id: string, input?: unknown) => ipcRenderer.invoke('command:run', id, input),
   cancelCommand: () => ipcRenderer.invoke('command:cancel'),
   getDiskStatus: () => ipcRenderer.invoke('disk:get-status'),

@@ -668,9 +668,18 @@ def audited_scripts() -> set[str]:
 def audit_registry() -> int:
     registry = load_registry()
     registered = {task["script"] for task in registry["tasks"]}
-    actual = audited_scripts()
+    tracked = {canonical_relative(path) for path in tracked_files()}
+    actual = audited_scripts() & (tracked | registered)
     missing = sorted(actual - registered)
-    stale = sorted(registered - actual)
+    absent = registered - actual
+    ignored = subprocess.run(
+        ["git", "check-ignore", "--no-index", "--stdin"], cwd=PROJECT_ROOT,
+        input="".join(f"{path}\n" for path in sorted(absent)),
+        text=True, stdout=subprocess.PIPE,
+    )
+    if ignored.returncode not in (0, 1):
+        ignored.check_returncode()
+    stale = sorted(absent - set(ignored.stdout.splitlines()))
     duplicate_ids = sorted(
         task_id for task_id in {task["id"] for task in registry["tasks"]}
         if sum(task["id"] == task_id for task in registry["tasks"]) != 1
