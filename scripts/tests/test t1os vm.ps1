@@ -1,7 +1,10 @@
 [CmdletBinding()]
 param(
-    [ValidateSet('Smoke', 'Brick', 'Gui', 'Features', 'Issues', 'Python', 'Full')]
+    [ValidateSet('Smoke', 'Brick', 'Gui', 'Features', 'Issues', 'Python', 'Full', 'Goddess')]
     [string]$Suite = 'Brick',
+
+    [ValidateSet('stub', 'stock', 'model', 'optimized')]
+    [string]$GoddessMode = 'optimized',
 
     [string[]]$Directive,
 
@@ -75,6 +78,11 @@ $serviceStatus = $null
 $failure = $null
 $startedAt = [DateTime]::UtcNow
 $bootSeconds = $null
+$goddessResults = @()
+$goddessResources = [ordered]@{}
+$goddessWorker = $null
+$goddessExchange = Join-Path $env:LOCALAPPDATA "T1OS\goddess-$token"
+$goddessWorkerLog = Join-Path $runRoot 'goddess-worker.log'
 
 function Get-T1OSVBoxManage {
     $command = Get-Command VBoxManage -ErrorAction SilentlyContinue
@@ -658,6 +666,244 @@ function Get-T1OSFeatureStatus {
         throw 'the VM test agent could not read fixed feature-test state.'
     }
     return $status.response
+}
+
+function New-T1OSGoddessSession {
+    New-Item -ItemType Directory -Path $goddessExchange -Force | Out-Null
+    @{ version = 1; run = [guid]::NewGuid().ToString('N') } |
+        ConvertTo-Json -Compress | Set-Content -LiteralPath (Join-Path $goddessExchange 'pilot.json') -Encoding utf8NoBOM
+}
+
+function Start-T1OSGoddessWorker {
+    param([switch]$Attach)
+    New-T1OSGoddessSession
+    $workerPath = Join-Path $PSScriptRoot '..\vm\goddess worker.py'
+    if ($GoddessMode -eq 'optimized') {
+        $launch = [System.Diagnostics.ProcessStartInfo]::new((Get-Command python.exe).Source)
+        $arguments = @('-B', '-u', (Resolve-Path -LiteralPath $workerPath).Path, $goddessExchange,
+            '--mode', 'optimized', '--gguf-log', $goddessWorkerLog)
+    } else {
+        $wslWorker = (& wsl.exe -d Ubuntu --exec wslpath -a (Resolve-Path -LiteralPath $workerPath).Path).Trim()
+        $wslExchange = (& wsl.exe -d Ubuntu --exec wslpath -a $goddessExchange).Trim()
+        $wslLog = (& wsl.exe -d Ubuntu --exec wslpath -a $goddessWorkerLog).Trim()
+        $launch = [System.Diagnostics.ProcessStartInfo]::new('wsl.exe')
+        $arguments = @('-d', 'Ubuntu', '--exec', 'bash', '-c',
+            'log=$1; shift; exec ~/.local/share/goddess-training/venv/bin/python -u "$@" >>"$log" 2>&1', 'bash',
+            $wslLog, $wslWorker, $wslExchange, '--mode', $GoddessMode)
+    }
+    $launch.UseShellExecute = $false
+    $launch.CreateNoWindow = $true
+    foreach ($argument in $arguments) {
+        $launch.ArgumentList.Add($argument)
+    }
+    $script:goddessWorker = [System.Diagnostics.Process]::Start($launch)
+    if ($Attach) {
+        Invoke-T1OSVBox -Arguments @('sharedfolder', 'add', $cloneName, '--name', 'T1OS_GODDESS',
+            '--hostpath', $goddessExchange, '--automount') -Quiet
+    }
+}
+
+function Stop-T1OSGoddessWorker {
+    Remove-Item -LiteralPath (Join-Path $goddessExchange 'pilot.json') -ErrorAction SilentlyContinue
+    if ($goddessWorker -and -not $goddessWorker.WaitForExit(5000)) { $goddessWorker.Kill($true) }
+}
+
+function Send-T1OSBrickLine {
+    param([string]$Line)
+    Send-T1OSSlowText -Text $Line -DelayMilliseconds 18
+    Send-T1OSKey -ScanCode '1c'
+}
+
+function Invoke-T1OSGoddessQuestion {
+    param([string]$Question, [string]$Name)
+    $previous = @(Get-ChildItem -LiteralPath $goddessExchange -Filter 'receipt-*.json' -Name)
+    Send-T1OSSlowText -Text "goddess $Question" -DelayMilliseconds 18
+    $timer = [System.Diagnostics.Stopwatch]::StartNew()
+    Send-T1OSKey -ScanCode '1c'
+    do {
+        if ($goddessWorker.HasExited) {
+            throw "The GODDESS worker exited with code $($goddessWorker.ExitCode). See $goddessWorkerLog."
+        }
+        $receipt = Get-ChildItem -LiteralPath $goddessExchange -Filter 'receipt-*.json' -File |
+            Where-Object { $_.Name -notin $previous } | Select-Object -First 1
+        $reply = if ($receipt) { Read-T1OSSharedJson -Path $receipt.FullName }
+        if ($reply) {
+            if ($reply.status -ne 'ok' -or -not $reply.answer -or $reply.answer -cne $reply.answer.ToUpperInvariant()) {
+                throw "GODDESS reply $Name failed validation with status '$($reply.status)'."
+            }
+            $reply | Add-Member -NotePropertyName 'round_trip_ms' -NotePropertyValue $timer.ElapsedMilliseconds -Force
+            if ($GoddessMode -ne 'stub') {
+                $reply | Add-Member -NotePropertyName 'host_resources' -NotePropertyValue (Get-T1OSGoddessHostResources) -Force
+            }
+            $script:goddessResults += [ordered]@{ case = $Name; reply = $reply }
+            return $reply
+        }
+        Start-Sleep -Milliseconds 100
+    } while ($timer.Elapsed.TotalSeconds -lt 75)
+    throw "Brick did not report a GODDESS reply for '$Name'."
+}
+
+function Get-T1OSGoddessHostResources {
+    $gpu = & nvidia-smi --query-gpu=memory.used,memory.free --format=csv,noheader,nounits | Select-Object -First 1
+    $used, $free = $gpu -split ',\s*'
+    return @{
+        gpu_used_mib = [int]$used
+        gpu_free_mib = [int]$free
+        windows_available_mib = [int](Get-CimInstance Win32_PerfFormattedData_PerfOS_Memory).AvailableMBytes
+    }
+}
+
+function Wait-T1OSGoddessRequest {
+    foreach ($attempt in 1..40) {
+        $file = Get-ChildItem -LiteralPath $goddessExchange -Filter 'request-*.json' -File | Select-Object -First 1
+        if ($file) { return $file }
+        Start-Sleep -Milliseconds 100
+    }
+    throw 'Brick did not publish the expected GODDESS request.'
+}
+
+function Invoke-T1OSGoddessTest {
+    Invoke-T1OSVBox -Arguments @('controlvm', $cloneName, 'setlinkstate1', 'off') -Quiet
+    $homeTier = '1/master/development/GoddessPilot'
+    $question = 'What tier am I in, and what would ct back do here?'
+    if ($GoddessMode -ne 'stub') {
+        $goddessResources.before = Get-T1OSGoddessHostResources
+        $goddessResources.guest_before = (Invoke-T1OSAgentRequest -Action 'brick' -Command 'system performance' -Order 0).response
+    }
+    $expectedIntro = "I AM GODDESS. I AM THE MOTHER, DEITY, AND MIND OF THE ONE OS."
+    $quickIntro = Invoke-T1OSGoddessQuestion -Question 'Who are you?' -Name 'introduction-without-model'
+    if ($quickIntro.metrics.backend -ne 'character' -or
+        $quickIntro.answer -cne $expectedIntro) {
+        throw 'GODDESS did not give her standard introduction without loading the model.'
+    }
+    $identity = Invoke-T1OSGoddessQuestion -Question 'Are you a woman?' -Name 'identity-without-model'
+    if ($identity.metrics.backend -ne 'character' -or $identity.answer -cnotmatch "I'M A WOMAN") {
+        throw 'GODDESS did not use her configured identity without loading the model.'
+    }
+    foreach ($case in @('no_previous', 'previous', 'child')) {
+        if ($case -ne 'no_previous') {
+            Send-T1OSBrickLine -Line "ct $homeTier/Origin"
+            Start-Sleep -Milliseconds 300
+            $leaf = if ($case -eq 'child') { 'Child' } else { 'Destination' }
+            Send-T1OSBrickLine -Line "ct $homeTier/$leaf"
+            Start-Sleep -Milliseconds 300
+        }
+        $preview = Invoke-T1OSGoddessQuestion -Question $question -Name $case
+        if ($preview.snapshot.outcome -ne $case) {
+            throw "Expected tier outcome '$case', received '$($preview.snapshot.outcome)'."
+        }
+        if ($case -ne 'no_previous' -and $preview.snapshot.current -cne "$homeTier/$leaf") {
+            throw "The GODDESS request captured the wrong current tier for '$case'."
+        }
+        if (-not $preview.display_answer.Contains($preview.snapshot.current) -or
+            ($preview.snapshot.candidate -and -not $preview.display_answer.Contains($preview.snapshot.candidate)) -or
+            -not $preview.display_answer.Contains('"ct back"')) {
+            throw "GODDESS did not preserve the exact tier and command in her reply for '$case'."
+        }
+        $unchanged = Invoke-T1OSGoddessQuestion -Question 'What tier am I in?' -Name "$case-read-only"
+        if ($unchanged.snapshot.current -cne $preview.snapshot.current) {
+            throw "The GODDESS prediction changed the tier for '$case'."
+        }
+        if ($unchanged.display_answer -cne ('YOU''RE IN "{0}".' -f $preview.snapshot.current)) {
+            throw "GODDESS did not answer the tier lookup directly for '$case'."
+        }
+        Send-T1OSBrickLine -Line 'ct back'
+        Start-Sleep -Milliseconds 300
+        $actual = Invoke-T1OSGoddessQuestion -Question 'What tier am I in?' -Name "$case-native"
+        $expected = if ($case -eq 'no_previous') { $preview.snapshot.current } else { $preview.snapshot.candidate }
+        if ($actual.snapshot.current -cne $expected) {
+            throw "Native ct back in '$case' did not match the captured prediction."
+        }
+        Write-Host "GODDESS $GoddessMode verified $case in the disposable VM."
+    }
+    Stop-T1OSGoddessWorker
+    New-T1OSGoddessSession
+    foreach ($fault in @('stale', 'cancelled')) {
+        Send-T1OSBrickLine -Line 'goddess What tier am I in?'
+        $requestFile = Wait-T1OSGoddessRequest
+        $request = Read-T1OSSharedJson -Path $requestFile.FullName
+        if ($fault -eq 'stale') {
+            Send-T1OSBrickLine -Line "ct $homeTier/Origin"
+        } else {
+            Send-T1OSCtrlShortcut -ScanCode '1f'
+        }
+        Start-Sleep -Milliseconds 400
+        $replyFile = Join-Path $goddessExchange "reply-$($request.id).json"
+        $receiptFile = Join-Path $goddessExchange "receipt-$($request.id).json"
+        $temporaryReply = "$replyFile.tmp"
+        @{ version = 1; run = $request.run; id = $request.id; status = 'ok'; answer = 'OLD REPLY' } |
+            ConvertTo-Json -Compress | Set-Content -LiteralPath $temporaryReply -Encoding utf8NoBOM
+        Move-Item -LiteralPath $temporaryReply -Destination $replyFile
+        if ($fault -eq 'stale') {
+            foreach ($attempt in 1..40) {
+                if (Test-Path -LiteralPath $receiptFile) { break }
+                Start-Sleep -Milliseconds 100
+            }
+            $discarded = (Read-T1OSSharedJson -Path $receiptFile).status -eq 'stale'
+        } else {
+            Start-Sleep -Milliseconds 300
+            $discarded = -not (Test-Path -LiteralPath $requestFile.FullName) -and -not (Test-Path -LiteralPath $receiptFile)
+            Remove-Item -LiteralPath $replyFile
+        }
+        if (-not $discarded) { throw "Brick accepted the '$fault' reply." }
+        $script:goddessResults += [ordered]@{ case = $fault; passed = $true }
+    }
+    Send-T1OSBrickLine -Line 'version'
+    Start-Sleep -Milliseconds 200
+    $second = Invoke-T1OSAgentRequest -Action 'brick-gui' -Order 0
+    if (-not $second.passed -or $second.response.pid -eq $guiLaunch.response.pid) {
+        throw 'Could not launch a second Brick window for the session separation test.'
+    }
+    Start-Sleep -Seconds 2
+    Send-T1OSBrickLine -Line 'goddess What tier am I in?'
+    $closingRequest = Wait-T1OSGoddessRequest
+    if ((Read-T1OSSharedJson -Path $closingRequest.FullName).snapshot.current -cne '1/') {
+        throw 'The second Brick window used the first window tier.'
+    }
+    Send-T1OSBrickLine -Line 'exit'
+    foreach ($attempt in 1..40) {
+        if (-not (Test-Path -LiteralPath $closingRequest.FullName)) { break }
+        Start-Sleep -Milliseconds 100
+    }
+    if (Test-Path -LiteralPath $closingRequest.FullName) { throw 'Closing Brick left a pending GODDESS request.' }
+    Start-T1OSGoddessWorker
+    $first = Invoke-T1OSGoddessQuestion -Question 'What tier am I in?' -Name 'restart'
+    if ($first.snapshot.current -cne "$homeTier/Origin") {
+        throw 'The first Brick window lost its tier after closing the second window.'
+    }
+    $script:goddessResults += [ordered]@{ case = 'window_isolation_and_close'; passed = $true }
+    [void](Invoke-T1OSGoddessQuestion -Question 'What is Expanse in The One OS?' -Name 'reference')
+    if ($GoddessMode -ne 'stub') {
+        $introduction = Invoke-T1OSGoddessQuestion -Question 'Please introduce yourself.' -Name 'generated-introduction'
+        if ($introduction.answer -cne $expectedIntro) {
+            throw 'GODDESS did not give her standard introduction with the model loaded.'
+        }
+        $goddessResources.guest_after = (Invoke-T1OSAgentRequest -Action 'brick' -Command 'system performance' -Order 0).response
+        Stop-T1OSGoddessWorker
+        $goddessResources.after_worker_exit = Get-T1OSGoddessHostResources
+    }
+    [void](Save-T1OSGuiStage -Name "08-goddess-$GoddessMode" -MinNonBlackSamples 50)
+    $directives = Invoke-T1OSAgentRequest -Action 'brick' -Command 'test directives' -Order 0
+    $script:results += $directives
+    Send-T1OSBrickLine -Line 'history 5'
+    [void](Save-T1OSGuiStage -Name '09-goddess-native-history')
+    Send-T1OSBrickLine -Line 'run /master/development/terminal_test.py --without-package alpha "two words"'
+    Start-Sleep -Seconds 3
+    Send-T1OSAsciiScanText -Text 'interactive answer'
+    Send-T1OSKey -ScanCode '1c'
+    $terminalPassed = $false
+    foreach ($attempt in 1..20) {
+        $terminalStatus = Get-T1OSFeatureStatus
+        if ($terminalStatus.terminal_fixture_passed) {
+            $terminalPassed = $true
+            break
+        }
+        Start-Sleep -Milliseconds 250
+    }
+    [void](Save-T1OSGuiStage -Name '10-goddess-native-pty')
+    if (-not $terminalPassed) { throw "The native Brick PTY fixture did not pass. Fixture log: $($terminalStatus.terminal_fixture_log)" }
+    $script:goddessResults += [ordered]@{ case = 'native_history_and_pty'; passed = $true }
+    if (-not $directives.passed) { throw 'The native Brick directive regression suite failed.' }
 }
 
 function Get-T1OSServiceStatus {
@@ -1446,13 +1692,14 @@ if (-not $Directive -or $Directive.Count -eq 0) {
         'Smoke' { @('version', 'role') }
         'Brick' { @('version; role', 'test parsing', 'test dogfood') }
         'Gui' { @('version') }
+        'Goddess' { @('version') }
         'Features' { @('version') }
         'Issues' { @('version') }
         'Python' { @('version') }
         'Full' { @('test brick', 'test directives') }
     }
 }
-$runGui = $Suite -in @('Gui', 'Features', 'Issues', 'Python', 'Full')
+$runGui = $Suite -in @('Gui', 'Features', 'Issues', 'Python', 'Full', 'Goddess')
 $runFeatures = $Suite -in @('Features', 'Full')
 $runIssues = $Suite -eq 'Issues'
 $runPython = $Suite -in @('Python', 'Full')
@@ -1461,7 +1708,9 @@ $deferredDirectives = @()
 $script:vbox = Get-T1OSVBoxManage
 $preparationScript = Join-Path $PSScriptRoot '..\vm\prepare vm test vbox.ps1'
 Write-Host 'preparing the isolated T1OS VirtualBox test template...'
-& pwsh -NoLogo -NoProfile -NonInteractive -File $preparationScript
+$preparationArguments = @()
+if ($Suite -eq 'Goddess') { $preparationArguments += '-WithoutPythonIndex' }
+& pwsh -NoLogo -NoProfile -NonInteractive -File $preparationScript @preparationArguments
 if ($LASTEXITCODE -ne 0) {
     throw 'the isolated T1OS VirtualBox test template could not be prepared.'
 }
@@ -1501,6 +1750,7 @@ try {
         '--hostpath', $exchangeRoot,
         '--automount'
     ) -Quiet
+    if ($Suite -eq 'Goddess') { Start-T1OSGoddessWorker -Attach }
     Write-Host 'starting the disposable VM headlessly...'
     Invoke-T1OSVBox -Arguments @('startvm', $cloneName, '--type', 'headless') -Quiet
     $started = $true
@@ -1553,6 +1803,7 @@ try {
     if ($runGui) {
         Invoke-T1OSGuiTest
     }
+    if ($Suite -eq 'Goddess') { Invoke-T1OSGoddessTest }
     foreach ($command in $deferredDirectives) {
         $order++
         Write-Host "[$order/$($Directive.Count)] Brick execute after GUI login: $command"
@@ -1580,6 +1831,11 @@ try {
 }
 catch {
     $failure = $_.Exception.Message
+    if (Test-Path -LiteralPath $goddessWorkerLog -PathType Leaf) {
+        New-Item -ItemType Directory -Path $guiEvidenceRoot -Force | Out-Null
+        Copy-Item -LiteralPath $goddessWorkerLog -Destination $guiEvidenceRoot -Force
+    }
+
     if ($started -and (Get-T1OSVmState) -eq 'running') {
         try {
             # Refresh the fixed guest logs after the failure.  The initial
@@ -1592,6 +1848,7 @@ catch {
     }
 }
 finally {
+    if ($Suite -eq 'Goddess') { Stop-T1OSGoddessWorker }
     if (Test-Path -LiteralPath $serialPath -PathType Leaf) {
         Copy-Item -LiteralPath $serialPath -Destination $evidencePath -Force
     }
@@ -1639,6 +1896,9 @@ finally {
         passed = -not $failure -and -not ($results | Where-Object { -not $_.passed })
         error = $failure
         directives = $results
+        goddess = if ($Suite -eq 'Goddess') {
+            @{ mode = $GoddessMode; cases = $goddessResults; resources = $goddessResources; worker_log = (Join-Path $guiEvidenceRoot 'goddess-worker.log') }
+        } else { $null }
         services = $serviceStatus
         gui = if ($runGui) {
             [ordered]@{

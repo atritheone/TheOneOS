@@ -1,7 +1,9 @@
 [CmdletBinding()]
 param(
-    [ValidateSet('Smoke', 'Brick', 'Gui', 'Features', 'Full')]
+    [ValidateSet('Smoke', 'Brick', 'Gui', 'Features', 'Full', 'Goddess')]
     [string]$Suite = 'Full',
+    [ValidateSet('stub', 'stock', 'model', 'optimized')]
+    [string]$GoddessMode = 'optimized',
     [int]$PollSeconds = 5
 )
 
@@ -54,7 +56,7 @@ $shellPath = (Get-Process -Id $PID).Path
 $arguments = @(
     '-NoProfile', '-ExecutionPolicy', 'Bypass',
     '-File', ('"' + $testScript + '"'),
-    '-Suite', $Suite
+    '-Suite', $Suite, '-GoddessMode', $GoddessMode
 )
 $process = Start-Process -FilePath $shellPath -ArgumentList $arguments `
     -WorkingDirectory $projectRoot -RedirectStandardOutput $stdoutPath `

@@ -1,12 +1,20 @@
 # T1OS generated working environments
 /environment/
 
-# Keep only the authored top-level build programs in development.
+# Keep authored build programs and GODDESS development sources.
 /development/**
 !/development/*.py
 !/development/roothealth/
 !/development/roothealth/engine/
 !/development/roothealth/engine/**
+!/development/GODDESS/
+!/development/GODDESS/training/
+!/development/GODDESS/training/*.py
+!/development/GODDESS/training/*.jsonl
+!/development/GODDESS/training/requirements.lock.txt
+!/development/GODDESS/training/Ask GODDESS.cmd
+!/development/GODDESS/Gemma 4 E4B/
+!/development/GODDESS/Gemma 4 E4B/Start Gemma Chat.cmd
 
 # Locally packaged application binaries
 /command_centre.exe

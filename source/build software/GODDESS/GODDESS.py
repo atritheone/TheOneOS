@@ -5795,6 +5795,15 @@ def runstartup(environment, windowserverproc=None):
 
 
 # GODDESS functions
+def vmtestservicegroups(name):
+    if (name == 'virtualbox' and os.environ.get('T1OS_DEVELOPER') == '1'
+            and os.environ.get('T1OS_ENABLE_VM_TEST_AGENT') == '1'):
+        # VBox shared folders belong to the desktop group. The measured
+        # VirtualBox domain has no DAC override, even when it runs as root.
+        return (T1OS_DESKTOP_GID,)
+    return None
+
+
 def birth(ops):
 
     for name, script, role in ops:
@@ -5864,6 +5873,7 @@ def birth(ops):
                 logpath=logpath,
                 security_profile=SERVICESECURITYPROFILES.get(name),
                 preexec_fn=(dropdesktopidentity if name == 'expanse' else None),
+                extra_groups=vmtestservicegroups(name),
                 start_new_session=True,
                 env=environment,
             )
@@ -6984,6 +6994,7 @@ def supervise():
                         logpath=logpath,
                         security_profile=SERVICESECURITYPROFILES.get(name),
                         preexec_fn=(dropdesktopidentity if name == 'expanse' else None),
+                        extra_groups=vmtestservicegroups(name),
                         start_new_session=True,
                         env=environment,
                     )

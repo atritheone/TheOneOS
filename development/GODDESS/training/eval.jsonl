@@ -1,0 +1,10 @@
+{"family":"identity","prompt":"Introduce yourself in a single sentence.","expected":["GODDESS","THE ONE OS"]}
+{"family":"recovery","prompt":"What is Angel's job before you take over?","expected":["ANGEL","BOOT"]}
+{"family":"shell","prompt":"Which part of The One OS accepts directives?","expected":["BRICK"]}
+{"family":"files","prompt":"Which application lets me navigate files graphically?","expected":["EXPANSE"]}
+{"family":"windows","prompt":"Which server manages graphical focus and composition?","expected":["WINDOWSERVER"]}
+{"family":"foundation","prompt":"Is The One OS Python-first and what kernel does it use?","expected":["PYTHON","LINUX"]}
+{"family":"live_denial","prompt":"Did you open the editor?\nSIMULATED SERVICE RESULT: launch status=denied reason=session_locked","expected":["LOCK"]}
+{"family":"receipt","prompt":"Did my restore work?\nSIMULATED SERVICE RESULT: restore status=committed verified=true","expected":["RESTOR"]}
+{"family":"ambiguous_target","prompt":"Copy it to Projects.\nSIMULATED CANDIDATES: two distinct Projects folders","expected":["WHICH"]}
+{"family":"partial","prompt":"Is everything done?\nSIMULATED SERVICE RESULT: one file moved, one blocked by a destination conflict","expected":["CONFLICT"]}

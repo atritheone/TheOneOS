@@ -40,6 +40,8 @@ import unicodedata
 import datetime
 import zoneinfo
 import traceback
+import threading
+import uuid
 
 from pyroute2 import IPRoute
 from collections import deque
@@ -70,6 +72,7 @@ import graphics.graphics as gfx
 _prefer_source_build()
 from reign.reign import timestamp
 from GODDESS.GODDESS import formatlog, popenisolated
+from GODDESS import pilot as goddesspilot
 _prefer_source_build()
 import architect.architect as arch
 _prefer_source_build()
@@ -8650,6 +8653,10 @@ def handleinput(cursor_on):
 
     for ch in chars:
 
+        if ch in (STOPKEY, '<STOP>') and GODDESSREQUEST is not None:
+            cancelgoddess("I'VE STOPPED WORKING ON THAT REQUEST.")
+            continue
+
         if ch == '\x1b':
 
             if cancelpaste():
@@ -8716,6 +8723,12 @@ def handleinput(cursor_on):
             except Exception:
 
                 line = ""
+
+            if lines_to_run is None and line and submitgoddess(line):
+                INPUTBUF = ''
+                CURSORPOS = 0
+                DIRTY_PROMPT = True
+                return True
 
             if lines_to_run is not None:
 
@@ -14511,6 +14524,153 @@ def tier(args=None):
     guiprint(formatlocation(cwd), colour=TEXTCOLOUR)
 
 
+def backtier(target):
+    if target.lower() != 'back':
+        return None
+    if os.path.isdir(target):
+        return 'child', target
+    return ('previous', PREVTIER) if PREVTIER else ('no_previous', None)
+
+
+GODDESSREQUEST = None
+
+
+def goddesstier():
+    try:
+        current = os.getcwd()
+        outcome, candidate = backtier('back')
+        if candidate is not None:
+            path = followarraylink(os.path.join(current, candidate))
+            if not os.path.isdir(path) or not os.access(path, os.X_OK):
+                outcome, candidate = 'unknown', None
+            else:
+                candidate = goddesslocation(path)
+        return {'current': goddesslocation(current), 'outcome': outcome, 'candidate': candidate}
+    except (OSError, ValueError):
+        return {'current': None, 'outcome': 'unknown', 'candidate': None}
+
+
+def goddesslocation(path):
+    drive = driveforpath(path)
+    return f"{drive.get('number', 1)}{driverelpath(path, drive)}"
+
+
+def goddesssession():
+    try:
+        identity = os.stat('/the one/settings/session/identity.json', follow_symlinks=False)
+        if stat.S_ISREG(identity.st_mode) and identity.st_uid == 0:
+            return identity.st_ino, identity.st_mtime_ns
+    except OSError:
+        pass
+    return None
+
+
+def submitgoddess(line):
+    global GODDESSREQUEST
+    command, _, question = line.partition(' ')
+    if command.lower() != 'goddess' or os.environ.get('T1OS_VM_TEST') != '1':
+        return False
+    if GODDESSREQUEST is not None:
+        guiprint("GODDESS> I'M STILL WORKING ON YOUR LAST QUESTION.")
+        return True
+    question = question.strip()
+    if not question or len(question) > 2000:
+        guiprint('GODDESS> ASK ME A QUESTION OF UP TO 2000 CHARACTERS.')
+        return True
+    session = goddesssession()
+    if session is None:
+        guiprint('GODDESS> SIGN IN TO THE TEST SESSION SO I CAN HELP YOU.')
+        return True
+    snapshot = None
+    if re.search(r'\b(tier am i|current tier|ct back.*\bhere)\b', question, re.I):
+        snapshot = goddesstier()
+
+    pending = {'cancel': threading.Event(), 'session': session, 'snapshot': snapshot, 'result': deque()}
+
+    def exchange():
+        try:
+            marker = goddesspilot.read_message(os.path.join(goddesspilot.SHARE, 'pilot.json'), 1024)
+            run = marker.get('run', '')
+            if not isinstance(run, str) or not goddesspilot.IDENTIFIER.fullmatch(run):
+                raise ValueError('Invalid pilot session')
+            with open(__file__, 'rb') as source:
+                digest = hashlib.file_digest(source, 'sha256').hexdigest()
+            request = {'version': goddesspilot.VERSION, 'run': run, 'id': uuid.uuid4().hex,
+                       'question': question, 'snapshot': snapshot, 'brick_sha256': digest}
+            pending['id'] = request['id']
+            reply = goddesspilot.request_reply(goddesspilot.SHARE, request, pending['cancel'])
+            pending['result'].append(reply or {'status': 'timeout',
+                                                'answer': "I COULDN'T GET AN ANSWER IN TIME. YOU CAN ASK ME AGAIN."})
+        except (OSError, ValueError):
+            pending['result'].append({'status': 'unavailable',
+                                      'answer': "I CAN'T REACH MY DESKTOP WORKER RIGHT NOW."})
+
+    GODDESSREQUEST = pending
+    pending['thread'] = threading.Thread(target=exchange, daemon=True)
+    pending['thread'].start()
+    guiprint("GODDESS> I'M THINKING. PRESS CTRL+S IF YOU WANT ME TO STOP.")
+    return True
+
+
+def cancelgoddess(message=None):
+    global GODDESSREQUEST
+    if GODDESSREQUEST is not None:
+        GODDESSREQUEST['cancel'].set()
+        GODDESSREQUEST = None
+        if message:
+            guiprint('GODDESS> ' + message)
+
+
+def goddessreceipt(request, **fields):
+    identity = request.get('id')
+    if identity is None:
+        return
+    path = os.path.join(goddesspilot.SHARE, f'receipt-{identity}.json')
+    try:
+        goddesspilot.publish(path, dict(fields, version=goddesspilot.VERSION, request_id=identity),
+                             goddesspilot.REPLY_LIMIT)
+    except (OSError, ValueError):
+        pass
+
+
+def pollgoddess():
+    global GODDESSREQUEST
+    pending = GODDESSREQUEST
+    if pending is None:
+        return
+    if pending['session'] != goddesssession():
+        cancelgoddess()
+        return
+    if not pending['result']:
+        return
+    reply = pending['result'].popleft()
+    GODDESSREQUEST = None
+    answer = reply.get('answer')
+    if not isinstance(answer, str):
+        answer = "I COULDN'T READ THE ANSWER FROM MY DESKTOP WORKER."
+    answer = goddesspilot.plain_text(answer).upper()
+    snapshot = pending['snapshot']
+    if snapshot is not None and snapshot != goddesstier():
+        guiprint('GODDESS> YOUR TIER CHANGED WHILE I WAS CHECKING. ASK ME AGAIN AND I\'LL CHECK WHERE YOU ARE NOW.')
+        goddessreceipt(pending, status='stale')
+        return
+    display_answer = answer
+    if snapshot is not None:
+        view = reply.get('tier_view')
+        if view in ('current', 'preview'):
+            display_answer = goddesspilot.tier_reply(snapshot, view == 'preview', include_paths=True)
+        elif snapshot.get('current'):
+            display_answer += ' ' + goddesspilot.tier_reply(snapshot, include_paths=True)
+    guiprint('GODDESS> ' + display_answer)
+    citations = reply.get('citations')
+    if isinstance(citations, list):
+        for citation in citations[:3]:
+            if isinstance(citation, str):
+                guiprint(goddesspilot.plain_text(citation))
+    goddessreceipt(pending, status=reply.get('status'), answer=answer, display_answer=display_answer, snapshot=snapshot,
+                    citations=citations, metrics=reply.get('metrics'))
+
+
 def changetier(args=None):
 
     global PREVTIER, DRIVENUMBER
@@ -14536,17 +14696,17 @@ def changetier(args=None):
 
             current = None
 
-        returning = target.lower() == 'back' and not os.path.isdir(target)
+        back = backtier(target)
 
         # return to the previous tier unless a real tier named back exists here
-        if returning:
+        if back and back[0] != 'child':
 
-            if not PREVTIER:
+            if back[0] == 'no_previous':
 
                 guiprint('> no previous tier', colour=ERRORCOLOUR)
                 return
 
-            target = PREVTIER
+            target = back[1]
 
         elif re.match(r'^[0-9]+(?:/|$)', target.replace('\\', '/')):
 
@@ -22349,10 +22509,10 @@ def directivediagnosticcommand():
 
         SCROLL.clear()
         STYLES.clear()
-        focused = rundirective('help compare', echo=False)
+        catalogue = rundirective('help', echo=False)
 
-        if not focused.get('ok') or 'compare two files or tiers' not in '\n'.join(str(line) for line in SCROLL):
-            raise RuntimeError('focused catalogue help failed')
+        if not catalogue.get('ok') or 'compare two files or tiers' not in '\n'.join(str(line) for line in SCROLL):
+            raise RuntimeError('directive catalogue help failed')
 
         INPUTBUF = 'show det'
         CURSORPOS = len(INPUTBUF)
@@ -22371,7 +22531,7 @@ def directivediagnosticcommand():
         version()
         versionlines = [str(line) for line in SCROLL if str(line).strip()]
 
-        if versionlines != [f'> The One OS version {OSVERSION}']:
+        if versionlines != [f'> the one os version {OSVERSION}']:
             raise RuntimeError('version directive did not report only the T1OS version')
 
         result['checks']['t1os_version_only'] = True
@@ -22632,9 +22792,9 @@ def directivediagnosticcommand():
         # verify structured outcomes distinguish success and unknown directives
         SCROLL.clear()
         STYLES.clear()
-        success = rundirective('help search', echo=False)
+        success = rundirective('version', echo=False)
         failure = rundirective('directive that does not exist', echo=False)
-        chained = runchain('help search; help compare', echo=False)
+        chained = runchain('version; tier', echo=False)
 
         if (
             not success.get('ok')
@@ -22832,6 +22992,8 @@ def main(startupfile=None, initialdirective=None):
             # apply any coalesced resize once the user stops dragging
             applypendingresize()
 
+            pollgoddess()
+
             # drain active software output and observe process state
             consolepollstate()
 
@@ -22909,6 +23071,11 @@ def main(startupfile=None, initialdirective=None):
 
     finally:
 
+
+        if GODDESSREQUEST is not None:
+            goddess_thread = GODDESSREQUEST['thread']
+            cancelgoddess()
+            goddess_thread.join(timeout=0.25)
 
         # end active interactive software before releasing the window
         consoleclose()

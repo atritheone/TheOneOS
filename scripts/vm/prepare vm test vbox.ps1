@@ -1,6 +1,7 @@
 [CmdletBinding()]
 param(
-    [switch]$Force
+    [switch]$Force,
+    [switch]$WithoutPythonIndex
 )
 
 $ErrorActionPreference = 'Stop'
@@ -91,7 +92,7 @@ function Get-T1OSSignature {
         test_agent_sha256 = (Get-FileHash -LiteralPath $testAgent -Algorithm SHA256).Hash.ToLowerInvariant()
         boot_animation_sha256 = (Get-FileHash -LiteralPath $bootAnimation -Algorithm SHA256).Hash.ToLowerInvariant()
         terminal_fixture_sha256 = (Get-FileHash -LiteralPath $terminalFixture -Algorithm SHA256).Hash.ToLowerInvariant()
-        python_index_sha256 = Get-T1OSDirectoryHash -Path $pythonIndex
+        python_index_sha256 = if ($WithoutPythonIndex) { 'omitted' } else { Get-T1OSDirectoryHash -Path $pythonIndex }
         profiled_python_config_sha256 = (Get-FileHash -LiteralPath $profiledPythonConfig -Algorithm SHA256).Hash.ToLowerInvariant()
         template_builder_sha256 = (Get-FileHash -LiteralPath $PSCommandPath -Algorithm SHA256).Hash.ToLowerInvariant()
         build_tree_sha256 = $buildHash
@@ -208,7 +209,9 @@ function Install-T1OSTestAgent {
     $wslBuild = ([string](& wsl.exe -d Ubuntu --exec wslpath -a $buildRoot | Select-Object -First 1)).Trim()
     $wslBootAnimation = ([string](& wsl.exe -d Ubuntu --exec wslpath -a $bootAnimation | Select-Object -First 1)).Trim()
     $wslTerminalFixture = ([string](& wsl.exe -d Ubuntu --exec wslpath -a $terminalFixture | Select-Object -First 1)).Trim()
-    $wslPythonIndex = ([string](& wsl.exe -d Ubuntu --exec wslpath -a $pythonIndex | Select-Object -First 1)).Trim()
+    $wslPythonIndex = if ($WithoutPythonIndex) { 'omitted' } else {
+        ([string](& wsl.exe -d Ubuntu --exec wslpath -a $pythonIndex | Select-Object -First 1)).Trim()
+    }
     $wslProfiledPythonConfig = ([string](& wsl.exe -d Ubuntu --exec wslpath -a $profiledPythonConfig | Select-Object -First 1)).Trim()
     if (-not $wslVdi -or -not $wslGuest -or -not $wslAgent -or -not $wslBuild -or -not $wslBootAnimation -or -not $wslTerminalFixture -or -not $wslPythonIndex -or -not $wslProfiledPythonConfig) {
         throw 'WSL could not resolve the VM test image inputs.'
@@ -413,6 +416,7 @@ done
 # deterministic, root-owned local PyPI mirror.  This makes feature runs fast,
 # repeatable, and independent of the host network while still resolving a
 # genuine third-party wheel.
+if [ "$python_index" != omitted ]; then
 python_index_destination="$mount_point/software/t1os-python-index"
 [ ! -e "$python_index_destination" ] || {
     echo 'the VM Python test index destination already exists' >&2
@@ -444,6 +448,7 @@ path.write_text(json.dumps(configuration, indent=2, sort_keys=True) + '\n', enco
 PY
 chown 0:0 "$build_destination/python/tools.json"
 chmod 0444 "$build_destination/python/tools.json"
+fi
 
 # The release LSM intentionally makes the runtime image and catalogue
 # immutable.  Publish one root-owned, non-user-writable package area for the
@@ -522,6 +527,12 @@ printf '%s\n' password | PYTHONPATH="$build_destination" python3 -c \
 terminal_fixture_destination="$mount_point/master/development/terminal_test.py"
 install -m 0755 "$terminal_fixture" "$terminal_fixture_destination"
 chown 1000:1000 "$terminal_fixture_destination"
+if [ "$python_index" = omitted ]; then
+    for tier in Origin Destination Child/back; do
+        install -d -o 1000 -g 1000 -m 0750 "$mount_point/master/development/GoddessPilot/$tier"
+    done
+    chown 1000:1000 "$mount_point/master/development/GoddessPilot" "$mount_point/master/development/GoddessPilot/Child"
+fi
 [ "$(sha256sum "$terminal_fixture_destination" | cut -d' ' -f1)" = "$terminal_fixture_hash" ]
 sync
 umount "$mount_point"
@@ -544,7 +555,7 @@ foreach ($path in @($baseVdi, $bootIso, $guestAdditions, $testAgent, $bootAnimat
         throw "required VM test input is missing: $path"
     }
 }
-if (-not (Test-Path -LiteralPath $pythonIndex -PathType Container)) {
+if (-not $WithoutPythonIndex -and -not (Test-Path -LiteralPath $pythonIndex -PathType Container)) {
     throw "required VM test Python index is missing: $pythonIndex"
 }
 if (-not (Test-Path -LiteralPath $buildRoot -PathType Container)) {

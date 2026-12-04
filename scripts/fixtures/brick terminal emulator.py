@@ -1,11 +1,9 @@
 """Interactive fixture for the graphical Brick terminal emulator."""
 
+import importlib
 import os
 import shutil
 import sys
-
-import humanize
-
 
 RESULT_PATH = "/master/development/terminal_test.result"
 
@@ -16,6 +14,13 @@ def write_result(value):
 
 
 def main():
+    arguments = sys.argv[1:]
+    without_package = arguments[:1] == ['--without-package']
+    if without_package:
+        arguments = arguments[1:]
+    else:
+        humanize = importlib.import_module('humanize')
+
     size = shutil.get_terminal_size(fallback=(0, 0))
     checks = {
         "stdin_tty": sys.stdin.isatty(),
@@ -23,8 +28,7 @@ def main():
         "term": bool(os.environ.get("TERM")),
         "columns": size.columns > 0,
         "lines": size.lines > 0,
-        "arguments": sys.argv[1:] == ["alpha", "two words"],
-        "managed_module": humanize.naturalsize(1_234_567, binary=True) == "1.2 MiB",
+        "arguments": arguments == ["alpha", "two words"],
     }
 
     print("\x1b[1;36mT1OS Brick terminal emulator fixture\x1b[0m")
@@ -37,8 +41,11 @@ def main():
             size.lines,
         )
     )
-    print("arguments={!r}".format(sys.argv[1:]))
-    print("humanize={}".format(humanize.naturalsize(1_234_567, binary=True)))
+    print("arguments={!r}".format(arguments))
+    if not without_package:
+        size_text = humanize.naturalsize(1_234_567, binary=True)
+        checks['managed_module'] = size_text == '1.2 MiB'
+        print("humanize={}".format(size_text))
     response = input("terminal input> ")
     checks["interactive_input"] = response == "interactive answer"
     print("\x1b[32mreceived={!r}\x1b[0m".format(response))
