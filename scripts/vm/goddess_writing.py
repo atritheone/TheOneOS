@@ -18,7 +18,7 @@ NAMED_PERSON = re.compile(rf'(?i:\bnamed\s+)({NAME}(?: +{NAME}){{0,2}})')
 RECIPIENT = re.compile(
     rf'(?i:\b(?:email|message|reply|reminder|memo|note|letter|apology|confirmation|invitation)\b[^.!?\n]{{0,24}}?'
     rf'\b(?:to|for)\s+)({NAME}(?: +{NAME}){{0,2}})'
-    rf'(?!,\s+{NAME})(?=\s+(?i:about|for|regarding|to|on|asking)\b|[,.!?]|$)',
+    rf'(?!,\s+{NAME})(?=\s+(?i:about|for|regarding|to|on|asking|confirming|saying|telling)\b|[,.!?]|$)',
 )
 TRANSFORM = re.compile(
     r'^(?:(?:can|could|would) you\s+)?(?:please\s+)?'
@@ -35,6 +35,62 @@ OMIT_ADDRESS = re.compile(
     r'\b(?:(?:no|without|omit|skip) (?:a |any |the )?(?:greeting|salutation|names?|addressee)'
     r'|(?:do not|don[’\']t|never) (?:greet|address|name|mention))\b', re.I,
 )
+COMPARISON_SENTENCE = re.compile(r'\b(?:one|a single|1) sentence\b', re.I)
+SENTENCE_INSTRUCTION = re.compile(
+    r'(?:[.!?]\s+(?:answer|reply|respond|explain|write it)\s+)?\s+in (?:one|a single|1) sentence\b', re.I,
+)
+COMPARISON_COUNT = re.compile(
+    r'\b(two|three|[23]) (?:distinct |different )?differences between\b'
+    r'|\b(two|three|[23]) (?:distinct |different )?ways\b[^.!?\n]{0,95}\bdiffer\b'
+    r'|\bcompare\b[^.!?\n]{1,110}\bin (two|three|[23]) (?:distinct |different )?ways\b', re.I,
+)
+RECIPIENT_REQUEST = re.compile(
+    r'(?:^|[.!?]\s+)ask for (?P<item>[^.?!\n]{3,180}?)'
+    r'(?=[.?!]|$|(?:,\s*|\s+)and (?:say|tell|mention|include|add|note|explain|clarify)\b)', re.I,
+)
+
+
+def recipient_request(question, recipient):
+    """Clarify an implicit request within a draft addressed to one person."""
+    if not recipient or not (match := RECIPIENT_REQUEST.search(question)):
+        return None
+    return f'Please provide {match["item"]}.'
+
+
+def comparison_count(question):
+    if not COMPARISON_SENTENCE.search(question) or not (match := COMPARISON_COUNT.search(question)):
+        return 0
+    count = next(value.lower() for value in match.groups() if value)
+    return NUMBER_WORDS.index(count) if count in NUMBER_WORDS else int(count)
+
+
+def short_comparison(generate, turns, budget, count):
+    draft_turns = [dict(turn) for turn in turns]
+    draft_turns[0]['content'] = ('ANSWER WITH A SHORT NUMBERED LIST IN NATURAL UPPERCASE. '
+                                 'EACH ITEM MUST BE A COMPLETE COMPARISON OF BOTH SUBJECTS. '
+                                 'COVER A DIFFERENT ASPECT IN EACH ITEM. GIVE THE LIST DIRECTLY.')
+    aspects = ('Use the first item for the main purpose, behavior, or kind of information. Use the second for '
+               'a concrete feature separate from purpose, such as the objects’ parts, layout, controls, or materials. '
+               'Choose suitable aspects for the subjects. Avoid claims that are true only of a subtype unless you name it.')
+    if count == 3:
+        aspects += ' Use the third item for a separate constraint or condition.'
+    draft_turns[-1]['content'] = (
+        SENTENCE_INSTRUCTION.sub('', draft_turns[-1]['content']).strip()
+        + f'\n\nGive exactly {count} numbered items on separate lines, one complete comparison per item. '
+        + aspects
+    )
+    draft = generate(draft_turns, budget)
+    lines = [line.strip() for line in draft['content'].splitlines() if line.strip()]
+    numbered = [match for line in lines if (match := re.fullmatch(r'([1-9]\d?)[.)]\s+(.+)', line))]
+    if [int(match[1]) for match in numbered] == list(range(1, count + 1)):
+        lines = [match[2] for match in numbered]
+    clauses = [re.sub(r'^[a-z]+(?: [a-z]+){0,3}:\s+', '', DECORATION.sub('', line), flags=re.I).removesuffix('.')
+               for line in lines]
+    if (draft.get('stop_type') in TOKEN_STOPS or len(clauses) != count or
+            len({clause.casefold() for clause in clauses}) != count or
+            any(count_words(clause) < 4 or re.search(r'[!?]|\.\s', clause) for clause in clauses)):
+        return None
+    return dict(draft, content=', and '.join(clauses) + '.')
 
 
 def includes_detail(answer, detail):
@@ -76,14 +132,23 @@ def explicit_constraints(question, *, writing, transform):
                                 'WHEN GIVING ADVICE, ADDRESS THE READER DIRECTLY.')
             if match[0].lower().endswith(('differences', 'similarities')):
                 instructions.append('COMPARE BOTH SUBJECTS ON A SEPARATE ASPECT IN EACH POINT.')
+            if match[0].lower().endswith('similarities'):
+                instructions.append('IF BOTH SUBJECTS ARE PHYSICAL OBJECTS, INCLUDE A SHARED VISIBLE PART OR FEATURE. '
+                                    'THE PHYSICAL FEATURE MUST BE INDEPENDENT OF WHAT PEOPLE USE THEM FOR.')
             if match[0].lower().endswith(('benefits', 'drawbacks')):
                 instructions.append('USE A DIFFERENT PRACTICAL OUTCOME FOR EACH POINT. '
                                     'A FEATURE AND ITS IMMEDIATE EFFECT COUNT AS ONE POINT.')
-        if re.search(r'\blabel (?:each|every|the|all)\b[^.!?\n]{0,30}\b(?:points?|items?|benefits?|drawbacks?)\b',
-                     question, re.I):
+        if re.search(r'\b(?:label (?:each|every|the|all)|labels? for (?:each|every))\b[^.!?\n]{0,30}'
+                     r'\b(?:points?|items?|benefits?|drawbacks?)\b', question, re.I):
             instructions.append('LABEL EACH INDIVIDUAL POINT SEPARATELY, INCLUDING POINTS OF THE SAME TYPE.')
         if re.search(r'\bwhy\b', question, re.I):
             instructions.append('STATE THE SPECIFIC CAUSE OR MECHANISM. INCLUDE ANY EXAMPLE OR OTHER PART REQUESTED.')
+            if re.search(r'\b(?:faster|slower|more quickly|more slowly)\b', question, re.I):
+                instructions.append('FOR THE RATE COMPARISON, NAME THE FACTOR THAT CHANGES AND EXPLAIN HOW IT '
+                                    'CHANGES THE RATE OF THE PROCESS. DESCRIBE WHAT HAPPENS TO THE THING ITSELF.')
+                if re.search(r'\b(?:breeze|wind|airflow|moving air)\b', question, re.I):
+                    instructions.append('IF AIR CARRIES SOMETHING AWAY, EXPLAIN HOW THAT CHANGES ITS '
+                                        'CONCENTRATION NEAR THE SOURCE OR ITS EXCHANGE WITH THE SURROUNDINGS.')
         if re.search(r'\b(?:does (?:it|that|this) (?:automatically|necessarily|follow|mean)|must (?:it|that|this) also)\b',
                      question, re.I):
             instructions.append('STATE THE EXACT CONCLUSION THAT FOLLOWS OR DOES NOT FOLLOW. '

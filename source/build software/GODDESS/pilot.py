@@ -21,6 +21,21 @@ HISTORY_LIMIT = 1600
 HISTORY_TURNS = 64
 HISTORY_WIRE_TURNS = 3
 HISTORY_REPLY_LIMIT = 7200
+DRAFT_NOUN = r'(?:draft|message|note|email|letter)'
+DRAFT_REVISION = re.compile(
+    rf'^(?:(?:can|could|would) you\s+)?(?:please\s+)?(?:return to|revise|edit|rewrite|update)\s+'
+    rf'(?:the|that|this|my)\s+(?:(?:previous|original|latest)\s+)?{DRAFT_NOUN}\b', re.I,
+)
+DRAFT_CREATION = re.compile(
+    rf'^(?:(?:can|could|would) you\s+)?(?:please\s+)?(?:write|draft|compose)\s+[^.!?\n]{{0,90}}\b{DRAFT_NOUN}\b', re.I,
+)
+DRAFT_SAVE = re.compile(
+    rf'(?:(?:can|could|would|will) you\s+)?(?:please\s+)?save (?:(?:the|that|this|my) )'
+    rf'(?:(?P<revised>revised|edited|updated) |(?:latest|last) )?{DRAFT_NOUN}'
+    r'(?: (?:for|to) (?P<recipient>[\w][\w .’\'-]{0,48}?))?'
+    r'(?: exactly as you showed it to me)? (?:to|as) (?P<filename>[\w-]{1,75}\.(?:txt|md))'
+    r'(?: in brick)?[.!?]?', re.I,
+)
 MEMORY_ITEMS = 6
 MEMORY_LABEL_LIMIT = 80
 MEMORY_VALUE_LIMIT = 160
@@ -310,7 +325,26 @@ def named_section_excerpt(question, answer, limit):
     return None
 
 
+def draft_to_save(request, history):
+    """Find a prior draft whose displayed text fits Brick's write-in argument."""
+    recipient = request['recipient']
+    for question, answer in reversed(history):
+        revision = DRAFT_REVISION.match(question)
+        if not revision and (request['revised'] or not DRAFT_CREATION.match(question)):
+            continue
+        if recipient and not re.search(r'(?<!\w)' + re.escape(recipient) + r'(?!\w)', question, re.I):
+            continue
+        if not (0 < len(answer) <= 1000 and answer.isprintable() and not answer.startswith(('|', '"', "'"))):
+            return None
+        return [question, answer]
+    return None
+
+
 def history_for(question, history):
+    save = DRAFT_SAVE.fullmatch(question)
+    if save:
+        draft = draft_to_save(save, history)
+        return [draft] if draft else []
     related = related_turns(question, history)
     recent = list(range(max(0, len(history) - HISTORY_WIRE_TURNS), len(history)))[::-1]
     if HISTORY_RECALL.search(question):

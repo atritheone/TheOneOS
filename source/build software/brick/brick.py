@@ -5258,6 +5258,7 @@ def termhandler(signum, frame):
 def initwindowmode():
 
     global SOCK, WINID, BUF, SCREENW, SCREENH, WORKX, WORKY, WORKW, WORKH
+    global RESIZEAPPLIEDW, RESIZEAPPLIEDH
 
 
     try:
@@ -5537,6 +5538,13 @@ def initwindowmode():
             guiprint(f'> window server did not provide buffer path', colour=ERRORCOLOUR)
             return
 
+        # WindowServer can restore a different size from the one we requested.
+        # The shared buffer's row width follows the acknowledged geometry.
+        bufferwidth = int(msg.get('w', 0))
+        bufferheight = int(msg.get('h', 0))
+        if bufferwidth <= 0 or bufferheight <= 0:
+            raise ValueError('window server did not provide valid buffer dimensions')
+
         WINID = int(winid)
 
         BUF = str(bufpath)
@@ -5585,10 +5593,8 @@ def initwindowmode():
 
     try:
 
-        # initialise shared buffer backing store
-        w, h, x, y = windowrequest()
-
-        initbuffer(BUF, int(w), int(h))
+        initbuffer(BUF, bufferwidth, bufferheight)
+        RESIZEAPPLIEDW, RESIZEAPPLIEDH = bufferwidth, bufferheight
 
     except FileNotFoundError:
 
@@ -15027,7 +15033,8 @@ def pollgoddess():
         else:
             GODDESSAPPROVAL = {'call': action, 'command': command, 'pending': pending,
                                'expires': time.monotonic() + goddesspilot.TOOL_APPROVAL_SECONDS}
-            message = (f'I CAN RUN `{command}`. TYPE /APPROVE TO RUN IT AND LET ME READ ITS OUTPUT, '
+            append_notice = ' THIS WILL APPEND TO THE FILE IF IT ALREADY EXISTS.' if action['directive'] == 'write in' else ''
+            message = (f'I CAN RUN `{command}`.{append_notice} TYPE /APPROVE TO RUN IT AND LET ME READ ITS OUTPUT, '
                        'OR /CANCEL TO DECLINE.')
             guiprint(message)
             goddessreceipt(pending, status='brick_action', answer=message.upper(), display_answer=message,
