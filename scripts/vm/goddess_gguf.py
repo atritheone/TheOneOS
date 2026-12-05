@@ -22,6 +22,99 @@ GPU_RESERVE_MIB = 2048
 GPU_START_MIB = GPU_RESERVE_MIB + 4096
 
 
+class InferenceCancelled(Exception):
+    """Brick withdrew the request before inference completed."""
+
+
+class InferenceThermalLimit(Exception):
+    """An instrumented test exceeded its GPU limit or lost telemetry."""
+
+
+class TestGpuGuard:
+    def __init__(self, core_limit, power_limit, log):
+        self.core_limit = core_limit
+        self.power_limit = power_limit
+        self.log = log
+        self.next_sample = 0.0
+        self.cool_until = 0.0
+        self.core = None
+
+    def check(self, *, force=False):
+        if not force and time.monotonic() < self.next_sample:
+            return
+        self.next_sample = time.monotonic() + .5
+        try:
+            line = subprocess.check_output(
+                ['nvidia-smi', '--query-gpu=temperature.gpu,power.draw,power.limit', '--format=csv,noheader,nounits'],
+                encoding='utf-8', timeout=2, stderr=subprocess.DEVNULL,
+                creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0),
+            ).strip()
+            core, draw, limit = map(float, line.split(','))
+            if not 0 < core < 120 or not 0 < limit or not 0 <= draw:
+                raise ValueError('Out-of-range GPU sample')
+            with self.log.open('a', encoding='utf-8') as stream:
+                stream.write(json.dumps({'unix_s': time.time(), 'core_c': core, 'draw_w': draw, 'limit_w': limit}) + '\n')
+        except (OSError, ValueError, subprocess.SubprocessError) as error:
+            raise InferenceThermalLimit('GPU telemetry is unavailable') from error
+        self.core = core
+        if core >= self.core_limit:
+            raise InferenceThermalLimit(f'GPU core reached {core:.0f} °C')
+        if limit > self.power_limit:
+            raise InferenceThermalLimit(f'GPU power limit rose to {limit:.0f} W')
+
+    def prepare(self, cancelled):
+        deadline = time.monotonic() + 15
+        while True:
+            if cancelled is not None and cancelled():
+                raise InferenceCancelled
+            self.check()
+            if time.monotonic() >= self.cool_until and self.core <= min(60, self.core_limit - 8):
+                return
+            if time.monotonic() >= deadline:
+                raise InferenceThermalLimit('GPU core did not cool between test requests')
+            time.sleep(.25)
+
+    def generate(self, backend, turns, budget, *, thinking, cancelled):
+        self.prepare(cancelled)
+
+        def check_cancelled():
+            self.check()
+            return cancelled is not None and cancelled()
+
+        try:
+            if not thinking:
+                result = self.paced_completion(backend, turns, budget, check_cancelled)
+            else:
+                result = backend.generate(turns, budget, thinking=thinking, cancelled=check_cancelled)
+            self.check(force=True)
+            return result
+        finally:
+            self.cool_until = time.monotonic() + 3
+
+    def paced_completion(self, backend, turns, budget, cancelled):
+        prompt = backend.format_turns(turns)
+        tokens = []
+        pieces = []
+        timings = {}
+        while len(tokens) < budget:
+            chunk = backend.complete([prompt, *tokens], min(32, budget - len(tokens)),
+                                     cache_prompt=True, cancelled=cancelled)
+            self.check(force=True)
+            pieces.append(chunk['content'])
+            tokens.extend(chunk['tokens'])
+            for key in ('predicted_n', 'predicted_ms', 'prompt_n', 'prompt_ms', 'draft_n', 'draft_n_accepted'):
+                timings[key] = timings.get(key, 0) + chunk.get('timings', {}).get(key, 0)
+            stopped = chunk.get('stop_type')
+            if stopped != 'limit':
+                break
+            if not chunk['tokens']:
+                raise RuntimeError('llama.cpp returned an empty continuation chunk')
+            if len(tokens) < budget:
+                self.cool_until = time.monotonic() + .9
+                self.prepare(cancelled)
+        return {'content': ''.join(pieces), 'timings': timings, 'stop_type': stopped, 'gpu_paced': True}
+
+
 def free_vram_mib():
     try:
         values = subprocess.check_output(
@@ -124,25 +217,78 @@ class GgufBackend:
         finally:
             kernel.CloseHandle(handle)
 
-    def request(self, path, payload=None, timeout=50):
+    def connection(self, path, payload=None, timeout=50):
         headers = {'Authorization': f'Bearer {self.key}', 'Content-Type': 'application/json'}
         data = json.dumps(payload).encode('utf-8') if payload is not None else None
         req = urllib.request.Request(self.url + path, data, headers)
-        with urllib.request.urlopen(req, timeout=timeout) as response:
+        return urllib.request.urlopen(req, timeout=timeout)
+
+    def request(self, path, payload=None, timeout=50):
+        with self.connection(path, payload, timeout) as response:
             return json.load(response)
 
-    def generate(self, turns, max_tokens, cache_prompt=False, *, thinking=False):
+    def request_stream(self, path, payload, cancelled, *, chat=False):
+        if cancelled():
+            raise InferenceCancelled
+        text = []
+        tokens = []
+        timings = {}
+        stop = None
+        check_at = time.monotonic()
+        with self.connection(path, dict(payload, stream=True)) as response:
+            for line in response:
+                now = time.monotonic()
+                if now >= check_at:
+                    if cancelled():
+                        raise InferenceCancelled
+                    check_at = now + .04
+                if not line.startswith(b'data:'):
+                    continue
+                value = line[5:].strip()
+                if value == b'[DONE]':
+                    break
+                message = json.loads(value)
+                if message.get('error'):
+                    raise RuntimeError('llama.cpp reported a streaming inference error')
+                if message.get('truncated'):
+                    raise ValueError('The prompt exceeded the configured model context.')
+                if message.get('timings'):
+                    timings = message['timings']
+                if chat:
+                    for choice in message.get('choices', []):
+                        text.append(choice.get('delta', {}).get('content') or '')
+                        stop = choice.get('finish_reason') or stop
+                else:
+                    text.append(message.get('content') or '')
+                    if payload.get('return_tokens'):
+                        tokens.extend(message.get('tokens') or [])
+                    if message.get('stop'):
+                        stop = message.get('stop_type')
+                        break
+        if cancelled():
+            raise InferenceCancelled
+        if stop is None:
+            raise RuntimeError('llama.cpp closed its stream without finishing the reply')
+        result = {'content': ''.join(text), 'timings': timings, 'stop_type': stop}
+        if payload.get('return_tokens'):
+            result['tokens'] = tokens
+        return result
+
+    def generate(self, turns, max_tokens, cache_prompt=False, *, thinking=False, cancelled=None):
         if thinking:
-            response = self.request('/chat/completions', {
+            payload = {
                 'messages': turns, 'chat_template_kwargs': {'enable_thinking': True},
                 'reasoning_format': 'deepseek', 'reasoning_budget': 192,
                 'temperature': 0, 'seed': 42, 'max_tokens': max_tokens,
                 'cache_prompt': cache_prompt,
-            })
+            }
+            if cancelled is not None:
+                return self.request_stream('/chat/completions', payload, cancelled, chat=True)
+            response = self.request('/chat/completions', payload)
             choice = response['choices'][0]
             return {'content': choice['message'].get('content') or '',
                     'timings': response.get('timings', {}), 'stop_type': choice.get('finish_reason')}
-        return self.complete(self.format_turns(turns), max_tokens, cache_prompt)
+        return self.complete(self.format_turns(turns), max_tokens, cache_prompt, cancelled=cancelled)
 
     def format_turns(self, turns):
         return self.request('/apply-template', {
@@ -162,10 +308,12 @@ class GgufBackend:
                     first = time.monotonic() - start
         return first
 
-    def complete(self, prompt, max_tokens, cache_prompt=False):
-        response = self.request('/completion', {'prompt': prompt, 'n_predict': max_tokens,
-                                'temperature': 0, 'seed': 42, 'cache_prompt': cache_prompt,
-                                'return_tokens': True})
+    def complete(self, prompt, max_tokens, cache_prompt=False, *, cancelled=None):
+        payload = {'prompt': prompt, 'n_predict': max_tokens, 'temperature': 0, 'seed': 42,
+                   'cache_prompt': cache_prompt, 'return_tokens': True}
+        if cancelled is not None:
+            return self.request_stream('/completion', payload, cancelled)
+        response = self.request('/completion', payload)
         if response.get('truncated'):
             raise ValueError('The prompt exceeded the configured model context.')
         return response

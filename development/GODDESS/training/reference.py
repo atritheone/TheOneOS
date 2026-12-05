@@ -19,7 +19,26 @@ TEXT_EXT = {
     ".ts", ".tsx", ".tsv", ".txt", ".xml", ".yaml", ".yml",
 }
 ROOT_FILES = {"README.md", "LICENCE.md", "The One OS.txt", ".gitignore", ".gitattributes"}
-STOP = set("a all an and are as at be by can could did do does for from give has have how i in is it its me my of on or should show system tell than that the their them there these they this to us use was were what when where which who why will with would you your".split())
+STOP = set("a all an and are as at be by can could did do does for from give has have how i in is it its me my of on one or os should show system t1os tell than that the their them there these they this to us use was were what when where which who why will with would you your".split())
+WORKTREE_SCOPE = ("source", "README.md", "The One OS.txt", "scripts/VM TESTING.md")
+
+
+def scoped_paths(question):
+    text = question.casefold()
+    paths = []
+    if re.search(r'\b(?:angel|hardware recovery|identity-bound root|boot partition|operating-system reset)\b', text):
+        paths.append('source/entry/init/angel.md')
+    if 'roothealth' in text:
+        paths.extend(('source/entry/roothealth/readme.md', 'source/entry/roothealth/repair-contract.md'))
+    if re.search(r'\b(?:cpython|python|site-packages|cp314)\b', text):
+        paths.append('source/python/readme.md')
+    if re.search(r'\b(?:brick|goddess)\b', text):
+        if re.search(r'\b(?:headless|bridge|disposable|jsonl|virtualbox)\b', text):
+            paths.append('scripts/vm testing.md')
+        if re.search(r'\b(?:memory|remembered|approval|arithmetic|calculator|exact expression)\b', text):
+            paths.extend(('source/build software/goddess/pilot.py', 'source/build software/goddess/calculation.py'))
+        paths.append('source/build software/brick/brick.py')
+    return paths
 
 
 def git(*args):
@@ -63,6 +82,43 @@ def source_blobs(revision):
             raise RuntimeError("git cat-file failed")
 
 
+def worktree_overlays(revision):
+    changed = git('diff', '--name-only', '--no-renames', '-z', revision, '--', *WORKTREE_SCOPE)
+    added = git('ls-files', '--others', '--exclude-standard', '-z', '--', *WORKTREE_SCOPE)
+    overlays = {}
+    for path in sorted({item.decode('utf-8') for item in (changed+added).split(b'\0') if item}):
+        if not include(path):
+            continue
+        file = REPO / path
+        if file.is_symlink() or not file.is_file():
+            overlays[path] = None
+            continue
+        content = file.read_bytes()
+        if b'\0' not in content:
+            overlays[path] = content
+    return overlays
+
+
+def overlay_sha256(overlays):
+    manifest = [(path, None if data is None else hashlib.sha256(data).hexdigest())
+                for path, data in sorted(overlays.items())]
+    return hashlib.sha256(json.dumps(manifest, ensure_ascii=False).encode('utf-8')).hexdigest()
+
+
+def release_sources(revision, overlays):
+    remaining = dict(overlays)
+    for path, body in source_blobs(revision):
+        if path in remaining:
+            data = remaining.pop(path)
+            if data is not None:
+                yield path, data.decode('utf-8-sig', errors='replace')
+        else:
+            yield path, body
+    for path, data in remaining.items():
+        if data is not None and include(path):
+            yield path, data.decode('utf-8-sig', errors='replace')
+
+
 def excerpt_rows(path, body):
     lines = body.splitlines()
     for offset in range(0, len(lines), 24):
@@ -72,22 +128,26 @@ def excerpt_rows(path, body):
             yield (path, offset + 1, offset + len(selected), "", text)
 
 
-def build(database, revision, brick_overlay=None):
+def build(database, revision, brick_overlay=None, *, overlays=None):
     database.parent.mkdir(parents=True, exist_ok=True)
     temporary = database.with_suffix(".building.sqlite")
     if temporary.exists():
         raise FileExistsError(f"Reference already exists or is being built: {database}")
     file_count = chunk_count = 0
+    overlays = dict(overlays or {})
+    if brick_overlay is not None:
+        overlays[DIRECTIVES] = brick_overlay.read_bytes()
     with closing(sqlite3.connect(temporary)) as conn, conn:
-        brick_bytes = brick_overlay.read_bytes() if brick_overlay else git("show", f"{revision}:{DIRECTIVES}")
+        brick_bytes = overlays.get(DIRECTIVES) or git("show", f"{revision}:{DIRECTIVES}")
         brick = brick_bytes.decode("utf-8-sig")
-        conn.execute("CREATE TABLE manifest (revision TEXT PRIMARY KEY, brick_sha256 TEXT)")
-        conn.execute("INSERT INTO manifest VALUES (?, ?)", (revision, hashlib.sha256(brick_bytes).hexdigest()))
+        conn.execute("CREATE TABLE manifest (revision TEXT PRIMARY KEY, brick_sha256 TEXT, overlay_sha256 TEXT)")
+        conn.execute("INSERT INTO manifest VALUES (?, ?, ?)",
+                     (revision, hashlib.sha256(brick_bytes).hexdigest(), overlay_sha256(overlays)))
         conn.execute(
             "CREATE VIRTUAL TABLE excerpts USING fts5("
             "path, first_line UNINDEXED, last_line UNINDEXED, name, body)"
         )
-        for path, body in source_blobs(revision):
+        for path, body in release_sources(revision, overlays):
             file_count += 1
             rows = list(excerpt_rows(path, brick if path == DIRECTIVES else body))
             conn.executemany("INSERT INTO excerpts VALUES (?, ?, ?, ?, ?)", rows)
@@ -127,15 +187,18 @@ def find(database, question, count=3):
         return []
     match = " OR ".join(f'"{word}"' for word in words)
     primary = " OR ".join("lower(path) LIKE ?" for _ in words)
+    preferred = scoped_paths(question)
+    preferred_clause = "WHEN lower(path) IN (" + ','.join('?' for _ in preferred) + ") THEN -14 " if preferred else ''
     with closing(sqlite3.connect(database.resolve().as_uri() + "?mode=ro", uri=True)) as conn:
         candidates = conn.execute(
             "SELECT path, first_line, last_line, name, body FROM excerpts WHERE excerpts MATCH ? "
             "ORDER BY bm25(excerpts, 0.45, 0, 0, 8, 1) + CASE "
+            f"{preferred_clause}"
             f"WHEN {primary} THEN -12 "
             "WHEN path = 'README.md' THEN -4 "
             "WHEN path LIKE 'source/%.md' THEN -2.5 "
             "WHEN path LIKE 'scripts/tests/%' THEN 1.5 ELSE 0 END LIMIT 30",
-            (match, *(f"%/{word}.md" for word in words)),
+            (match, *preferred, *(f"%/{word}.md" for word in words)),
         ).fetchall()
         handler = None
         if candidates and candidates[0][0] == DIRECTIVES and candidates[0][3]:

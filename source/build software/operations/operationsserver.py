@@ -32,6 +32,7 @@ import zoneinfo
 import fcntl
 import errno
 import hashlib
+import select
 
 sys.path.insert(0, '/the one/build')
 from GODDESS.GODDESS import (
@@ -79,6 +80,9 @@ ARRAYCONTEXTACTIONS = frozenset((
 ))
 VMTESTMAXOUTPUT = 4 * 1024 * 1024
 VMTESTMAXDIRECTIVE = 32 * 1024
+VMTESTBRICKSESSIONS = {}
+VMTESTBRICKSESSIONLOCK = threading.Lock()
+VMTESTBRICKIDLESECONDS = 300
 VMTESTMEDIA = '/software/without_a_blush.mp4'
 VMTESTAUDIO = '/software/hey_now.flac'
 VMTESTIMAGE = '/software/if_you_wait.jpg'
@@ -326,6 +330,7 @@ def requestaction(request):
 ACTIONDOMAINS = {
     'BOOTSTRAP': frozenset(('goddess',)),
     'VM_TEST_BRICK_EXECUTE': frozenset(('virtualbox',)),
+    'VM_TEST_BRICK_SESSION': frozenset(('virtualbox',)),
     'VM_TEST_LAUNCH': frozenset(('virtualbox',)),
     'VM_TEST_CLOSE': frozenset(('virtualbox',)),
     'VM_TEST_STATUS': frozenset(('virtualbox',)),
@@ -1889,6 +1894,111 @@ def handlevmtestbrickexecute(request):
     except Exception as error:
         print(f'> operations server VM test Brick error {error}', file=sys.stderr)
         return {'status': 'error', 'message': 'VM test Brick execution failed'}
+
+
+def closevmbricksession(token):
+    session = VMTESTBRICKSESSIONS.pop(token, None)
+    if session is None:
+        return
+    process = session['process']
+    session['timer'].cancel()
+    if process.poll() is None:
+        process.terminate()
+    process.stdin.close()
+    try:
+        process.wait(timeout=0.75)
+    except subprocess.TimeoutExpired:
+        process.kill()
+        process.wait()
+    finally:
+        process.stdout.close()
+        process.stderr.close()
+
+
+def startvmbricktimeout(token, seconds):
+    timer = threading.Timer(seconds, expirevmbricksession, args=(token,))
+    timer.daemon = True
+    timer.start()
+    return timer
+
+
+def expirevmbricksession(token):
+    with VMTESTBRICKSESSIONLOCK:
+        session = VMTESTBRICKSESSIONS.get(token)
+        if session is None:
+            return
+        remaining = session['last_used'] + VMTESTBRICKIDLESECONDS - time.monotonic()
+        if remaining <= 0:
+            closevmbricksession(token)
+        else:
+            session['timer'] = startvmbricktimeout(token, remaining)
+
+
+def handlevmtestbricksession(request):
+    try:
+        vmtestfields(request, {'action', 'op', 'control', 'session', 'frame'})
+        peer = request['_peer']
+        owner = (peer['pid'], peer['started'])
+        control = request.get('control')
+        with VMTESTBRICKSESSIONLOCK:
+            if control == 'start':
+                if 'session' in request or 'frame' in request or len(VMTESTBRICKSESSIONS) >= 4:
+                    raise ValueError('Brick session start is unavailable')
+                path = '/the one/build/brick/brick.py'
+                process = popensecured(
+                    [path, 'session', '--jsonl'], softwarepath=path, security_profile='brick',
+                    preexec_fn=dropsandboxidentity, start_new_session=True, cwd='/', env=vmtestenvironment(),
+                    stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, bufsize=0,
+                )
+                for stream in (process.stdin, process.stdout, process.stderr):
+                    os.set_blocking(stream.fileno(), False)
+                token = os.urandom(16).hex()
+                VMTESTBRICKSESSIONS[token] = {
+                    'process': process, 'owner': owner, 'last_used': time.monotonic(),
+                    'timer': startvmbricktimeout(token, VMTESTBRICKIDLESECONDS),
+                    'output': bytearray(), 'errors': bytearray(),
+                }
+                return {'status': 'ok', 'passed': True, 'session': token}
+
+            token = request.get('session')
+            session = VMTESTBRICKSESSIONS.get(token) if isinstance(token, str) else None
+            if session is None or session['owner'] != owner:
+                raise PermissionError('Brick session unavailable')
+            process, output, errors = session['process'], session['output'], session['errors']
+            if control == 'close' and 'frame' not in request:
+                closevmbricksession(token)
+                return {'status': 'ok', 'passed': True}
+            if control == 'send' and isinstance(request.get('frame'), dict):
+                message = json.dumps(request['frame'], ensure_ascii=False).encode('utf-8') + b'\n'
+                if len(message) > 16 * 1024:
+                    raise ValueError('Brick input frame too large')
+                while message:
+                    _, writable, _ = select.select([], [process.stdin], [], 0.25)
+                    if not writable:
+                        closevmbricksession(token)
+                        raise TimeoutError('Brick command pipe timed out')
+                    message = message[os.write(process.stdin.fileno(), message):]
+            elif control != 'poll' or 'frame' in request:
+                raise ValueError('invalid Brick session control')
+            session['last_used'] = time.monotonic()
+
+            for stream, buffer in ((process.stdout, output), (process.stderr, errors)):
+                try:
+                    buffer.extend(os.read(stream.fileno(), 64 * 1024))
+                except BlockingIOError:
+                    pass
+            stop = output.rfind(b'\n') + 1
+            events = [json.loads(line) for line in output[:stop].splitlines()]
+            del output[:stop]
+            diagnostics = errors.decode('utf-8', errors='replace')
+            errors.clear()
+            if len(output) > 64 * 1024:
+                closevmbricksession(token)
+                raise ValueError('Brick output frame too large')
+            return {'status': 'ok', 'passed': True, 'events': events, 'diagnostics': diagnostics,
+                    'exited': process.poll() is not None}
+    except (OSError, UnicodeError, ValueError, TypeError, KeyError) as error:
+        return {'status': 'error', 'message': str(error) or 'VM test Brick session denied'}
 
 
 def handlevmtestlaunch(request):
@@ -4950,6 +5060,9 @@ def handlerequest(request):
 
     if op == 'VM_TEST_BRICK_EXECUTE':
         return handlevmtestbrickexecute(request)
+
+    if op == 'VM_TEST_BRICK_SESSION':
+        return handlevmtestbricksession(request)
 
     if op == 'VM_TEST_LAUNCH':
         return handlevmtestlaunch(request)

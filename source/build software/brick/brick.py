@@ -41,6 +41,7 @@ import datetime
 import zoneinfo
 import traceback
 import threading
+import queue
 import uuid
 
 from pyroute2 import IPRoute
@@ -253,6 +254,7 @@ class GenerationDeque(deque):
 RUNNING = True
 SHOWHIDDEN = False
 HEADLESS = False
+BRICKSESSION = None
 DRIVENUMBER = 1
 BRICKPATH = os.path.join(SOURCEBUILD, 'brick', 'brick.py')
 PYTHONRUNNERPATH = '/the one/build/runner/runner.py'
@@ -8393,9 +8395,7 @@ def guiprint(*values, sep=' ', end='\n', file=None, flush=False, colour=None, bg
         return
 
     if GODDESSOUTPUT is not None:
-        remaining = goddesspilot.TOOL_OUTPUT_LIMIT - GODDESSOUTPUT.tell()
-        if remaining > 0:
-            GODDESSOUTPUT.write(final[:remaining])
+        GODDESSOUTPUT.write(final)
 
     try:
 
@@ -8739,59 +8739,22 @@ def handleinput(cursor_on):
 
                 line = ""
 
-            goddessline = '\n'.join(lines_to_run) if lines_to_run else line
-            if goddessline and submitgoddess(goddessline, echo_line=line):
+            def resetprompt():
+                global INPUTBUF, CURSORPOS, DIRTY_PROMPT
                 INPUTBUF = ''
                 CURSORPOS = 0
                 DIRTY_PROMPT = True
-                return True
 
-            if lines_to_run is not None:
+            def beforedirective():
+                resetprompt()
+                drawcontent(cursor_on=False)
+                if SOCK:
+                    pollserver()
+                presentbrick()
 
-                for ln in lines_to_run:
-                    if ln and str(ln).strip():
-                        addhistory(str(ln).strip())
-            elif line:
-
-                addhistory(line)
-
-            # clear prompt immediately so it is not "stuck" during foreground streaming
-            INPUTBUF = ''
-
-            CURSORPOS = 0
-
-            DIRTY_PROMPT = True
-
-            # repaint immediately (so the user sees the prompt cleared right away)
-            drawcontent(cursor_on=False)
-
-            if SOCK:
-                pollserver()
-
-            presentbrick()
-
-            try:
-
-                # now run the directive(s) (may block, e.g. foreground stream)
-                if lines_to_run is not None:
-
-                    # earlier lines were already echoed during shift-enter, so don't echo them twice
-                    for i, ln in enumerate(lines_to_run):
-                        ln = str(ln).strip()
-                        if not ln:
-                            continue
-
-                        echo = (i == (len(lines_to_run) - 1))
-                        runchain(ln, echo=echo)
-
-                elif line:
-                    runchain(line)
-
-            except Exception as e:
-
-                # directive run error
-                guiprint(f'> error running directive {e}', colour=ERRORCOLOUR)
-
+            route, _ = submitbrickline(lines_to_run or [line], line, before_directive=beforedirective)
+            if route == 'goddess':
+                resetprompt()
             return True
 
         if ch in ('\b', '\x7f'):
@@ -11810,6 +11773,13 @@ def rundirective(line, echo=True):
         if cmd:
 
             spec = directivespec(cmd)
+            read_args = parsereadarguments(parts[count:]) if BRICKSESSION is not None and spec['name'] == 'read' else None
+            session_only_limit = BRICKSESSION is not None and (
+                spec['name'] in {'change master name', 'change master password', 'follow log', 'wait for'} or
+                read_args is not None and read_args[0] == '-')
+            if session_only_limit:
+                guiprint(f'> {cmd} requires an interactive Brick input channel', colour=ERRORCOLOUR)
+                return directiveresult(None, cmd, code='interactive_input_required')
 
             if HEADLESS and spec and not spec.get('headless', True):
 
@@ -12174,6 +12144,144 @@ def headlesscommand(args=None):
     }
     print(json.dumps(result, sort_keys=True, separators=(',', ':'), default=str))
     return 0 if passed else 1
+
+
+def bricksessionevent(request, *, kind=None, status, terminal=True, **fields):
+    if BRICKSESSION is not None and request.get('client_id') is not None:
+        kind = kind or ('proposal' if status == 'brick_action' else 'goddess')
+        BRICKSESSION.emit(kind, request['client_id'], status, terminal=terminal, **fields)
+
+
+class BrickSession:
+    MAX_LINE = 16 * 1024
+    MAX_REQUESTS = 8192
+
+    def __init__(self, source, output):
+        self.source = source
+        self.output = output
+        self.current = None
+        self.incoming = queue.Queue(maxsize=16)
+        self.seen = set()
+
+    def emit(self, kind, identity, status, *, terminal=True, **fields):
+        frame = dict(version=1, kind=kind, id=identity, status=status, terminal=terminal)
+        encoded = json.dumps(dict(frame, **fields), ensure_ascii=True, default=str)
+        if len(encoded) > 48 * 1024:
+            encoded = json.dumps(dict(frame, truncated=True))
+        print(encoded, file=self.output, flush=True)
+
+    def read(self):
+        try:
+            while line := self.source.readline(self.MAX_LINE + 1):
+                if len(line) > self.MAX_LINE:
+                    self.incoming.put(ValueError('input_too_large'))
+                    break
+                try:
+                    self.incoming.put(json.loads(line))
+                except (UnicodeError, ValueError):
+                    self.incoming.put(ValueError('invalid_json'))
+        finally:
+            self.incoming.put(EOFError())
+
+    def dispatch(self, frame):
+        if isinstance(frame, ValueError):
+            self.emit('error', None, str(frame))
+            return True
+        identity = frame.get('id') if isinstance(frame, dict) else None
+        if not isinstance(identity, str) or not re.fullmatch(r'[A-Za-z0-9_-]{1,64}', identity):
+            self.emit('error', None, 'invalid_id')
+            return True
+        op = frame.get('op')
+        fields = {'id', 'op', 'text'} if op == 'submit' else {'id', 'op'}
+        if set(frame) != fields or op not in ('submit', 'interrupt', 'close'):
+            self.emit('error', identity, 'invalid_request')
+            return True
+        if identity in self.seen:
+            self.emit('error', identity, 'duplicate_id')
+            return True
+        if len(self.seen) >= self.MAX_REQUESTS:
+            self.emit('error', identity, 'session_limit')
+            return False
+        self.seen.add(identity)
+        previous = GODDESSREQUEST
+        if op != 'submit':
+            cancelgoddess()
+            if previous is not None:
+                bricksessionevent(previous, status='cancelled')
+            self.emit('control', identity, 'closed' if op == 'close' else 'interrupted')
+            return op != 'close'
+        text = frame['text']
+        if not isinstance(text, str) or len(text) > 4096 or '\x00' in text:
+            self.emit('error', identity, 'invalid_text')
+            return True
+        SCROLL.clear()
+        STYLES.clear()
+        self.current = identity
+        try:
+            route, results = submitbrickline(text.splitlines(), text.strip())
+            if previous is not None and previous is not GODDESSREQUEST and previous['cancel'].is_set():
+                bricksessionevent(previous, status='cancelled')
+            if GODDESSAPPROVAL and GODDESSAPPROVAL.get('approved'):
+                GODDESSAPPROVAL['pending']['client_id'] = identity
+                pollgoddess()
+            elif route == 'directive':
+                ok = bool(results) and all(result.get('ok') for result in results)
+                self.emit(route, identity, 'ok' if ok else 'failed', results=results,
+                          output='\n'.join(SCROLL)[:8192], cwd=formatlocation(os.getcwd()))
+            elif GODDESSREQUEST is None or GODDESSREQUEST is previous:
+                status = 'ok'
+                if text.strip() == '/approve':
+                    status = 'no_approval'
+                elif goddesssession() is None:
+                    status = 'session_required'
+                elif previous is not None and not SCROLL:
+                    status = 'busy'
+                self.emit(route, identity, status, output='\n'.join(SCROLL)[:8192])
+        finally:
+            self.current = None
+        return True
+
+
+def bricksessioncommand():
+    global HEADLESS, BRICKSESSION
+    HEADLESS = True
+    source = os.fdopen(os.dup(sys.stdin.fileno()), 'rb', buffering=0)
+    BRICKSESSION = session = BrickSession(source, sys.stdout)
+    threading.Thread(target=session.read, daemon=True).start()
+    original = sys.stdin
+    sys.stdin = io.StringIO()
+    input_closed = False
+    stopping = threading.Event()
+    for signal_number in (signal.SIGTERM, signal.SIGINT):
+        signal.signal(signal_number, lambda *_: stopping.set())
+    with contextlib.redirect_stdout(sys.stderr):
+        capabilities = ['directive', 'interrupt']
+        if os.environ.get('T1OS_VM_TEST') == '1':
+            capabilities.append('goddess')
+        session.emit('ready', None, 'ok', capabilities=capabilities)
+        try:
+            while not stopping.is_set():
+                pollgoddess()
+                if input_closed:
+                    if GODDESSREQUEST is None:
+                        return 0
+                    time.sleep(0.02)
+                    continue
+                try:
+                    frame = session.incoming.get(timeout=0.02)
+                except queue.Empty:
+                    continue
+                if isinstance(frame, EOFError):
+                    input_closed = True
+                elif not session.dispatch(frame):
+                    return 0
+        finally:
+            sys.stdin = original
+            pending = GODDESSREQUEST
+            cancelgoddess()
+            if pending and pending.get('thread'):
+                pending['thread'].join(timeout=0.5)
+    return 0
 
 
 def directivebounds(text):
@@ -14554,6 +14662,7 @@ def backtier(target):
 GODDESSREQUEST = None
 GODDESSINDICATOR = ''
 GODDESSHISTORY = []
+GODDESSMEMORY = []
 GODDESSSESSION = None
 GODDESSRUN = None
 GODDESSAPPROVAL = None
@@ -14658,8 +14767,26 @@ def brickinput(line):
     return bool(segments) and all(bricksegment(segment) for segment in segments)
 
 
+def submitbrickline(lines, echo_line, *, before_directive=None):
+    lines = [line.strip() for line in lines if line.strip()]
+    if lines and lines[0].startswith('!') and os.environ.get('T1OS_VM_TEST') == '1':
+        if before_directive is not None:
+            before_directive()
+        return 'directive', runchain('\n'.join(lines)[1:].strip())
+    if lines and submitgoddess('\n'.join(lines), echo_line=echo_line):
+        return 'goddess', []
+    for line in lines:
+        addhistory(line)
+    if before_directive is not None:
+        before_directive()
+    results = []
+    for index, line in enumerate(lines):
+        results.extend(runchain(line, echo=bool(echo_line) and index == len(lines) - 1))
+    return 'directive', results
+
+
 def submitgoddess(line, *, echo_line):
-    global GODDESSHISTORY, GODDESSSESSION, GODDESSAPPROVAL
+    global GODDESSHISTORY, GODDESSMEMORY, GODDESSSESSION, GODDESSAPPROVAL
     fields = line.split(maxsplit=1)
     if not fields or os.environ.get('T1OS_VM_TEST') != '1':
         return False
@@ -14675,9 +14802,6 @@ def submitgoddess(line, *, echo_line):
         return True
     GODDESSAPPROVAL = None
     command = fields[0].lower()
-    if line.startswith('!'):
-        runchain(line[1:].strip())
-        return True
     if command != 'goddess' and brickinput(line):
         return False
     question = (fields[1] if len(fields) > 1 else '/help') if command == 'goddess' else line
@@ -14693,10 +14817,12 @@ def submitgoddess(line, *, echo_line):
         return True
     if session != GODDESSSESSION:
         GODDESSHISTORY = []
+        GODDESSMEMORY = []
         GODDESSSESSION = session
     if control in ('/exit', '/new'):
         cancelgoddess()
         GODDESSHISTORY = []
+        GODDESSMEMORY = []
         return True
     if control == '/help':
         guiprint('TYPE A BRICK DIRECTIVE OR ASK ME A QUESTION. USE /NEW TO RESET OUR CONVERSATION. '
@@ -14741,6 +14867,11 @@ def startgoddess(question, session, *, snapshot=None, document=None, thinking=Fa
     global GODDESSREQUEST
     pending = {'cancel': threading.Event(), 'session': session, 'snapshot': snapshot, 'result': deque(),
                'question': question, 'started': time.monotonic(), 'cwd': os.getcwd(), 'tool_result': tool_result}
+    if document is None and snapshot is None and tool_result is None:
+        pending['memory_note'] = goddesspilot.memory_note(question)
+    memory = goddesspilot.relevant_memory(question, GODDESSMEMORY) if document is None else []
+    if BRICKSESSION is not None:
+        pending['client_id'] = BRICKSESSION.current
     history, previous_run = GODDESSHISTORY, GODDESSRUN
 
     def exchange():
@@ -14752,8 +14883,9 @@ def startgoddess(question, session, *, snapshot=None, document=None, thinking=Fa
                 digest = hashlib.file_digest(source, 'sha256').hexdigest()
             request = {'version': goddesspilot.VERSION, 'run': run, 'id': uuid.uuid4().hex,
                        'question': question, 'snapshot': snapshot, 'brick_sha256': digest,
-                       'history': history if run == previous_run else [], 'thinking': thinking,
-                       'brick_tools': tool_result is None}
+                       'history': goddesspilot.history_for(question, history) if run == previous_run else [],
+                       'thinking': thinking,
+                       'brick_tools': tool_result is None, 'memory': memory}
             pending['run'] = run
             pending['id'] = request['id']
             if tool_result is not None:
@@ -14798,6 +14930,7 @@ def cancelgoddess():
 
 
 def goddessreceipt(request, **fields):
+    bricksessionevent(request, **fields)
     identity = request.get('id')
     if identity is None:
         return
@@ -14833,10 +14966,11 @@ def executegoddessaction(approval):
     pending, command = approval['pending'], approval['command']
     if time.monotonic() >= approval['expires'] or not goddessactionscope(pending):
         guiprint('THAT APPROVAL EXPIRED OR BRICK CHANGED CONTEXT. PLEASE ASK ME AGAIN.')
+        bricksessionevent(pending, status='stale_approval')
         return
 
     addhistory(command)
-    capture = io.StringIO()
+    capture = goddesspilot.ToolCapture()
     spec = directivespec(approval['call']['directive'])
     if spec['name'] not in ('architect', 'change master password'):
         GODDESSOUTPUT = capture
@@ -14847,16 +14981,24 @@ def executegoddessaction(approval):
     output = goddesspilot.plain_text(capture.getvalue()).strip()
     result = {'call': approval['call'], 'ok': bool(outcome['ok']) and not outputfailed(output.splitlines()),
               'code': str(outcome['code'])[:80], 'output': output}
-    if RUNNING and pending['session'] == goddesssession():
+    if capture.truncated:
+        result['truncated'] = True
+    summarizing = RUNNING and pending['session'] == goddesssession()
+    bricksessionevent(pending, kind='tool_result', status='ok' if result['ok'] else 'failed',
+                      tool_result=result, terminal=not summarizing)
+    if summarizing:
         startgoddess(pending['question'], pending['session'], tool_result=result, tool_run=pending['run'])
 
 
 def pollgoddess():
-    global GODDESSREQUEST, GODDESSHISTORY, GODDESSRUN, GODDESSSESSION, GODDESSAPPROVAL
+    global GODDESSREQUEST, GODDESSHISTORY, GODDESSMEMORY, GODDESSRUN, GODDESSSESSION, GODDESSAPPROVAL
     pending = GODDESSREQUEST
     if (pending is not None or GODDESSHISTORY or GODDESSAPPROVAL) and GODDESSSESSION != goddesssession():
         cancelgoddess()
+        if pending is not None:
+            bricksessionevent(pending, status='session_changed')
         GODDESSHISTORY, GODDESSRUN, GODDESSSESSION = [], None, None
+        GODDESSMEMORY = []
         return
     if GODDESSAPPROVAL and GODDESSAPPROVAL.get('approved'):
         approval, GODDESSAPPROVAL = GODDESSAPPROVAL, None
@@ -14866,6 +15008,7 @@ def pollgoddess():
         return
     if pending['session'] != goddesssession():
         cancelgoddess()
+        bricksessionevent(pending, status='session_changed')
         return
     if not pending['result']:
         setgoddessindicator(goddesspilot.thinking_text(time.monotonic() - pending['started']))
@@ -14909,12 +15052,18 @@ def pollgoddess():
     if tool_result is not None and reply.get('status') != 'ok':
         effect = 'BRICK REPORTED NO ERROR' if tool_result['ok'] else 'BRICK REPORTED A FAILURE'
         display_answer = f"{effect}. I COULDN'T SUMMARISE THE RESULT."
+    if tool_result is not None and tool_result.get('truncated'):
+        display_answer += '\n\nBRICK RETURNED MORE OUTPUT THAN I COULD INCLUDE IN THIS SUMMARY.'
     guiprint(display_answer)
-    if reply.get('status') == 'ok':
+    if reply.get('status') in ('ok', 'partial'):
         if GODDESSRUN != pending.get('run'):
             GODDESSHISTORY = []
         GODDESSRUN = pending.get('run')
-        GODDESSHISTORY = goddesspilot.remember(GODDESSHISTORY, pending['question'], display_answer)
+        GODDESSHISTORY = goddesspilot.remember(GODDESSHISTORY, pending['question'], display_answer,
+                                              partial=reply.get('status') == 'partial')
+        if (reply.get('status') == 'ok' and pending.get('memory_note') is not None and
+                reply.get('metrics', {}).get('backend') == 'session_memory'):
+            GODDESSMEMORY = goddesspilot.update_memory(GODDESSMEMORY, pending['memory_note'])
     goddessreceipt(pending, status=reply.get('status'), answer=answer, display_answer=display_answer, snapshot=snapshot,
                     citations=reply.get('citations'), metrics=reply.get('metrics'), calculation=reply.get('calculation'),
                     tool_result={key: tool_result[key] for key in ('call', 'ok', 'code')} if tool_result else None)
@@ -23342,6 +23491,9 @@ if __name__ == '__main__':
     if len(sys.argv) > 1 and str(sys.argv[1]).strip().lower() == "execute":
 
         sys.exit(headlesscommand(sys.argv[2:]))
+
+    if sys.argv[1:] == ['session', '--jsonl']:
+        sys.exit(bricksessioncommand())
 
     if len(sys.argv) > 1 and str(sys.argv[1]).strip().lower() == "graphics-diagnostic":
 

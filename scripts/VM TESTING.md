@@ -26,6 +26,45 @@ It clones the last validated `environment\software\t1os-root.vdi`, overlays the 
 
 ## Suites
 
+### Persistent Brick session
+
+`brick.py session --jsonl` reads JSON Lines and runs the same submission and
+approval logic as graphical Brick. Each process owns a conversation and a
+current tier. `execute` remains the one-shot native directive interface.
+
+```jsonl
+{"id":"version","op":"submit","text":"version"}
+{"id":"create","op":"submit","text":"Could you create a tier named FieldNotes here?"}
+{"id":"approve","op":"submit","text":"/approve"}
+{"id":"close","op":"close"}
+```
+
+Wait for the `proposal` event before sending approval. Every event has a
+protocol `version`, `id`, `kind`, `status`, and `terminal` flag. A `tool_result`
+event records Brick's outcome before the worker summarizes it. Use `interrupt`
+to cancel pending work, and keep the session pipe open while awaiting replies.
+In the disposable VM bridge, valid submissions and polls keep a session alive.
+The bridge closes a session after five minutes of inactivity.
+Each headless session accepts up to 8,192 unique frame IDs.
+The protocol owns standard input. Directives such as `read -`, modal prompts,
+and foreground applications require an appropriate interactive front end.
+
+Use the local test scripts to run through the deployed, sandboxed Brick in a
+disposable guest. The guest signs in through the normal login flow and submits
+the remaining test input over the VirtualBox exchange.
+
+```powershell
+& 'scripts/tests/test t1os vm.ps1' -Suite Goddess -HeadlessBrick -GoddessMode stub
+& 'scripts/tests/test t1os vm.ps1' -Suite Goddess -HeadlessBrick -GoddessMode optimized
+& 'scripts/tests/test t1os vm.ps1' -Suite Goddess -HeadlessBrick -GoddessMode optimized -SessionCases tools
+& 'scripts/tests/test t1os vm.ps1' -Suite Goddess -VisualBrickSmoke
+```
+
+Use `-SessionCases native` for pre-login native checks. `-VisualBrickSmoke`
+captures the thinking indicator and reply, then checks tool approval and a
+foreground terminal. Session reports are saved as `brick-session-*-report.json`
+under `environment/software` alongside the corresponding serial output.
+
 | Suite | Coverage |
 | --- | --- |
 | `Smoke` | Boot readiness and small Brick assertions. |

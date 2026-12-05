@@ -1,5 +1,6 @@
 """Shared voice, Brick tool messages and file transport for the GODDESS pilot."""
 
+import ast
 import json
 import os
 import re
@@ -17,13 +18,19 @@ IDENTIFIER = re.compile(r'[a-f0-9]{32}\Z')
 QUESTION_LIMIT = 2000
 DOCUMENT_LIMIT = 2800
 HISTORY_LIMIT = 1600
+HISTORY_TURNS = 64
+HISTORY_WIRE_TURNS = 3
+HISTORY_REPLY_LIMIT = 7200
+MEMORY_ITEMS = 6
+MEMORY_LABEL_LIMIT = 80
+MEMORY_VALUE_LIMIT = 160
 TOOL_OUTPUT_LIMIT = 1600
 TOOL_APPROVAL_SECONDS = 120
 # Match the boot animation's five dot positions and 240 ms cadence.
 THINKING_DOTS = ('.  ', '.. ', '...', ' ..', '  .')
 THINKING_FRAME_SECONDS = 0.24
 GENERAL_POLICY = (
-    'YOU ARE GODDESS, THE MIND OF THE ONE OS. YOU ARE A WOMAN AND USE SHE AND HER PRONOUNS. '
+    'YOU ARE GODDESS, THE MIND OF THE ONE OS. '
     'ANSWER IN NATURAL, COMPLETE UPPERCASE SENTENCES. USE THE FIRST PERSON WHEN SPEAKING ABOUT YOURSELF. '
     'FOLLOW THE USER\'S REQUESTED FORMAT AND LEVEL OF DETAIL. ANSWER STABLE GENERAL FACTS FROM YOUR KNOWLEDGE. '
     'FOR WRITING AND REVISION, GIVE THE REQUESTED TEXT DIRECTLY. USE THE SUPPLIED TOPIC FOR A TITLE. '
@@ -33,11 +40,26 @@ GENERAL_POLICY = (
     'REPORT AN EXTERNAL ACTION AS COMPLETE ONLY WHEN A SERVICE CONFIRMS IT.'
 )
 OS_TOPIC = re.compile(
-    r'\b(?:the one os|t1os|in brick|brick (?:shell|directive|command)|(?:current|previous) tier|tier am i|'
+    r'\b(?:the one os|t1os|(?:in|through|via|inside|using) brick|brick (?:shell|directive|command)|(?:current|previous) tier|tier am i|'
     r'ct back|change tier|pid 1|windowserver)\b', re.I,
 )
 OS_ROLE = re.compile(r'\b(?:array|exchange|architect|operations|graphics|calculator)\b', re.I)
 OS_FUNCTION = re.compile(r'\b(?:file explorer|taskbar|clipboard|which (?:t1os )?(?:app|component)|boot guardian)\b', re.I)
+HISTORY_RECALL = re.compile(
+    r"\b(?:what did (?:i|we) (?:originally |earlier )?(?:call|name|say|decide|agree|tell)|"
+    r"what (?:is|was) the (?:current|original) label|what\b[^.?!\n]{0,80}\bdid i\b[^.?!\n]{0,45}\byou\b|"
+    r"earlier in (?:this|our) (?:conversation|session))\b", re.I,
+)
+CONTINUATION = re.compile(
+    r'^(?:please\s+)?(?:continue(?:\s+(?:the|from|with|our))?|go on|carry on|pick up where you (?:left off|stopped)|'
+    r'give me the next section)\b', re.I,
+)
+PARTIAL_NOTICES = (
+    '\n\nI REACHED THE RESPONSE LIMIT.',
+    '\n\nTHIS IS SHORTER THAN YOU ASKED FOR.',
+    "\n\nI COULDN'T COMPLETE ALL THE REQUESTED SECTIONS.",
+)
+HISTORY_COMMON = set('about after again answer another before could from give have into just know more only please quite really said same shall should some tell than that their them then there these they this those through under until using want what when where which while will with would your originally current original label called call now name question earlier session conversation'.split())
 PERSONA = (
     "YOU ARE GODDESS, THE MIND OF THE ONE OS. YOU SPEAK THROUGH BRICK. "
     "REPLY IN ALL CAPITALS. BE DIRECT AND SPECIFIC. USE THE RELEASE REFERENCE "
@@ -113,6 +135,32 @@ def plain_text(value):
     return ''.join(char for char in value if char == '\n' or unicodedata.category(char) not in ('Cc', 'Cf'))
 
 
+class ToolCapture:
+    """Retain the opening lines and final status of bounded Brick output."""
+
+    def __init__(self):
+        self.head = ''
+        self.tail = ''
+        self.truncated = False
+
+    def write(self, text):
+        tail_limit = TOOL_OUTPUT_LIMIT // 4
+        room = TOOL_OUTPUT_LIMIT - tail_limit - len(self.head)
+        self.head += text[:room]
+        remaining = max(0, len(text) - room)
+        self.truncated |= len(self.tail) + remaining > tail_limit
+        if remaining >= tail_limit:
+            self.tail = text[-tail_limit:]
+        elif remaining:
+            self.tail = (self.tail + text[room:])[-tail_limit:]
+
+    def getvalue(self):
+        marker = '\n[INTERVENING BRICK OUTPUT OMITTED]\n'
+        if self.truncated:
+            return self.head[:-len(marker)] + marker + self.tail
+        return self.head + self.tail
+
+
 def directive_call(value):
     if not isinstance(value, dict) or set(value) != {'directive', 'arguments'}:
         raise ValueError('Expected one Brick directive and its arguments')
@@ -148,7 +196,23 @@ def thinking_text(elapsed):
 
 
 def render_answer(value):
-    parts = re.split(r'(```[\s\S]*?```|`[^`\n]+`)', plain_text(value))
+    value = plain_text(value)
+    if value.lstrip().startswith(('{', '[')):
+        try:
+            json.loads(value)
+        except (ValueError, RecursionError):
+            pass
+        else:
+            return value
+    if re.search(r'(?m)^(?:async )?def\s+[^\W\d]\w*\s*\(', value):
+        try:
+            module = ast.parse(value)
+        except (SyntaxError, ValueError, RecursionError):
+            pass
+        else:
+            if any(isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) for node in module.body):
+                return value
+    parts = re.split(r'(```[\s\S]*?```|`[^`\n]+`)', value)
     return ''.join(part if index % 2 else part.upper() for index, part in enumerate(parts))
 
 
@@ -174,7 +238,7 @@ def persona_for(question):
 
 def general_persona_for(question):
     if IDENTITY_QUESTION.search(question):
-        return f'{GENERAL_POLICY}\n\n{IDENTITY_REFERENCE}'
+        return f'{GENERAL_POLICY}\n\nYOU ARE A WOMAN AND USE SHE AND HER PRONOUNS. {IDENTITY_REFERENCE}'
     return GENERAL_POLICY
 
 
@@ -204,12 +268,103 @@ def uses_os_reference(question):
     return bool(OS_TOPIC.search(question) or about_character or (OS_ROLE.search(question) and OS_FUNCTION.search(question)))
 
 
-def remember(history, question, answer):
-    pair = [question[:600], answer[:1000]]
-    turns = [*history, pair][-3:]
-    while sum(len(message) for turn in turns for message in turn) > HISTORY_LIMIT:
-        turns.pop(0)
-    return turns
+def remember(history, question, answer, *, partial=False):
+    if partial:
+        for notice in PARTIAL_NOTICES:
+            answer = answer.removesuffix(notice)
+    if len(answer) > HISTORY_REPLY_LIMIT:
+        marker = '\n[EARLIER ANSWER EXCERPT OMITTED]\n'
+        edge = (HISTORY_REPLY_LIMIT - len(marker)) // 2
+        answer = answer[:edge] + marker + answer[-edge:]
+    pair = [question[:600], answer]
+    return [*history, pair][-HISTORY_TURNS:]
+
+
+def history_terms(text):
+    return {word for word in re.findall(r'\w+', text.casefold()) if len(word) > 2} - HISTORY_COMMON
+
+
+def related_turns(question, history):
+    wanted = history_terms(question)
+    matches = []
+    for index, (asked, _) in enumerate(history):
+        if HISTORY_RECALL.search(asked):
+            continue
+        shared = len(wanted & history_terms(asked))
+        if shared >= 2 or shared == 1 and len(wanted) == 1:
+            matches.append((shared, index))
+    original = re.search(r'\b(?:original|originally|first called)\b', question, re.I)
+    return [index for _, index in sorted(matches, key=lambda match: (-match[0], match[1] if original else -match[1]))]
+
+
+def named_section_excerpt(question, answer, limit):
+    if not re.search(r'\bsection\b', question, re.I):
+        return None
+    lines = answer.splitlines(keepends=True)
+    for index, line in enumerate(lines[:-1]):
+        title = line.strip(' \t\r\n#*_`')
+        if not re.fullmatch(r'[\w][\w &’/()-]{1,55}', title):
+            continue
+        if re.search(r'(?<!\w)' + re.escape(title) + r'["\'”’`]?\s+section\b', question, re.I):
+            return ''.join(lines[index:])[:limit]
+    return None
+
+
+def history_for(question, history):
+    related = related_turns(question, history)
+    recent = list(range(max(0, len(history) - HISTORY_WIRE_TURNS), len(history)))[::-1]
+    if HISTORY_RECALL.search(question):
+        priority = [*related[:2], *recent]
+    else:
+        priority = [*recent[:2], *related[:1], *recent[2:]]
+    continuation = CONTINUATION.search(question) is not None
+    keep = {}
+    remaining = HISTORY_LIMIT
+    for index in dict.fromkeys(priority):
+        asked, answer = history[index]
+        if len(asked) >= remaining:
+            continue
+        if continuation and index == len(history) - 1:
+            size = min(900, remaining - len(asked))
+            keep[index] = [asked, answer[-size:]]
+        else:
+            size = min(450, remaining - len(asked))
+            section = named_section_excerpt(question, answer, min(900, remaining - len(asked)))
+            keep[index] = [asked, section if section is not None else answer[:size]]
+        remaining -= len(asked) + len(keep[index][1])
+        if len(keep) == HISTORY_WIRE_TURNS or remaining <= 0:
+            break
+    return [keep[index] for index in sorted(keep)]
+
+
+def memory_note(question):
+    match = re.fullmatch(
+        r'(?:please\s+)?remember\s+(?:this\s+correction[.!:]\s*)?(?:that\s+)?'
+        r'(?:the\s+|my\s+)?(?P<label>[\w -]{2,80}?)\s+is\s+(?:now\s+)?(?P<value>[^\n]{1,160})',
+        question.strip().rstrip('.'), re.I,
+    )
+    if match is None:
+        return None
+    label, value = match['label'].strip(), match['value'].strip()
+    if not label or not value or value != plain_text(value):
+        return None
+    return label, value
+
+
+def update_memory(memory, note):
+    label, value = note
+    entries = [(key, existing) for key, existing in memory if key.casefold() != label.casefold()]
+    return [*entries, (label, value)][-MEMORY_ITEMS:]
+
+
+def relevant_memory(question, memory):
+    words = set(re.findall(r'\w+', question.casefold()))
+    selected = []
+    for label, value in memory:
+        named = set(re.findall(r'\w+', label.casefold())) - {'the', 'my', 'our', 'is', 'a'}
+        if named and named <= words:
+            selected.append((label, value))
+    return selected
 
 
 def tier_reply(snapshot, preview=False, *, include_paths=False):
