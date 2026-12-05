@@ -10,7 +10,7 @@ HEADINGS = re.compile(
 ENDING = re.compile(r'\bend (?:the (?:guide|answer) )?(?:on (?:a separate|its own) line )?with\s+([^.!?;\n]{2,80})', re.I)
 LABEL = re.compile(r"[\w][\w &'’()/+–—:-]{0,49}\Z")
 DECORATION = re.compile(r'^(?:#{1,6}\s+|\d+[.)]\s+|[-•]\s+)')
-ASSISTANT_INTRO = re.compile(r"(?:^|(?<=[.!?])\s+)i (?:am|'m) goddess\b[^.!?\n]*[.!?]?\s*", re.I)
+ASSISTANT_INTRO = re.compile(r"(?:^[ \t]*|(?<=[.!?])\s+)i(?: am|['’]m) goddess\b[^.!?\n]*[.!?]?\s*", re.I | re.M)
 WORDS = re.compile(r"[^\W\d_]+(?:[-’'][^\W\d_]+)*")
 TOKEN_STOPS = {'limit', 'length'}
 NAME = r"[A-Z][^\W\d_]*(?:[-'’][A-Z][^\W\d_]*)?"
@@ -40,7 +40,7 @@ SENTENCE_INSTRUCTION = re.compile(
     r'(?:[.!?]\s+(?:answer|reply|respond|explain|write it)\s+)?\s+in (?:one|a single|1) sentence\b', re.I,
 )
 COMPARISON_COUNT = re.compile(
-    r'\b(two|three|[23]) (?:distinct |different )?differences between\b'
+    r'\b(two|three|[23]) (?:distinct |different )?(?:similarities|differences) between\b'
     r'|\b(two|three|[23]) (?:distinct |different )?ways\b[^.!?\n]{0,95}\bdiffer\b'
     r'|\bcompare\b[^.!?\n]{1,110}\bin (two|three|[23]) (?:distinct |different )?ways\b', re.I,
 )
@@ -72,6 +72,9 @@ def short_comparison(generate, turns, budget, count):
     aspects = ('Use the first item for the main purpose, behavior, or kind of information. Use the second for '
                'a concrete feature separate from purpose, such as the objects’ parts, layout, controls, or materials. '
                'Choose suitable aspects for the subjects. Avoid claims that are true only of a subtype unless you name it.')
+    if re.search(r'\bsimilarities\b', turns[-1]['content'], re.I):
+        aspects += (' If both subjects are physical objects, name a part both typically have that a person can point to, '
+                    'such as a handle, switch, or hinge when it fits.')
     if count == 3:
         aspects += ' Use the third item for a separate constraint or condition.'
     draft_turns[-1]['content'] = (
@@ -227,43 +230,70 @@ class Guide:
     def complete(self, answer):
         lines = [line.strip() for line in answer.splitlines() if line.strip()]
         seen = [line for line in lines if line in self.headings]
-        return seen == list(self.headings) and (self.ending is None or lines[-1] == self.ending)
+        sections = self.sections(answer)
+        return (seen == list(self.headings) and all(count_words(body) for body in sections.values())
+                and (self.ending is None or lines[-1] == self.ending and lines.count(self.ending) == 1))
 
-    def recover(self, generate, turns, words):
+    def sections(self, answer):
+        bodies = {}
+        duplicates = set()
+        title = None
+        for line in answer.splitlines():
+            label = line.strip()
+            if label == self.ending:
+                title = None
+            elif label in self.headings:
+                title = label
+                if title in bodies:
+                    duplicates.add(title)
+                else:
+                    bodies[title] = []
+            elif title is not None:
+                bodies[title].append(line)
+        return {title: '\n'.join(lines).strip() for title, lines in bodies.items() if title not in duplicates}
+
+    def recover(self, generate, turns, words, previous):
         per_section = max(55, round(words / len(self.headings)))
-        sections = []
-        outputs = []
-        for title in self.headings:
+        truncated = previous.get('stop_type') in TOKEN_STOPS
+        bodies = {} if truncated else self.sections(previous['content'])
+        lengths = {title: count_words(bodies.get(title, '')) for title in self.headings}
+        outputs = [previous]
+        for title in sorted(self.headings, key=lengths.get):
+            if lengths[title] >= per_section * .55 and sum(lengths.values()) >= words * .75:
+                break
             messages = [dict(turn) for turn in turns]
             messages[0]['content'] = (
                 'WRITE ONE SECTION OF A GUIDE IN NATURAL, COMPLETE UPPERCASE SENTENCES. '
                 'THE ASSIGNMENT SETS THE TOPIC AND AUDIENCE. THE CURRENT SECTION REQUEST SETS THE LENGTH AND SCOPE. '
-                'RETURN ONLY THE BODY OF THAT SECTION, WITH NO SECTION HEADING, GREETING, OR FINAL MARKER.'
+                'RETURN ONLY THE BODY OF THAT SECTION, WITH NO HEADING, GREETING, INTRODUCTION, OR FINAL MARKER.'
             )
             messages[-1]['content'] = (
                 f"Full assignment for context:\n{turns[-1]['content']}\n\n"
-                f'Current section to write: {title}. Write only its body, about {per_section} words in developed '
-                'paragraphs. Include specific examples relevant to this section.'
+                f'Write only the body of {title}, about {per_section} words. Develop at least three paragraphs '
+                'covering different practical details. Include the requested examples, specific to this section.'
             )
             reply = generate(messages, per_section * 2 + 180)
-            if reply.get('stop_type') in TOKEN_STOPS:
-                return None
+            outputs.append(reply)
             lines = without_intro(reply['content'].strip()).splitlines()
             if lines and self.canonical(lines[0]) == title:
                 lines.pop(0)
             if self.ending and lines and self.canonical(lines[-1]) == self.ending:
                 lines.pop()
-            body = '\n'.join(lines).strip()
-            if count_words(body) < per_section * .55 or any(self.canonical(line) for line in lines):
+            revised = '\n'.join(lines).strip()
+            revised_words = count_words(revised)
+            if (reply.get('stop_type') not in TOKEN_STOPS and not any(self.canonical(line) for line in lines)
+                    and revised_words > lengths[title]):
+                bodies[title], lengths[title] = revised, revised_words
+            if lengths[title] < per_section * .55:
                 return None
-            outputs.append(reply)
-            sections.extend((title, body))
+        sections = [part for title in self.headings for part in (title, bodies[title])]
         if self.ending:
             sections.append(self.ending)
         timings = {}
         for key in ('predicted_n', 'predicted_ms', 'prompt_n', 'prompt_ms', 'draft_n', 'draft_n_accepted'):
             timings[key] = sum((reply.get('timings') or {}).get(key, 0) for reply in outputs)
-        return dict(content='\n\n'.join(sections), stop_type='eos', timings=timings)
+        return dict(content='\n\n'.join(sections), stop_type='eos', timings=timings,
+                    gpu_paced=any(reply.get('gpu_paced', False) for reply in outputs))
 
 
 def finish_long_reply(response, generate, turns, budget, words, guide):
@@ -273,10 +303,13 @@ def finish_long_reply(response, generate, turns, budget, words, guide):
         response = dict(response, content=answer)
     truncated = response.get('stop_type') in TOKEN_STOPS
     short = count_words(answer) < words * .75
-    if not (truncated or short or guide and not guide.complete(answer)):
+    unfinished = guide and (not guide.complete(answer) or any(
+        count_words(body) < words * .55 / len(guide.headings) for body in guide.sections(answer).values()
+    ))
+    if not (truncated or short or unfinished):
         return response, False, False
     if guide:
-        recovered = guide.recover(generate, turns, words)
+        recovered = guide.recover(generate, turns, words, response)
         if recovered and count_words(recovered['content']) >= words * .75:
             return recovered, True, True
         return response, True, False

@@ -5,6 +5,7 @@ import ctypes
 from ctypes import wintypes
 import json
 import os
+import re
 import socket
 import subprocess
 import tempfile
@@ -20,6 +21,7 @@ MODEL_DIRECTORY = Path(os.environ.get('T1OS_GODDESS_MODEL_DIRECTORY',
                                       Path(os.environ.get('LOCALAPPDATA', Path.home())) / 'T1OS/GODDESS/models'))
 GPU_RESERVE_MIB = 2048
 GPU_START_MIB = GPU_RESERVE_MIB + 4096
+REASONING_TOKENS = 192
 
 
 class InferenceCancelled(Exception):
@@ -62,45 +64,68 @@ class TestGpuGuard:
         if limit > self.power_limit:
             raise InferenceThermalLimit(f'GPU power limit rose to {limit:.0f} W')
 
-    def prepare(self, cancelled):
+    def prepare(self, cancelled, *, cool_core=60):
         deadline = time.monotonic() + 15
         while True:
             if cancelled is not None and cancelled():
                 raise InferenceCancelled
             self.check()
-            if time.monotonic() >= self.cool_until and self.core <= min(60, self.core_limit - 8):
+            if time.monotonic() >= self.cool_until and self.core <= min(cool_core, self.core_limit - 8):
                 return
             if time.monotonic() >= deadline:
                 raise InferenceThermalLimit('GPU core did not cool between test requests')
             time.sleep(.25)
 
     def generate(self, backend, turns, budget, *, thinking, cancelled):
-        self.prepare(cancelled)
+        self.prepare(cancelled, cool_core=54 if thinking or budget >= 480 else 60)
 
         def check_cancelled():
             self.check()
             return cancelled is not None and cancelled()
 
         try:
-            if not thinking:
-                result = self.paced_completion(backend, turns, budget, check_cancelled)
-            else:
-                result = backend.generate(turns, budget, thinking=thinking, cancelled=check_cancelled)
+            result = self.paced_completion(backend, turns, budget, check_cancelled, thinking=thinking)
             self.check(force=True)
             return result
         finally:
             self.cool_until = time.monotonic() + 3
 
-    def paced_completion(self, backend, turns, budget, cancelled):
-        prompt = backend.format_turns(turns)
+    def paced_completion(self, backend, turns, budget, cancelled, *, thinking=False):
+        start_channel = end_channel = None
+        if thinking:
+            prompt = backend.format_turns(turns, thinking=True)
+            if '<|think|>' not in prompt:
+                return backend.generate(turns, budget, thinking=True, cancelled=cancelled)
+            start_channel = backend.channel_token('<|channel>')
+            end_channel = backend.channel_token('<channel|>')
+        else:
+            prompt = backend.format_turns(turns)
         tokens = []
         pieces = []
         timings = {}
+        thought_start = None
+        visible = []
+        chunk_size = 16 if thinking or budget >= 480 else 32
         while len(tokens) < budget:
-            chunk = backend.complete([prompt, *tokens], min(32, budget - len(tokens)),
-                                     cache_prompt=True, cancelled=cancelled)
+            limit = min(chunk_size, budget - len(tokens))
+            if thought_start is not None:
+                limit = min(limit, REASONING_TOKENS - (len(tokens) - thought_start))
+                if not limit:
+                    tokens.append(end_channel)
+                    thought_start = None
+                    continue
+            chunk = backend.complete([prompt, *tokens], limit, cache_prompt=True, cancelled=cancelled)
             self.check(force=True)
-            pieces.append(chunk['content'])
+            if thinking:
+                for index, token in enumerate(chunk['tokens'], len(tokens) + 1):
+                    if token == start_channel:
+                        thought_start = index
+                    elif token == end_channel:
+                        thought_start = None
+                    elif thought_start is None:
+                        visible.append(token)
+            else:
+                pieces.append(chunk['content'])
             tokens.extend(chunk['tokens'])
             for key in ('predicted_n', 'predicted_ms', 'prompt_n', 'prompt_ms', 'draft_n', 'draft_n_accepted'):
                 timings[key] = timings.get(key, 0) + chunk.get('timings', {}).get(key, 0)
@@ -111,8 +136,9 @@ class TestGpuGuard:
                 raise RuntimeError('llama.cpp returned an empty continuation chunk')
             if len(tokens) < budget:
                 self.cool_until = time.monotonic() + .9
-                self.prepare(cancelled)
-        return {'content': ''.join(pieces), 'timings': timings, 'stop_type': stopped, 'gpu_paced': True}
+                self.prepare(cancelled, cool_core=54 if chunk_size == 16 else 60)
+        content = backend.visible_text(visible) if thinking else ''.join(pieces)
+        return {'content': content, 'timings': timings, 'stop_type': stopped, 'gpu_paced': True}
 
 
 def free_vram_mib():
@@ -278,7 +304,7 @@ class GgufBackend:
         if thinking:
             payload = {
                 'messages': turns, 'chat_template_kwargs': {'enable_thinking': True},
-                'reasoning_format': 'deepseek', 'reasoning_budget': 192,
+                'reasoning_format': 'deepseek', 'reasoning_budget_tokens': REASONING_TOKENS,
                 'temperature': 0, 'seed': 42, 'max_tokens': max_tokens,
                 'cache_prompt': cache_prompt,
             }
@@ -290,10 +316,22 @@ class GgufBackend:
                     'timings': response.get('timings', {}), 'stop_type': choice.get('finish_reason')}
         return self.complete(self.format_turns(turns), max_tokens, cache_prompt, cancelled=cancelled)
 
-    def format_turns(self, turns):
+    def format_turns(self, turns, *, thinking=False):
         return self.request('/apply-template', {
-            'messages': turns, 'chat_template_kwargs': {'enable_thinking': False},
+            'messages': turns, 'chat_template_kwargs': {'enable_thinking': thinking},
         })['prompt']
+
+    def channel_token(self, marker):
+        tokens = self.request('/tokenize', {'content': marker, 'parse_special': True})['tokens']
+        if len(tokens) != 1:
+            raise ValueError('Unexpected Gemma reasoning channel token')
+        return tokens[0]
+
+    def visible_text(self, tokens):
+        if not tokens:
+            return ''
+        answer = self.request('/detokenize', {'tokens': tokens})['content']
+        return re.sub(r'(?:\s*<(?:turn\||eos)>)+\s*\Z', '', answer, flags=re.I)
 
     def first_token_seconds(self, turns, count=32):
         start = time.monotonic()

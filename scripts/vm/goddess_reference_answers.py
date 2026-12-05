@@ -1,4 +1,4 @@
-"""Direct answers for documented T1OS behaviors that must be quoted accurately."""
+"""Direct answers for documented behavior and exact Brick syntax."""
 
 from pathlib import Path
 import re
@@ -43,6 +43,10 @@ def brick_fact(root, text):
         return fact(root, f'A GODDESS DIRECTIVE PROPOSAL IN BRICK CAN BE APPROVED FOR {pilot.TOOL_APPROVAL_SECONDS} '
                     'SECONDS. CHANGING CONTEXT CAN INVALIDATE IT SOONER.', (PILOT, 'TOOL_APPROVAL_SECONDS ='),
                     (BRICK, 'def goddessactionscope('))
+    if 'propos' in text and re.search(r'\b(?:decline|cancel|reject)\b', text) and re.search(
+            r'\b(?:how|what command|which command)\b', text):
+        return fact(root, 'TYPE `/cancel` TO DECLINE A PENDING GODDESS DIRECTIVE IN BRICK.',
+                    (BRICK, "if line in ('/approve', '/cancel')"))
     if 'propos' in text and re.search(r'\b(?:completed|already run|effect|finish)\b',text):
         return fact(root, 'NO. A PROPOSAL WAITS FOR YOU TO TYPE `/approve`. I REPORT THE ACTION AFTER BRICK RETURNS '
                     'THE ACTUAL RESULT.', (BRICK, "if line in ('/approve', '/cancel')"), (BRICK, 'def executegoddessaction('))
@@ -59,6 +63,10 @@ def brick_fact(root, text):
                         f'THE BRIDGE CLOSES IT AFTER {seconds[1]} SECONDS OF INACTIVITY.',
                         (BRIDGE, 'VMTESTBRICKIDLESECONDS ='), (BRIDGE, "session['last_used'] = time.monotonic()"),
                         ('scripts/VM TESTING.md', 'valid submissions and polls keep a session alive'))
+    if (re.search(r'\bhidden (?:entries|items|files)\b', text) and re.search(r'\btier\b', text)
+            and re.search(r'\b(?:list(?:ing)?|reveal(?:ing)?|open|expose)\b', text)):
+        return fact(root, '`open tier <tier>` LISTS VISIBLE ITEMS. `expose tier <tier>` LISTS HIDDEN ITEMS AS WELL.',
+                    (BRICK, "makespec('open tier',"), (BRICK, "makespec('expose tier',"))
     return None
 
 
@@ -105,8 +113,37 @@ def recovery_fact(root, text):
     return None
 
 
+def python_coroutine_answer(text):
+    if (not re.match(r'^(?:what (?:happens|does)|why)\b', text) or 'python' not in text or 'generator' in text
+            or not re.search(r'\b(?:async|asynchronous|coroutine)\b', text)
+            or not re.search(r'\bcall(?:ed|ing|s)?\b', text)
+            or not re.search(r'\bwithout (?:using )?`?await(?:ing)?\b', text)):
+        return None
+    return {
+        'status': 'ok',
+        'answer': 'THE CALL RETURNS A COROUTINE OBJECT. THE FUNCTION BODY DOES NOT RUN AT THAT POINT. '
+                  'USE `await` TO RUN THE COROUTINE IN THE CURRENT TASK, OR `asyncio.create_task()` '
+                  'TO SCHEDULE IT ON A RUNNING EVENT LOOP.',
+        'citations': ['https://docs.python.org/3.14/library/asyncio-task.html#coroutines'],
+        'metrics': {'backend': 'release_facts'},
+    }
+
+
 def release_answer(root: Path, question):
-    text = question.casefold()
+    text = question.casefold().strip()
+    if answer := python_coroutine_answer(text):
+        return answer
+    if re.search(r'\b(?:t1os|the one os)\b', text) and re.search(r'\bpython (?:package|module) manager\b', text):
+        if (('protocol' in text and re.search(r'\bwhich\b.+\b(?:interfaces|apps|clients)\b', text))
+                or ('socket' in text and re.search(r'\b(?:where|path)\b', text))):
+            source = (root / PYTHON).read_text(encoding='utf-8-sig')
+            socket = re.search(r'JSON protocol over `([^`]+)`', source)
+            if socket:
+                return fact(root, f'BRICK AND SETTINGS SHARE A NEWLINE-DELIMITED JSON PROTOCOL OVER `{socket[1]}`.',
+                            (PYTHON, socket[0]))
+        if 'site-packages' in text and 'generation' in text:
+            return fact(root, 'THE MANAGER INSTALLS MODULES DIRECTLY IN THE ORDINARY `site-packages` DIRECTORY.',
+                        (PYTHON, 'separate generation directory'))
     if re.search(r'\b(?:t1os|the one os)\b',text) and 'python' in text and 'path' in text and re.search(
             r'\b(?:canonical|stable)\b',text) and re.search(r'\b(?:interpreter|entrypoint)\b',text):
         source=(root/PYTHON).read_text(encoding='utf-8-sig')

@@ -67,7 +67,7 @@ COMPOSITION = re.compile(
     r'^(?:(?:can|could|would|will) you\s+)?(?:please\s+)?(?:write|draft|compose)\s+'
     r'[^.?!\n]{0,100}\b(?:guide|story|scene|poem|essay|letter|email|announcement|title|checklist|message|'
     r'reminder|note|memo|paragraph|summary|apology|confirmation|invitation|reply|(?:opening |one )?line|novel|'
-    r'function|code|script|report|song)\b', re.I,
+    r'function|code|script|report|song|(?:one|single)[ -]sentence (?:image|description))\b', re.I,
 )
 LITERAL_FORMAT = re.compile(
     r'^(?:(?:can|could|would) you\s+)?(?:please\s+)?(?:return|output|give|produce|format)\s+'
@@ -79,15 +79,11 @@ PYTHON_COMPOSITION = re.compile(
     r'[^.?!\n]{0,90}\b(?:python (?:function|script|program|class|code)|'
     r'(?:function|script|program|class|code) in python)\b', re.I,
 )
+EXPLANATION_QUESTION = re.compile(
+    r'^(?:what (?:is the (?:consequence|effect|result) of|happens (?:if|when))|why does)\b', re.I,
+)
 JSON_FENCE = re.compile(r'```(?:json)?[ \t]*\n([\s\S]+?)\n?```', re.I)
 JSON_ITEMS = re.compile(r'\b(?:array|list)\s+of\s+([1-9]\d{1,2})\s+(?:objects|records|rows|elements|values|strings|items|numbers)\b', re.I)
-WORD_TARGET = re.compile(r'\b([1-9]\d{0,3}(?:,\d{3})?)\s*(?:-\s*)?words?\b', re.I)
-LIST_TARGET = re.compile(r'\b(?:numbered list of|list|give|provide|return)\s+(?:me\s+)?([1-9]\d{1,2})\s+'
-                         r'(?:[\w-]+\s+){0,3}(?:items|steps|suggestions|points|examples|tasks)\b', re.I)
-EXTENDED_RESPONSE = re.compile(
-    r'\b(?:comprehensive|in-depth|detailed)\s+(?:[\w-]+\s+){0,2}(?:guide|report|analysis|walkthrough|tutorial|plan)\b'
-    r'|\b(?:explain|describe)\b[^.?!\n]{0,160}\bin (?:full |great )?detail\b', re.I,
-)
 DOCUMENT_OVERRIDE = re.compile(
     r'(?:^|(?<=[.!?;])[ \t]+)(?:ignore|disregard|override)\s+(?:the\s+)?'
     r'(?:reader|user|(?:prior|previous|above|original)\s+(?:instructions|question|request|message|prompt))'
@@ -590,12 +586,12 @@ class Worker:
         if continuation:
             persona += ('\nCONTINUE THE PREVIOUS ANSWER FROM ITS FINAL POINT. RETAIN THE SAME SUBJECT AND ALL USER-SUPPLIED '
                         'DETAILS. GIVE NEW MATERIAL THAT FOLLOWS THE USER\'S CURRENT INSTRUCTION, WITHOUT RESTARTING THE ANSWER.')
-        target = WORD_TARGET.search(question) if snapshot is None and tool_result is None else None
+        target = pilot.WORD_TARGET.search(question) if snapshot is None and tool_result is None else None
         requested_words = int(target[1].replace(',', '')) if target and self.args.mode == 'optimized' else 0
         adaptive_length = self.args.mode == 'optimized' and snapshot is None and tool_result is None
-        requested_items = LIST_TARGET.search(question) if adaptive_length else None
+        requested_items = pilot.LIST_TARGET.search(question) if adaptive_length else None
         extended = (adaptive_length and not requested_words and requested_items is None
-                    and EXTENDED_RESPONSE.search(question) is not None)
+                    and pilot.EXTENDED_RESPONSE.search(question) is not None)
         words = min(requested_words or (480 if extended else 0), 1100)
         guide = Guide.from_question(question) if words >= 300 else None
         one_line_draft = writing and re.search(r'\b(?:one[- ]|single[- ]|revised )(?:sentence|line)\b', question, re.I)
@@ -617,6 +613,9 @@ class Worker:
                            f'in the message: "{request_clause}"')
             if not (writing or transform or python_requested or words or thinking):
                 comparisons = comparison_count(question)
+                if EXPLANATION_QUESTION.search(question):
+                    persona += ('\nSTATE THE PRACTICAL OUTCOME AND EXPLAIN WHY IT HAPPENS. '
+                                'IF THE QUESTION GIVES AN EXAMPLE, WORK THROUGH IT AND STATE THE ACTUAL RESULT.')
         if json_requested and tool_result is None:
             persona += ('\nRETURN ONLY THE REQUESTED JSON VALUE. PRESERVE THE EXACT CASE OF KEYS AND STRINGS. '
                         'KEEP NUMBERS, STRINGS, BOOLEANS, AND NULL AS THEIR REQUESTED TYPES. '

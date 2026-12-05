@@ -16,6 +16,13 @@ REPLY_LIMIT = 32 * 1024
 SHARE = '/.ephemeral/volumes/T1OS_GODDESS'
 IDENTIFIER = re.compile(r'[a-f0-9]{32}\Z')
 QUESTION_LIMIT = 2000
+WORD_TARGET = re.compile(r'\b([1-9]\d{0,3}(?:,\d{3})?)\s*(?:-\s*)?words?\b', re.I)
+LIST_TARGET = re.compile(r'\b(?:numbered list of|list|give|provide|return)\s+(?:me\s+)?([1-9]\d{1,2})\s+'
+                         r'(?:[\w-]+\s+){0,3}(?:items|steps|suggestions|points|examples|tasks|ways)\b', re.I)
+EXTENDED_RESPONSE = re.compile(
+    r'\b(?:comprehensive|in-depth|detailed)\s+(?:[\w-]+\s+){0,2}(?:guide|report|analysis|walkthrough|tutorial|plan)\b'
+    r'|\b(?:explain|describe)\b[^.?!\n]{0,160}\bin (?:full |great )?detail\b', re.I,
+)
 DOCUMENT_LIMIT = 2800
 HISTORY_LIMIT = 1600
 HISTORY_TURNS = 64
@@ -429,9 +436,20 @@ def tier_reply(snapshot, preview=False, *, include_paths=False):
     return f'{location} {prediction}' if include_paths else prediction
 
 
-def request_reply(directory, request, cancelled, timeout=60):
+def reply_timeout(question):
+    target = WORD_TARGET.search(question)
+    if target and int(target[1].replace(',', '')) >= 300:
+        return 240
+    if LIST_TARGET.search(question) or EXTENDED_RESPONSE.search(question):
+        return 180
+    return 60
+
+
+def request_reply(directory, request, cancelled, timeout=None):
     request_path = os.path.join(directory, f"request-{request['id']}.json")
     reply_path = os.path.join(directory, f"reply-{request['id']}.json")
+    if timeout is None:
+        timeout = reply_timeout(request.get('question', '')) if request.get('tool_result') is None else 60
     deadline = time.monotonic() + timeout
     try:
         if cancelled.is_set():
