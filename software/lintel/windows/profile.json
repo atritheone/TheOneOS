@@ -1,0 +1,43 @@
+{
+  "profiles": [
+    {
+      "guid": "{fc06d384-c111-4f35-86ff-fa44ab5cf538}",
+      "name": "The One OS",
+      "tabTitle": "The One OS",
+      "hidden": false,
+      "suppressApplicationTitle": true,
+      "colorScheme": "Lintel Brick",
+      "foreground": "#EFEFEF",
+      "background": "#000000",
+      "cursorColor": "#EFEFEF",
+      "cursorShape": "filledBox",
+      "font": {
+        "face": "Fira Code",
+        "size": 10.5,
+        "weight": "normal",
+        "features": { "calt": 0, "liga": 0 }
+      },
+      "intenseTextStyle": "bold",
+      "opacity": 100,
+      "useAcrylic": false,
+      "padding": "8, 8, 8, 8",
+      "scrollbarState": "hidden",
+      "historySize": 10000,
+      "closeOnExit": "graceful",
+      "antialiasingMode": "grayscale"
+    }
+  ],
+  "schemes": [
+    {
+      "name": "Lintel Brick",
+      "foreground": "#EFEFEF",
+      "background": "#000000",
+      "cursorColor": "#EFEFEF",
+      "selectionBackground": "#4B4B4B",
+      "black": "#000000", "red": "#CD0000", "green": "#00CD00", "yellow": "#CDCD00",
+      "blue": "#0000EE", "purple": "#CD00CD", "cyan": "#00CDCD", "white": "#E5E5E5",
+      "brightBlack": "#7F7F7F", "brightRed": "#FF0000", "brightGreen": "#00FF00", "brightYellow": "#FFFF00",
+      "brightBlue": "#5C5CFF", "brightPurple": "#FF00FF", "brightCyan": "#00FFFF", "brightWhite": "#FFFFFF"
+    }
+  ]
+}

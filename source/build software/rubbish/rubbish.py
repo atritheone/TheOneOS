@@ -17,11 +17,8 @@ import re
 sys.path.insert(0, '/the one/build')
 
 import time
-import shutil
-import getpass
-import secrets
-from reign.reign import timestamp
-import architect.architect as arch
+# The username reader also serves headless clients. Load file and clock
+# services only when a rubbish operation needs them.
 
 
 
@@ -111,6 +108,7 @@ def getusername():
 def formattime(secs):
 
     try:
+        from reign.reign import timestamp
 
         # prefer atreyan formatter from reign
         return timestamp(int(secs))
@@ -166,6 +164,8 @@ def ensuretiers():
 
 # rubbish functions
 def maketemp(path):
+
+    import secrets
 
     try:
 
@@ -307,6 +307,8 @@ def writeindex(items):
 
 def makeid():
 
+    import secrets
+
     try:
 
         # build unique id
@@ -377,6 +379,8 @@ def rubbishsize():
 
 # store functions
 def storeone(path):
+
+    import shutil
 
     try:
 
@@ -511,6 +515,10 @@ def deletedkey(item):
 
 def restorefromrubbish(name, originalpath=None):
 
+    import shutil
+
+    import architect.architect as arch
+
     indexfile = '/.rubbish/index.txt'
 
     try:
@@ -585,6 +593,10 @@ def restorefromrubbish(name, originalpath=None):
 
 def restorefromrubbishrid(rid):
 
+    import shutil
+
+    import architect.architect as arch
+
     indexfile = '/.rubbish/index.txt'
 
     try:
@@ -651,6 +663,8 @@ def restorefromrubbishrid(rid):
 
 def emptyrubbish(args=None):
 
+    import shutil
+
     try:
 
         # read all records
@@ -681,6 +695,8 @@ def emptyrubbish(args=None):
 
 
 def purgerubbish(args=None):
+
+    import shutil
 
     try:
 

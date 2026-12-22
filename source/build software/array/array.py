@@ -2064,7 +2064,11 @@ def jobsafeextract(archive, target, job):
 
     root = _physicalnormalize(target)
     with zipfile.ZipFile(archive, "r") as zf:
+        from brickcore.archivepaths import Members
         infos = zf.infolist()
+        limits = Members(100000, 8 * 1024**3, 32 * 1024**3, 1000)
+        for entry in infos:
+            limits.zip(entry)
         job["total_bytes"] = sum(max(0, int(info.file_size)) for info in infos)
         for info in infos:
             if job["cancel"].is_set():

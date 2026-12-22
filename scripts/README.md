@@ -3,6 +3,8 @@
 Scripts are grouped by responsibility:
 
 - `build/` builds kernels, runtime payloads, images, and release inputs.
+- [`brick/`](brick/README.md) contains the JSONL client, directive schema tools and reproducible shell comparisons.
+- [Lintel](../software/lintel/README.md) installs Brick in Windows Terminal and includes a release check and live WSL 2 tests.
 - `vm/` creates, converts, runs, and inspects VirtualBox and VMware environments.
 - `deployment/` manages storage images, USB targets, backups, and mounted filesystems.
 - `audits/` contains compatibility, provenance, and runtime validation commands.

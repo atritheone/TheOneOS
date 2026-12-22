@@ -113,8 +113,7 @@ IDENTITY_REFERENCE = (
 )
 TIER_OUTCOMES = {
     'child': "THERE'S A REAL TIER NAMED BACK HERE, SO CT BACK WOULD TAKE YOU INTO IT.",
-    'previous': 'CT BACK WOULD TAKE YOU BACK TO YOUR PREVIOUS TIER.',
-    'no_previous': "IF YOU TRY CT BACK HERE, BRICK WILL TELL YOU THERE'S NO PREVIOUS TIER.",
+    'missing': 'THERE IS NO TIER NAMED BACK HERE. USE "return to previous tier" TO GO BACK.',
     'unknown': "I CAN'T TELL FROM HERE WHICH TIER CT BACK WOULD TAKE YOU TO.",
 }
 
@@ -431,8 +430,6 @@ def tier_reply(snapshot, preview=False, *, include_paths=False):
     if include_paths and candidate:
         if outcome == 'child':
             prediction = f'THERE\'S A REAL TIER NAMED BACK HERE, SO {command} WOULD TAKE YOU TO "{candidate}".'
-        elif outcome == 'previous':
-            prediction = f'{command} WOULD TAKE YOU BACK TO YOUR PREVIOUS TIER, "{candidate}".'
     return f'{location} {prediction}' if include_paths else prediction
 
 

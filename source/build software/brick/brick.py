@@ -12,39 +12,27 @@ import os
 import io
 import sys
 sys.dont_write_bytecode = True
-import ast
-import importlib.util
-import importlib.machinery
 import time
+BRICKIMPORTSTART = time.perf_counter()
 import math
 import json
-import glob
 import re
 import stat
 import shlex
-import shutil
 import hashlib
 import base64
 import difflib
-import ctypes
 import socket
-import ipaddress
 import signal
 import atexit
 import selectors
 import contextlib
-import subprocess
 import codecs
 import struct
-import unicodedata
 import datetime
-import zoneinfo
-import traceback
 import threading
-import queue
 import uuid
 
-from pyroute2 import IPRoute
 from collections import deque
 try:
     import fcntl
@@ -68,39 +56,63 @@ def _prefer_source_build():
 
 _prefer_source_build()
 
-from graphics.graphics import *
-import graphics.graphics as gfx
-_prefer_source_build()
-from reign.reign import timestamp
-from GODDESS.GODDESS import formatlog, popenisolated
-from GODDESS import pilot as goddesspilot
-_prefer_source_build()
-import architect.architect as arch
-_prefer_source_build()
-from exchange.exchange import exset, exget
-_prefer_source_build()
-from input.input import openkeyboard, getchar, readchars
+BRICKHEADLESSSTART = __name__ == '__main__' and (
+    sys.argv[1:2] == ['execute'] or sys.argv[1:] == ['session', '--jsonl'])
+if not BRICKHEADLESSSTART:
+    from graphics.graphics import *
+    import graphics.graphics as gfx
 _prefer_source_build()
 from rubbish.rubbish import emptyrubbish, restorefromrubbish, storepaths
 import rubbish.rubbish as rubbishapi
 _prefer_source_build()
-from operations.operations import (
-    PowerRequestError,
-    addstartupoperation,
-    changestartupoperation,
-    listcatalogueapplications,
-    removestartupoperation,
-    requestpower,
-    requestsessionlogout,
-    runoperation,
-    settings_account_get,
-    settings_hostname_set,
-    settings_master_update,
-    settings_time_set,
-    startupoperations,
-)
-_prefer_source_build()
-from python.python import PythonManagerError, request as pythonrequest
+
+# One-shot calls load display and system services on demand.
+BRICKSERVICESREADY = False
+
+
+def loadbrickservices():
+    global shutil, timestamp
+    global BRICKSERVICESREADY, arch, ast, importlib, glob, ipaddress, traceback, subprocess, queue, unicodedata
+    global formatlog, popenisolated, goddesspilot, exset, exget, openkeyboard, getchar, readchars
+    global PowerRequestError, addstartupoperation, changestartupoperation, listcatalogueapplications
+    global removestartupoperation, requestpower, requestsessionlogout, runoperation, settings_account_get
+    global settings_hostname_set, settings_master_update, settings_time_set, startupoperations
+    if BRICKSERVICESREADY:
+        return
+    import ast
+    import importlib.util
+    import importlib.machinery
+    import glob
+    import ipaddress
+    import traceback
+    import subprocess
+    import queue
+    import unicodedata
+    import shutil
+    _prefer_source_build()
+    from reign.reign import timestamp
+    import architect.architect as arch
+    _prefer_source_build()
+    from GODDESS.GODDESS import formatlog, popenisolated
+    from GODDESS import pilot as goddesspilot
+    _prefer_source_build()
+    from exchange.exchange import exset, exget
+    _prefer_source_build()
+    from input.input import openkeyboard, getchar, readchars
+    _prefer_source_build()
+    from operations.operations import (
+        PowerRequestError, addstartupoperation, changestartupoperation,
+        listcatalogueapplications, removestartupoperation, requestpower,
+        requestsessionlogout, runoperation, settings_account_get,
+        settings_hostname_set, settings_master_update, settings_time_set,
+        startupoperations,
+    )
+    _prefer_source_build()
+    BRICKSERVICESREADY = True
+
+
+if not BRICKHEADLESSSTART or sys.argv[1:2] != ['execute']:
+    loadbrickservices()
 
 BRICKVMTESTSTATUSPATH = '/.ephemeral/brick-vm-test.json'
 BRICKNETWORKDIR = os.environ.get(
@@ -162,23 +174,26 @@ def writebrickvmteststatus(stage, **detail):
         except OSError:
             pass
 
-try:
+if BRICKHEADLESSSTART:
+    mediaapi = viewerrequest = None
+else:
+    try:
+        _prefer_source_build()
+        from viewer.viewer import request as viewerrequest
+
+    except Exception:
+        viewerrequest = None
     _prefer_source_build()
-    from viewer.viewer import request as viewerrequest
+    from audio.audio import sendcontrol as audiocontrol
 
-except Exception:
-    viewerrequest = None
-_prefer_source_build()
-from audio.audio import sendcontrol as audiocontrol
+    try:
+        _prefer_source_build()
+        import media.media as mediaapi
 
-try:
+    except Exception:
+        mediaapi = None
+
     _prefer_source_build()
-    import media.media as mediaapi
-
-except Exception:
-    mediaapi = None
-
-_prefer_source_build()
 
 
 class GenerationDeque(deque):
@@ -187,11 +202,14 @@ class GenerationDeque(deque):
     def __init__(self, iterable=(), maxlen=None):
         super().__init__(iterable, maxlen=maxlen)
         self.generation = 0
+        self.dropped = 0
 
     def _changed(self):
         self.generation += 1
 
     def append(self, value):
+        if self.maxlen and len(self) == self.maxlen:
+            self.dropped += 1
         super().append(value)
         self._changed()
 
@@ -200,6 +218,7 @@ class GenerationDeque(deque):
         self._changed()
 
     def clear(self):
+        self.dropped = 0
         super().clear()
         self._changed()
 
@@ -255,6 +274,18 @@ RUNNING = True
 SHOWHIDDEN = False
 HEADLESS = False
 BRICKSESSION = None
+BRICKENGINE = None
+
+
+def brickengine():
+    global BRICKENGINE
+    if BRICKENGINE is None:
+        _prefer_source_build()
+        from brickcore.entry import create
+        BRICKENGINE = create(sys.modules[__name__], not HEADLESS)
+    return BRICKENGINE
+
+
 DRIVENUMBER = 1
 BRICKPATH = os.path.join(SOURCEBUILD, 'brick', 'brick.py')
 PYTHONRUNNERPATH = '/the one/build/runner/runner.py'
@@ -354,7 +385,6 @@ SMOOTHSCROLLMAXSTEP = 6
 INPUTBUF = ''
 MULTILINES = []
 LASTCWD = ''
-PREVTIER = None
 MODAL=0
 CURSORPOS = 0
 LASTTABBUF = ''
@@ -444,7 +474,7 @@ GRAPHICSFRAMES = 0
 GRAPHICSMAXCOMMANDS = 0
 GRAPHICSLASTCOMMANDS = 0
 GRAPHICSCPUOVERRIDE = str(os.environ.get("T1OS_BRICK_GRAPHICS", "")).strip().lower() in ("cpu", "off", "0", "false")
-GRAPHICSSTATE = managedstate(cpu=GRAPHICSCPUOVERRIDE)
+GRAPHICSSTATE = None if BRICKHEADLESSSTART else managedstate(cpu=GRAPHICSCPUOVERRIDE)
 
 # scrollbars
 BASESCROLLBAR_WIDTH = 12
@@ -478,10 +508,8 @@ JOBKEEP = 50
 
 # directive state
 DIRECTIVESPECS = []
-LASTDIRECTIVERESULT = {'ok': True, 'code': 'ready', 'message': '', 'items': [], 'data': {}}
 DIRECTIVEACTIVE = False
 DIRECTIVEFAILED = False
-GODDESSOUTPUT = None
 
 # bounded recursive output
 RECURSIVERESULTLIMIT = 2000
@@ -2868,23 +2896,13 @@ def inithistory():
         guiprint(f'> error loading history {e}', colour=ERRORCOLOUR)
         lines = []
 
-    # keep non-empty and cap size
-    HIST = [l for l in lines if l]
+    # Migrate saved desktop history once. Input itself never accepts a selector.
+    HIST = [re.sub(r'^using brick 2 ', '', line, flags=re.I) for line in lines if line]
     if len(HIST) > HISTMAX:
         HIST = HIST[-HISTMAX:]
 
     # reset position
     HISTPOS = None
-
-
-def listcommands():
-
-    try:
-        # return all dictionary keys as a list
-        return list(DIRECTIVES.keys())
-
-    except Exception:
-        return []
 
 
 def physicalnormalize(path):
@@ -3241,6 +3259,7 @@ def resolvepath(p):
 def displaytimestamp(value):
 
     try:
+        from reign.reign import timestamp
         return timestamp(float(value))
     except Exception:
         return str(value)
@@ -3431,42 +3450,59 @@ def showcandidates(cands):
         guiprint(f'> error showing candidates {e}', colour=ERRORCOLOUR)
 
 
-def completionterms(arguments, terms):
+def completebrickphrase(left, right):
+    # Use the parser's word boundaries for both command names and operands.
+    # A quoted connector belongs to the name, including a quoted semicolon.
+    from brickcore.language import tokens
 
-    try:
+    language = brickengine().ctx.language
+    words = list(tokens(left, partial=True))
+    last = max((i for i, word in enumerate(words) if word.key in language.links), default=-1)
+    start = words[last].end if last >= 0 else 0
+    if last >= 0 and words[last].key != ';' and start == len(left):
+        return left + (' ' if not right else '')
+    prefix = left[start:].lstrip()
+    offset = len(left) - len(prefix)
+    proposals = language.complete(left)
+    choices = [name for name in proposals if name.startswith(prefix.casefold())]
+    if choices:
+        common = os.path.commonprefix(choices)
+        if len(common) > len(prefix) or len(choices) == 1:
+            gap = ' ' if len(choices) == 1 and not right else ''
+            return left[:offset] + common + gap
+        showcandidates(choices)
+        return left
 
-        starts = [0]
+    words = words[last + 1:]
+    spec, count = language.head(words)
+    if not spec or not words:
+        return left
+    if words[-1].end < len(left):
+        if proposals:
+            showcandidates(proposals)
+        return left
+    if len(words) <= count or (right and not right[0].isspace() and right[0] != ';'):
+        return left
 
-        for index, value in enumerate(str(arguments)):
-
-            if value == ' ' and index + 1 < len(arguments):
-                starts.append(index + 1)
-
-        for start in starts:
-
-            fragment = str(arguments)[start:]
-
-            if not fragment:
-                continue
-
-            matches = sorted([
-                str(term)
-                for term in terms
-                if str(term).startswith(fragment)
-            ])
-
-            if matches:
-                return fragment, start, matches
-
-    except Exception:
-        pass
-
-    return '', 0, []
+    # Only replace the current operand. Never turn a file name into a head,
+    # wildcard, modifier or second directive, even on the first press of Tab.
+    token = words[-1]
+    paths = [p for p in pathcandidates(token.text) if p.isprintable()]
+    if len(paths) == 1:
+        return left[:token.start] + '"' + paths[0].replace('"', '""') + '"'
+    if paths:
+        common = os.path.commonprefix(paths)
+        if (len(common) > len(token.text) and not token.quoted and
+                all(c.isalnum() or c in '._-/' for c in common) and
+                common.casefold() not in language.links):
+            return left[:token.start] + common
+        showcandidates(paths)
+    return left
 
 
 def completeonce():
 
-    global INPUTBUF, CURSORPOS, LASTTABBUF, LASTTABCANDS, DIRTY_PROMPT
+    global INPUTBUF, CURSORPOS, DIRTY_PROMPT
 
     try:
 
@@ -3474,121 +3510,9 @@ def completeonce():
         left = INPUTBUF[:CURSORPOS]
         right = INPUTBUF[CURSORPOS:]
 
-        chainstart = left.rfind(';') + 1
-        rawsegment = left[chainstart:]
-        leading = len(rawsegment) - len(rawsegment.lstrip(' '))
-        segment = rawsegment.lstrip(' ')
-        segmentstart = chainstart + leading
-
-        # Help has no argument form, so do not offer argument completion.
-        if segment.startswith('help '):
-            return
-
-        else:
-
-            pool = sorted(listcommands())
-            matches = [name for name in pool if segment == name or segment.startswith(name + ' ')]
-            matched = max(matches, key=len) if matches else None
-
-            # no complete directive yet, so complete the entire plain-English phrase
-            if matched is None:
-
-                prefix = segment
-                cands = [name for name in pool if name.startswith(prefix)]
-                wstart = segmentstart
-                mode = 'cmd'
-
-            else:
-
-                argsstart = segmentstart + len(matched)
-
-                if argsstart < len(left) and left[argsstart] == ' ':
-                    argsstart += 1
-
-                argtext = left[argsstart:]
-
-                spec = directivespec(matched)
-                grammar = dict(spec.get('grammar', {})) if spec else {}
-                wordstart = argtext.rfind(' ') + 1
-                wordprefix, termstart, termcands = completionterms(argtext, grammar.get('terms', []))
-
-                if termcands and wordprefix:
-
-                    prefix = wordprefix
-                    wstart = argsstart + termstart
-                    cands = termcands
-                    mode = 'cmd'
-
-                elif grammar.get('completion') == 'path':
-
-                    prefix = argtext
-                    wstart = argsstart
-                    cands = pathcandidates(stripquotes(prefix))
-                    mode = 'path'
-
-                else:
-
-                    prefix = argtext[wordstart:]
-                    wstart = argsstart + wordstart
-                    cands = pathcandidates(stripquotes(prefix))
-                    mode = 'path'
-
-        # nothing to do
-        if not cands:
-            LASTTABBUF = ''
-            LASTTABCANDS = []
-            DIRTY_PROMPT = True
-            return
-
-        # common prefix extension
-        common = os.path.commonprefix(cands)
-
-        if common and common != prefix:
-
-            newleft = left[:wstart] + common
-
-            INPUTBUF = newleft + right
-            CURSORPOS = len(newleft)
-
-            LASTTABBUF = INPUTBUF
-            LASTTABCANDS = cands
-
-            DIRTY_PROMPT = True
-            return
-
-        # single candidate -> accept
-        if len(cands) == 1:
-
-            comp = cands[0]
-
-
-            # quote paths containing spaces so args stay intact
-
-            if mode == "path" and ' ' in comp and not (comp.startswith('"') and comp.endswith('"')):
-                comp = '"' + comp + '"'
-
-            suffix = ' ' if mode == "cmd" else ''
-
-            newleft = left[:wstart] + comp + suffix
-
-            INPUTBUF = newleft + right
-            CURSORPOS = len(newleft)
-
-            LASTTABBUF = INPUTBUF
-            LASTTABCANDS = [comp]
-
-            DIRTY_PROMPT = True
-            return
-
-        # double-tab behaviour - repeat to show choices
-        if LASTTABBUF == INPUTBUF and LASTTABCANDS == cands:
-            showcandidates(cands)
-            DIRTY_PROMPT = True
-            return
-
-        # prime for next tab
-        LASTTABBUF = INPUTBUF
-        LASTTABCANDS = cands
+        newleft = completebrickphrase(left, right)
+        INPUTBUF, CURSORPOS = newleft + right, len(newleft)
+        DIRTY_PROMPT = True
 
     except Exception as e:
 
@@ -6455,36 +6379,33 @@ def opsrun(path, args, name, log, user, mode):
                 'environment': {},
             }
         else:
-            # Non-catalogue executables remain fail-closed. Operations owns
-            # executable identity and rejects this retired request.
-            payload={
-                'op':'RUN',
-                'path':target,
-                'args':list(args) if args else [],
-                'name':name,
-                'log':log,
-                'user':user,
-                'mode':mode,
-                'stream':False,
-            }
+            return {'ok': False, 'code': 'catalogue_denied', 'message': 'catalogue entry denied'}
 
-    except Exception:
-        return None
+    except (TypeError, ValueError) as error:
+        return {'ok': False, 'code': 'invalid_arguments', 'message': str(error)}
 
-    resp=opsrequest(payload)
+    if HEADLESS and payload.get('path') == PYTHONRUNNERPATH:
+        from pathlib import Path
+        from brickcore.jobs import start
+        from brickcore.context import failure
+        try:
+            ctx = brickengine().ctx
+            ctx.cwd = Path.cwd()
+            ctx.begin()
+            job = start(ctx, Path(target), payload['args'][1:], ctx.cwd)
+            return {'ok': True, 'code': 'launched', 'data': job}
+        except Exception as error:
+            response = failure(error)
+            return {'ok': False, 'code': response.code, 'message': response.data.get('message', response.code)}
 
-    if not resp:
-        return None
-
-    try:
-
-        if resp.get('status') != 'ok':
-            return None
-
-        return int(resp.get('pid'))
-
-    except Exception:
-        return None
+    response = opsrequest(payload, timeout=5.0)
+    if response is None:
+        return {'ok': False, 'code': 'broker_unavailable', 'message': 'operations server unavailable'}
+    if response.get('status') != 'ok':
+        reason = str(response.get('message', 'catalogue launch failed'))[:256]
+        code = 'session_required' if reason == 'session ownership unavailable' else 'launch_denied'
+        return {'ok': False, 'code': code, 'message': reason}
+    return {'ok': True, 'code': 'launched', 'data': {'pid': int(response['pid'])}}
 
 
 def opsrunstream(path, args, name, log, user):
@@ -7682,7 +7603,7 @@ def promptstylespans(text):
 
     try:
 
-        segments = splitchainpos(text) if ";" in text else [(text, 0)]
+        segments = splitchainpos(text)
 
         for segment, offset in segments:
 
@@ -8400,8 +8321,6 @@ def guiprint(*values, sep=' ', end='\n', file=None, flush=False, colour=None, bg
             appendline(f'> error writing to file {e}')
         return
 
-    if GODDESSOUTPUT is not None:
-        GODDESSOUTPUT.write(final)
 
     try:
 
@@ -9524,7 +9443,7 @@ def drawpromptinputstyled(x, y, text, selstart=None, selend=None):
 
         try:
 
-            if ";" in str(text):
+            if text:
 
                 try:
 
@@ -11685,8 +11604,6 @@ def handlepointermotion(msg):
 # directive functions
 def directiveresult(value=None, directive='', code=None, message=''):
 
-    global LASTDIRECTIVERESULT
-
     try:
 
         # preserve a complete result returned by a modern handler
@@ -11717,12 +11634,11 @@ def directiveresult(value=None, directive='', code=None, message=''):
             }
 
         result['directive'] = str(directive or '')
-        LASTDIRECTIVERESULT = result
         return result
 
     except Exception as e:
 
-        LASTDIRECTIVERESULT = {
+        return {
             'ok': False,
             'code': 'result_error',
             'message': str(e),
@@ -11730,426 +11646,37 @@ def directiveresult(value=None, directive='', code=None, message=''):
             'data': {},
             'directive': str(directive or ''),
         }
-        return LASTDIRECTIVERESULT
-
-
-def matcheddirective(parts):
-
-    """Return the longest registered directive prefix and its word count."""
-
-    values = [str(value) for value in (parts or [])]
-
-    for count in range(len(values), 0, -1):
-
-        candidate = ' '.join(values[:count]).casefold()
-
-        if candidate in DIRECTIVES:
-            return candidate, count
-
-    return None, 0
-
-
-def rundirective(line, echo=True):
-
-    global DIRECTIVEACTIVE, DIRECTIVEFAILED, LASTDIRECTIVERESULT
-
-    result = None
-
-    try:
-
-        DIRECTIVEACTIVE = True
-        DIRECTIVEFAILED = False
-
-        if echo:
-            guiprint(f'{PROMPT} {line}', colour=TEXTCOLOUR)
-
-        try:
-
-            parts = shlex.split(line.strip())
-
-        except Exception:
-
-            parts = line.strip().split()
-
-        if not parts:
-            return
-
-        cmd, count = matcheddirective(parts)
-
-        if cmd:
-
-            spec = directivespec(cmd)
-            read_args = parsereadarguments(parts[count:]) if BRICKSESSION is not None and spec['name'] == 'read' else None
-            session_only_limit = BRICKSESSION is not None and (
-                spec['name'] in {'change master name', 'change master password', 'follow log', 'wait for'} or
-                read_args is not None and read_args[0] == '-')
-            if session_only_limit:
-                guiprint(f'> {cmd} requires an interactive Brick input channel', colour=ERRORCOLOUR)
-                return directiveresult(None, cmd, code='interactive_input_required')
-
-            if HEADLESS and spec and not spec.get('headless', True):
-
-                guiprint(f'> {cmd} is not available without the graphical shell', colour=ERRORCOLOUR)
-                return directiveresult(None, cmd, code='graphical_only')
-
-            if spec and spec.get('architect'):
-                # Python mutation handlers obtain a same-process, short-lived
-                # broker authorization immediately before their request.
-                pass
-
-            result = DIRECTIVES[cmd](parts[count:])
-            return directiveresult(result, cmd)
-
-        unknown(parts[0])
-        DIRECTIVEFAILED = True
-        return directiveresult(None, parts[0], code='unknown')
-
-    except Exception as e:
-
-        DIRECTIVEFAILED = True
-        guiprint(f'> error handling command {e}', colour=ERRORCOLOUR)
-        return directiveresult(None, '', code='exception', message=str(e))
-
-    finally:
-
-        DIRECTIVEACTIVE = False
-
-
-def executeline(cursor_on):
-
-    global INPUTBUF, CURSORPOS, DIRTY_PROMPT, SOCK, WINID
-
-    try:
-
-        # capture line before clearing prompt
-        line = INPUTBUF.strip()
-
-    except Exception:
-
-        line = ""
-
-    if line:
-
-        # add to history
-        addhistory(line)
-
-    # clear prompt immediately so it is not stuck during foreground execution
-    INPUTBUF = ""
-
-    CURSORPOS = 0
-
-    DIRTY_PROMPT = True
-
-    # repaint immediately so user sees cleared prompt
-    drawcontent(cursor_on=False)
-
-    if SOCK:
-        pollserver()
-
-    presentbrick()
-
-    try:
-
-        # execute directive (may block)
-        if line:
-            rundirective(line)
-
-    except Exception as e:
-
-        # directive execution error
-        guiprint(f'> error running directive {e}', colour=ERRORCOLOUR)
-
-
-def splitchain(line):
-
-    try:
-
-        if line is None:
-            return []
-
-    except Exception:
-        return []
-
-    try:
-
-        out = []
-        
-        buf = ""
-
-        insingle = False
-        
-        indouble = False
-        
-        escape = False
-
-        for ch in str(line):
-
-            if escape:
-
-                buf += ch
-                
-                escape = False
-                
-                continue
-
-            if ch == "\\":
-
-                buf += ch
-                
-                escape = True
-                
-                continue
-
-            if ch == "'" and not indouble:
-
-                insingle = not insingle
-                
-                buf += ch
-                
-                continue
-
-            if ch == '"' and not insingle:
-
-                indouble = not indouble
-                
-                buf += ch
-                
-                continue
-
-            if ch == ";" and not insingle and not indouble:
-
-                seg = buf.strip()
-
-                if seg:
-                    out.append(seg)
-
-                buf = ""
-                
-                continue
-
-            buf += ch
-
-        seg = buf.strip()
-
-        if seg:
-            out.append(seg)
-
-        return out
-
-    except Exception:
-
-        return []
 
 
 def splitchainpos(line):
-
-    try:
-
-        if line is None:
-            return []
-
-    except Exception:
-        return []
-
-    try:
-
-        out = []
-
-        buf = ""
-
-        segstart = 0
-
-        insingle = False
-        
-        indouble = False
-        
-        escape = False
-        
-        i = 0
-        
-        s = str(line)
-
-        for ch in s:
-
-            if escape:
-
-                buf += ch
-                escape = False
-                i += 1
-                continue
-
-            if ch == "\\":
-
-                buf += ch
-                escape = True
-                i += 1
-                continue
-
-            if ch == "'" and not indouble:
-
-                insingle = not insingle
-                buf += ch
-                i += 1
-                continue
-
-            if ch == '"' and not insingle:
-
-                indouble = not indouble
-                buf += ch
-                i += 1
-                continue
-
-            if ch == ";" and not insingle and not indouble:
-
-                raw = buf
-                rawstart = segstart
-
-                if raw.strip():
-                    out.append((raw, rawstart))
-
-                buf = ""
-
-                segstart = i + 1
-
-                i += 1
-                continue
-
-            buf += ch
-            
-            i += 1
-
-        raw = buf
-        
-        rawstart = segstart
-
-        if raw.strip():
-            out.append((raw, rawstart))
-
-        return out
-
-    except Exception:
-
-        return []
-
-
-def runchain(line, echo=True):
-
-    segments = splitchain(line)
-    results = []
-
-    if not segments:
-        return results
-
-    for seg in segments:
-
-        try:
-            results.append(rundirective(seg, echo=echo))
-        except Exception as e:
-            results.append(directiveresult(None, seg, code='exception', message=str(e)))
-
-    return results
-
-
-def outputfailed(lines):
-
-    prefixes = (
-        '> error',
-        '> permission denied',
-        '> failed',
-        '> could not',
-        '> no such',
-    )
-
-    for line in lines:
-
-        value = str(line).strip().casefold()
-
-        if value.startswith(prefixes):
-            return True
-
-    return False
+    """Use the same unquoted connectors for highlighting and execution."""
+    from brickcore.language import LINKS, tokens
+    start = 0
+    for word in tokens(line, partial=True):
+        if word.key in LINKS:
+            yield line[start:word.start], start
+            start = word.end
+    yield line[start:], start
 
 
 def headlesscommand(args=None):
-
-    global HEADLESS, DIRECTIVEACTIVE, DIRECTIVEFAILED
-
-    command = ' '.join([str(arg) for arg in (args or [])]).strip()
-
+    global HEADLESS
+    command = ' '.join(str(arg) for arg in (args or [])).strip()
     if not command:
-
         try:
             command = sys.stdin.read().strip()
-        except Exception:
+        except (OSError, ValueError):
             command = ''
-
-    if not command:
-
-        result = {
-            'format': 1,
-            'passed': False,
-            'command': '',
-            'results': [],
-            'output': [],
-            'stdout': [],
-            'stderr': ['no directive given'],
-            'cwd': formatlocation(os.getcwd()),
-        }
-        print(json.dumps(result, sort_keys=True, separators=(',', ':')))
-        return 1
-
-    standard = io.StringIO()
-    errors = io.StringIO()
     previous = HEADLESS
     HEADLESS = True
-    DIRECTIVEACTIVE = False
-    DIRECTIVEFAILED = False
-    SCROLL.clear()
-    STYLES.clear()
-
     try:
-
-        with contextlib.redirect_stdout(standard), contextlib.redirect_stderr(errors):
-            results = runchain(command, echo=False)
-
-    except BaseException as e:
-
-        results = [{
-            'ok': False,
-            'code': 'headless_exception',
-            'message': str(e),
-            'items': [],
-            'data': {},
-            'directive': command,
-        }]
-
+        started = time.perf_counter()
+        from brickcore.entry import execute
+        engine = brickengine()
+        setup_ms = round((time.perf_counter() - started) * 1000, 3)
+        return execute(engine, command, setup_ms=setup_ms)
     finally:
         HEADLESS = previous
-
-    screen = [str(line) for line in SCROLL]
-    stdout = standard.getvalue().splitlines()
-    stderr = errors.getvalue().splitlines()
-    failedoutput = outputfailed(stdout) or outputfailed(stderr)
-
-    if failedoutput and results and all(bool(result.get('ok')) for result in results):
-
-        results[-1]['ok'] = False
-        results[-1]['code'] = 'output_error'
-        results[-1]['message'] = 'directive backend reported an error'
-
-    passed = bool(results) and all(bool(result.get('ok')) for result in results) and not stderr and not failedoutput
-    result = {
-        'format': 1,
-        'passed': passed,
-        'command': command,
-        'results': results,
-        'output': screen + stdout,
-        'stdout': stdout,
-        'stderr': stderr,
-        'cwd': formatlocation(os.getcwd()),
-    }
-    print(json.dumps(result, sort_keys=True, separators=(',', ':'), default=str))
-    return 0 if passed else 1
 
 
 def bricksessionevent(request, *, kind=None, status, terminal=True, **fields):
@@ -12167,73 +11694,114 @@ class BrickSession:
         self.output = output
         self.current = None
         self.incoming = queue.Queue(maxsize=16)
-        self.seen = set()
+        self.sequences = {}
 
     def emit(self, kind, identity, status, *, terminal=True, **fields):
-        frame = dict(version=1, kind=kind, id=identity, status=status, terminal=terminal)
+        seq = self.sequences.pop(identity, 0)
+        if not terminal:
+            self.sequences[identity] = seq + 1
+        frame = dict(v=2, seq=seq, kind=kind, id=identity, status=status, terminal=terminal)
         encoded = json.dumps(dict(frame, **fields), ensure_ascii=True, default=str)
         if len(encoded) > 48 * 1024:
-            encoded = json.dumps(dict(frame, truncated=True))
+            encoded = json.dumps(dict(frame, truncated=True, complete=False,
+                                      code='response_too_large'))
         print(encoded, file=self.output, flush=True)
 
     def read(self):
+        def object_fields(pairs):
+            obj = dict(pairs)
+            if len(obj) != len(pairs):
+                raise ValueError('duplicate_field')
+            return obj
+        def invalid_number(value):
+            raise ValueError('invalid_number')
+        queued = set()
         try:
             while line := self.source.readline(self.MAX_LINE + 1):
                 if len(line) > self.MAX_LINE:
                     self.incoming.put(ValueError('input_too_large'))
                     break
                 try:
-                    self.incoming.put(json.loads(line))
-                except (UnicodeError, ValueError):
+                    frame = json.loads(line.decode('utf-8'), object_pairs_hook=object_fields,
+                                       parse_constant=invalid_number)
+                    # Reject lone surrogates and numbers which overflow JSON's finite range.
+                    json.dumps(frame, ensure_ascii=False, allow_nan=False).encode('utf-8')
+                    if isinstance(frame, dict):
+                        frame.setdefault('v', 2)
+                        identity = frame.get('id')
+                        if (isinstance(identity, str) and identity not in queued and
+                                len(queued) < self.MAX_REQUESTS and re.fullmatch(r'[A-Za-z0-9_-]{1,64}', identity)):
+                            queued.add(identity)
+                            if (frame.get('v') == 2 and BRICKENGINE is not None and BRICKENGINE.active):
+                                BRICKENGINE.interrupt(frame)
+                    self.incoming.put(frame)
+                except (UnicodeError, ValueError, RecursionError):
                     self.incoming.put(ValueError('invalid_json'))
         finally:
             self.incoming.put(EOFError())
 
     def dispatch(self, frame):
-        if isinstance(frame, ValueError):
-            self.emit('error', None, str(frame))
-            return True
+        from brickcore.entry import dispatch
         identity = frame.get('id') if isinstance(frame, dict) else None
         if not isinstance(identity, str) or not re.fullmatch(r'[A-Za-z0-9_-]{1,64}', identity):
-            self.emit('error', None, 'invalid_id')
+            code = str(frame) if isinstance(frame, ValueError) else 'invalid_id'
+            self.emit('result', None, 'failed', seq=0, code=code, complete=True, steps=[])
             return True
-        op = frame.get('op')
-        fields = {'id', 'op', 'text'} if op == 'submit' else {'id', 'op'}
-        if set(frame) != fields or op not in ('submit', 'interrupt', 'close'):
-            self.emit('error', identity, 'invalid_request')
+        if type(frame.setdefault('v', 2)) is not int or frame['v'] != 2:
+            self.emit('result', identity, 'failed', seq=0, code='version_mismatch', complete=True, steps=[])
             return True
-        if identity in self.seen:
+        engine = brickengine()
+        engine.ctx.stop = self.stopping
+        pilot = engine.ctx.host and os.environ.get('T1OS_VM_TEST') == '1'
+        if pilot:
+            op = frame.get('op')
+            text = frame.get('text')
+            if ((op == 'submit' and set(frame) == {'v', 'id', 'op', 'text'}
+                    and isinstance(text, str) and goddessinput(text.strip())) or
+                    (op == 'interrupt' and set(frame) == {'v', 'id', 'op'})):
+                return self.assistant(engine, identity, text)
+        running = dispatch(self, engine, frame)
+        # The test assistant uses the process tier to invalidate pending proposals.
+        if pilot and running:
+            try:
+                os.chdir(engine.ctx.cwd)
+            except OSError:
+                cancelgoddess()
+        return running
+
+    def assistant(self, engine, identity, text):
+        if identity in engine.seen:
             self.emit('error', identity, 'duplicate_id')
             return True
-        if len(self.seen) >= self.MAX_REQUESTS:
+        if len(engine.seen) >= self.MAX_REQUESTS:
             self.emit('error', identity, 'session_limit')
             return False
-        self.seen.add(identity)
+        engine.seen.add(identity)
         previous = GODDESSREQUEST
-        if op != 'submit':
+        if text is None:
             cancelgoddess()
             if previous is not None:
                 bricksessionevent(previous, status='cancelled')
-            self.emit('control', identity, 'closed' if op == 'close' else 'interrupted')
-            return op != 'close'
-        text = frame['text']
-        if not isinstance(text, str) or len(text) > 4096 or '\x00' in text:
+            self.emit('control', identity, 'interrupted')
+            return True
+        if len(text) > 4096 or '\x00' in text:
             self.emit('error', identity, 'invalid_text')
+            return True
+        try:
+            os.chdir(engine.ctx.cwd)
+        except OSError:
+            self.emit('error', identity, 'cwd_unavailable')
             return True
         SCROLL.clear()
         STYLES.clear()
         self.current = identity
         try:
-            route, results = submitbrickline(text.splitlines(), text.strip())
+            submitgoddess(text.strip(), echo_line=text.strip())
             if previous is not None and previous is not GODDESSREQUEST and previous['cancel'].is_set():
                 bricksessionevent(previous, status='cancelled')
             if GODDESSAPPROVAL and GODDESSAPPROVAL.get('approved'):
                 GODDESSAPPROVAL['pending']['client_id'] = identity
                 pollgoddess()
-            elif route == 'directive':
-                ok = bool(results) and all(result.get('ok') for result in results)
-                self.emit(route, identity, 'ok' if ok else 'failed', results=results,
-                          output='\n'.join(SCROLL)[:8192], cwd=formatlocation(os.getcwd()))
             elif GODDESSREQUEST is None or GODDESSREQUEST is previous:
                 status = 'ok'
                 if text.strip() == '/approve':
@@ -12242,7 +11810,7 @@ class BrickSession:
                     status = 'session_required'
                 elif previous is not None and not SCROLL:
                     status = 'busy'
-                self.emit(route, identity, status, output='\n'.join(SCROLL)[:8192])
+                self.emit('goddess', identity, status, output='\n'.join(SCROLL)[:8192])
         finally:
             self.current = None
         return True
@@ -12257,14 +11825,14 @@ def bricksessioncommand():
     original = sys.stdin
     sys.stdin = io.StringIO()
     input_closed = False
-    stopping = threading.Event()
+    stopping = session.stopping = threading.Event()
     for signal_number in (signal.SIGTERM, signal.SIGINT):
         signal.signal(signal_number, lambda *_: stopping.set())
     with contextlib.redirect_stdout(sys.stderr):
-        capabilities = ['directive', 'interrupt']
+        capabilities = ['directive', 'cancel']
         if os.environ.get('T1OS_VM_TEST') == '1':
-            capabilities.append('goddess')
-        session.emit('ready', None, 'ok', capabilities=capabilities)
+            capabilities.extend(('goddess', 'interrupt'))
+        session.emit('ready', None, 'ok', capabilities=capabilities, languages=[2])
         try:
             while not stopping.is_set():
                 pollgoddess()
@@ -12283,6 +11851,8 @@ def bricksessioncommand():
                     return 0
         finally:
             sys.stdin = original
+            if BRICKENGINE is not None:
+                BRICKENGINE.shutdown()
             pending = GODDESSREQUEST
             cancelgoddess()
             if pending and pending.get('thread'):
@@ -12291,57 +11861,15 @@ def bricksessioncommand():
 
 
 def directivebounds(text):
-
+    from brickcore.language import Fault, tokens
     try:
-
-        if text is None:
-            return (None, None)
-
-    except Exception:
-        return (None, None)
-
-    try:
-
-        n = len(text)
-        
-        if n <= 0:
-            return (None, None)
-
-        # skip leading spaces
-        i = 0
-        
-        while i < n and text[i] == ' ':
-            i += 1
-
-        if i >= n:
-            return (None, None)
-
-        start = i
-        words = []
-        ends = []
-
-        while i < n:
-
-            wordstart = i
-
-            while i < n and text[i] != ' ':
-                i += 1
-
-            words.append(text[wordstart:i])
-            ends.append(i)
-
-            while i < n and text[i] == ' ':
-                i += 1
-
-        directive, count = matcheddirective(words)
-
-        if directive and count > 0:
-            return (start, ends[count - 1])
-        
-        return (None, None)
-
-    except Exception:
-        return (None, None)
+        words = list(tokens(text, partial=True))
+        spec, count = brickengine().ctx.language.head(words)
+        if spec:
+            return words[0].start, words[count - 1].end
+    except Fault:
+        pass
+    return None, None
 
 
 def directiveinfo(text):
@@ -13010,6 +12538,7 @@ def wildcardarguments(args, want=None, connector='to'):
 
 def bricklsmmutationallowed(path):
 
+    loadbrickservices()
     try:
 
         target = os.path.realpath(os.path.abspath(resolvepath(str(path))))
@@ -13768,40 +13297,6 @@ def timedir(args=None):
     # line below
     guiprint()
 
-
-def help(args=None):
-
-    try:
-        if args:
-            guiprint('> help does not take an argument', colour=ERRORCOLOUR)
-            return 1
-
-        categories = list(DIRECTIVECATEGORIES)
-        guiprint('> available directives', colour=TEXTCOLOUR)
-        for category in categories:
-            records = []
-            for spec in DIRECTIVESPECS:
-                if spec.get('category') != category:
-                    continue
-                aliases = ', '.join(spec.get('aliases', []))
-                records.append([
-                    str(spec.get('name', '')),
-                    aliases,
-                    str(spec.get('description', '')),
-                ])
-            if not records:
-                continue
-            guiprint()
-            guiprint(str(category), colour=TEXTCOLOUR, bold=True)
-            guiprint()
-            showtable(['directive', 'aliases', 'description'], records)
-        guiprint()
-        return 0
-
-    except Exception as e:
-
-        guiprint(f'> error preparing help {e}', colour=ERRORCOLOUR)
-        return 1
 
 def togglehidden(args=None):
 
@@ -14657,14 +14152,6 @@ def tier(args=None):
     guiprint(formatlocation(cwd), colour=TEXTCOLOUR)
 
 
-def backtier(target):
-    if target.lower() != 'back':
-        return None
-    if os.path.isdir(target):
-        return 'child', target
-    return ('previous', PREVTIER) if PREVTIER else ('no_previous', None)
-
-
 GODDESSREQUEST = None
 GODDESSINDICATOR = ''
 GODDESSHISTORY = []
@@ -14677,13 +14164,14 @@ GODDESSAPPROVAL = None
 def goddesstier():
     try:
         current = os.getcwd()
-        outcome, candidate = backtier('back')
-        if candidate is not None:
-            path = followarraylink(os.path.join(current, candidate))
-            if not os.path.isdir(path) or not os.access(path, os.X_OK):
-                outcome, candidate = 'unknown', None
+        # "ct back" is a literal child lookup. History has its own directive.
+        outcome, candidate = 'missing', None
+        path = os.path.join(current, 'back')
+        if os.path.isdir(path):
+            if os.path.islink(path) or not os.access(path, os.X_OK):
+                outcome = 'unknown'
             else:
-                candidate = goddesslocation(path)
+                outcome, candidate = 'child', goddesslocation(path)
         return {'current': goddesslocation(current), 'outcome': outcome, 'candidate': candidate}
     except (OSError, ValueError):
         return {'current': None, 'outcome': 'unknown', 'candidate': None}
@@ -14704,98 +14192,31 @@ def goddesssession():
     return None
 
 
-def bricksegment(segment):
-    try:
-        parts = shlex.split(segment)
-    except ValueError:
-        return False
-    command, count = matcheddirective(parts)
-    if command is None:
-        return False
-    args = parts[count:]
-    if not args:
-        return True
-    spec = directivespec(command)
-    name = spec['name']
-    if all(usage == name for usage in spec['usages']):
-        return False
-    path_syntax = re.compile(r'[/\\*]|\.[\w-]+\??$|^-$')
-    if segment.endswith('?') and not any(path_syntax.search(value) for value in args):
-        return False
-    if command != name:
-        return True
-
-    # A quoted, qualified, or existing path distinguishes shell operands from prose.
-    quoted = re.match(r"^\s*(?:\S+\s+){%d}['\"]" % count, segment)
-    grammar = spec['grammar']
-    words = [value.casefold() for value in args]
-    if grammar.get('source') and quoted:
-        return True
-    if grammar.get('source'):
-        try:
-            if os.path.lexists(resolvepath(' '.join(args))):
-                return True
-        except (OSError, ValueError):
-            pass
-    if words[0] in {'a', 'an', 'about', 'another', 'everything', 'how', 'me', 'my', 'of',
-                    'please', 'some', 'something', 'the', 'this', 'us', 'what', 'why'}:
-        return False
-    if re.search(r'\b(?:about|for me|and (?:then )?(?:explain|show|summari[sz]e|tell))\b', ' '.join(words)):
-        return False
-    if name == 'run' and words[0] in RUNAPPLICATIONALIASES:
-        return True
-    if grammar.get('source') and any(path_syntax.search(value) for value in args):
-        return True
-    if count > 1 or len(args) == 1:
-        return True
-    if name in ('compare', 'copy', 'move', 'rename') and len(args) == 2:
-        return True
-    connector = {'compare': 'with', 'copy': 'to', 'move': 'to', 'rename': 'to', 'search': 'in'}.get(name)
-    if connector in words[1:-1]:
-        split = words.index(connector, 1)
-        operands = [args[split + 1:]] if name == 'search' else [args[:split]]
-        if name == 'compare':
-            operands.append(args[split + 1:])
-        try:
-            return all(os.path.lexists(resolvepath(' '.join(operand))) for operand in operands)
-        except (OSError, ValueError):
-            return False
-    if name == 'read':
-        return parsereadarguments(args) is not None and (
-            words[0] == 'last' or words[-2:] == ['with', 'numbers'] or
-            'from' in words and 'to' in words)
-    terms = grammar.get('terms', ())
-    return words[0] in terms or words[-1] in terms
-
-
-def brickinput(line):
-    segments = [segment for row in line.splitlines() for segment in splitchain(row)]
-    return bool(segments) and all(bricksegment(segment) for segment in segments)
+def goddessinput(text):
+    fields = text.split(maxsplit=1)
+    return text in ('/approve', '/cancel') or bool(fields and fields[0].casefold() == 'goddess')
 
 
 def submitbrickline(lines, echo_line, *, before_directive=None):
-    lines = [line.strip() for line in lines if line.strip()]
-    if lines and lines[0].startswith('!') and os.environ.get('T1OS_VM_TEST') == '1':
-        if before_directive is not None:
-            before_directive()
-        return 'directive', runchain('\n'.join(lines)[1:].strip())
-    if lines and submitgoddess('\n'.join(lines), echo_line=echo_line):
+    from brickcore.entry import gui
+    raw = '\n'.join(lines).strip()
+    if submitgoddess(raw, echo_line=echo_line):
         return 'goddess', []
-    for line in lines:
-        addhistory(line)
     if before_directive is not None:
         before_directive()
-    results = []
-    for index, line in enumerate(lines):
-        results.extend(runchain(line, echo=bool(echo_line) and index == len(lines) - 1))
-    return 'directive', results
+    private = re.search(r'\b(?:set\s+environment|password|token|credential)\b', raw, re.I)
+    if raw and not private and '\n' not in raw:
+        addhistory(raw)
+    if echo_line:
+        guiprint(f'{PROMPT} ' + ('[private directive]' if private else echo_line), colour=TEXTCOLOUR)
+    return 'directive', [gui(brickengine(), raw)]
 
 
 def submitgoddess(line, *, echo_line):
     global GODDESSHISTORY, GODDESSMEMORY, GODDESSSESSION, GODDESSAPPROVAL
-    fields = line.split(maxsplit=1)
-    if not fields or os.environ.get('T1OS_VM_TEST') != '1':
+    if os.environ.get('T1OS_VM_TEST') != '1' or not goddessinput(line):
         return False
+    fields = line.split(maxsplit=1)
     if line in ('/approve', '/cancel'):
         guiprint(f'{PROMPT} {echo_line}', colour=TEXTCOLOUR)
         if line == '/cancel':
@@ -14807,10 +14228,7 @@ def submitgoddess(line, *, echo_line):
             GODDESSAPPROVAL['approved'] = True
         return True
     GODDESSAPPROVAL = None
-    command = fields[0].lower()
-    if command != 'goddess' and brickinput(line):
-        return False
-    question = (fields[1] if len(fields) > 1 else '/help') if command == 'goddess' else line
+    question = fields[1] if len(fields) > 1 else '/help'
     control = question.strip()
     if GODDESSREQUEST is not None and control not in ('', '/exit', '/new', '/help'):
         return True
@@ -14948,17 +14366,6 @@ def goddessreceipt(request, **fields):
         pass
 
 
-def goddesscommand(call):
-    name, args = goddesspilot.directive_call(call)
-    spec = directivespec(name)
-    if spec is None or args and all(usage == spec['name'] for usage in spec['usages']):
-        raise ValueError('Unregistered directive or unexpected arguments')
-    command = shlex.join([*name.split(), *args])
-    if matcheddirective(shlex.split(command)) != (name, len(name.split())):
-        raise ValueError('Arguments match a different Brick directive')
-    return command
-
-
 def goddessactionscope(pending):
     try:
         return (pending['session'] == goddesssession() and pending['cwd'] == os.getcwd() and
@@ -14967,25 +14374,53 @@ def goddessactionscope(pending):
         return False
 
 
+def goddessproposal(call):
+    from pathlib import Path
+    from brickcore.approvals import propose
+    from brickcore.context import Fault
+    try:
+        name, args = goddesspilot.directive_call(call)
+        engine = brickengine()
+        engine.ctx.cwd = Path(os.getcwd())
+        proposal = propose(engine, name, args)
+        if proposal.plan:
+            count = len(proposal.plan.changes)
+            guiprint('> 1 proposed change' if count == 1 else f'> {count} proposed changes')
+            for row in list(proposal.plan.describe())[:8]:
+                guiprint(f"> {row['action']} {row['path']}")
+        return proposal
+    except (Fault, OSError) as error:
+        raise ValueError('Unavailable Brick action') from error
+
+
+def approvebrickproposal(proposal, capture):
+    from brickcore.context import Fault, encode, failure
+    from brickcore.entry import render
+    engine = brickengine()
+    try:
+        reply = proposal.approve(engine)
+    except (Fault, OSError) as error:
+        denial = failure(error)
+        guiprint('> ' + denial.code.replace('_', ' '), colour=ERRORCOLOUR)
+        return {'ok': False, 'code': denial.code}
+    render(sys.modules[__name__], reply)
+    for row in reply['items']:
+        capture.write(encode(row).decode() + '\n')
+    capture.truncated |= not reply['complete']
+    return {'ok': reply['status'] == 'ok', 'code': reply['code']}
+
+
 def executegoddessaction(approval):
-    global GODDESSOUTPUT
-    pending, command = approval['pending'], approval['command']
+    pending = approval['pending']
     if time.monotonic() >= approval['expires'] or not goddessactionscope(pending):
         guiprint('THAT APPROVAL EXPIRED OR BRICK CHANGED CONTEXT. PLEASE ASK ME AGAIN.')
         bricksessionevent(pending, status='stale_approval')
         return
 
-    addhistory(command)
     capture = goddesspilot.ToolCapture()
-    spec = directivespec(approval['call']['directive'])
-    if spec['name'] not in ('architect', 'change master password'):
-        GODDESSOUTPUT = capture
-    try:
-        outcome = rundirective(command, echo=False)
-    finally:
-        GODDESSOUTPUT = None
+    outcome = approvebrickproposal(approval['proposal'], capture)
     output = goddesspilot.plain_text(capture.getvalue()).strip()
-    result = {'call': approval['call'], 'ok': bool(outcome['ok']) and not outputfailed(output.splitlines()),
+    result = {'call': approval['call'], 'ok': bool(outcome['ok']),
               'code': str(outcome['code'])[:80], 'output': output}
     if capture.truncated:
         result['truncated'] = True
@@ -15027,11 +14462,12 @@ def pollgoddess():
             if pending.get('tool_result') is not None or not goddessactionscope(pending):
                 raise ValueError('Brick tool request no longer applies')
             action = reply.get('action')
-            command = goddesscommand(action)
+            proposal = goddessproposal(action)
+            command = proposal.command
         except ValueError:
             reply = {'status': 'invalid_action', 'answer': "I COULDN'T PREPARE THAT BRICK DIRECTIVE."}
         else:
-            GODDESSAPPROVAL = {'call': action, 'command': command, 'pending': pending,
+            GODDESSAPPROVAL = {'call': action, 'command': command, 'pending': pending, 'proposal': proposal,
                                'expires': time.monotonic() + goddesspilot.TOOL_APPROVAL_SECONDS}
             append_notice = ' THIS WILL APPEND TO THE FILE IF IT ALREADY EXISTS.' if action['directive'] == 'write in' else ''
             message = (f'I CAN RUN `{command}`.{append_notice} TYPE /APPROVE TO RUN IT AND LET ME READ ITS OUTPUT, '
@@ -15074,106 +14510,6 @@ def pollgoddess():
     goddessreceipt(pending, status=reply.get('status'), answer=answer, display_answer=display_answer, snapshot=snapshot,
                     citations=reply.get('citations'), metrics=reply.get('metrics'), calculation=reply.get('calculation'),
                     tool_result={key: tool_result[key] for key in ('call', 'ok', 'code')} if tool_result else None)
-
-
-def changetier(args=None):
-
-    global PREVTIER, DRIVENUMBER
-
-    # if no arguments given
-    if not args:
-
-        # print enter tier message
-        guiprint('> enter the tier name after the change tier directive', colour=TEXTCOLOUR)
-        return
-
-    # if arguments are given
-    else:
-
-        # define the target tier
-        target = ' '.join(args)
-
-        try:
-
-            current = os.getcwd()
-
-        except Exception:
-
-            current = None
-
-        back = backtier(target)
-
-        # return to the previous tier unless a real tier named back exists here
-        if back and back[0] != 'child':
-
-            if back[0] == 'no_previous':
-
-                guiprint('> no previous tier', colour=ERRORCOLOUR)
-                return
-
-            target = back[1]
-
-        elif re.match(r'^[0-9]+(?:/|$)', target.replace('\\', '/')):
-
-            number, resolved = parselocation(target)
-
-            if resolved is None:
-
-                if number not in DRIVES:
-                    guiprint(f'> drive {number} is not available', colour=ERRORCOLOUR)
-                else:
-                    guiprint('> location cannot leave the drive root', colour=ERRORCOLOUR)
-
-                return
-
-            target = resolved
-
-        else:
-            target = resolvepath(target)
-
-        try:
-
-            # change to target tier
-            target = followarraylink(target)
-            os.chdir(target)
-
-        # change tier error
-        except FileNotFoundError:
-
-            # tier not found
-            guiprint(f'> {target} not found', colour=ERRORCOLOUR)
-
-            return
-
-        except PermissionError:
-
-            # permission denied
-            guiprint(f'> permission denied', colour=ERRORCOLOUR)
-
-            return
-
-        except OSError as e:
-
-            # other os error
-            guiprint(f'> error changing tier {e}', colour=ERRORCOLOUR)
-
-            return
-
-        try:
-
-            if current:
-                PREVTIER = current
-
-            # get current working tier
-            cwd = os.getcwd()
-            DRIVENUMBER = int(driveforpath(cwd).get('number', 1))
-
-        except OSError as e:
-
-            # error retrieving current tier
-            guiprint(f'> could not retrieve current tier {e}', colour=ERRORCOLOUR)
-
-            return
 
 
 def opentier(args=None):
@@ -17182,6 +16518,8 @@ def configuredtimezone():
 
 def timezoneobject(name):
 
+    import zoneinfo
+
     name = str(name or '').strip().replace('\\', '/')
     if (
         not name or name.startswith('/') or
@@ -17776,15 +17114,15 @@ def run(args):
     # They are graphical front applications, so do not attach them to Brick's
     # pseudo-terminal or execute their protected entrypoints directly.
     if iscatalogueapplication:
-        pid = opsrun(prog, prog_args, name, logpath, user, 'front')
-        if pid is None:
-            guiprint(f'> error running {prog}', colour=ERRORCOLOUR)
-            guiprint()
-            return 1
+        launch = opsrun(prog, prog_args, name, logpath, user, 'front')
+        if not launch['ok']:
+            guiprint(f"> error running {prog} {launch['message']}", colour=ERRORCOLOUR)
+            return launch
+        pid = launch['data']['pid']
         guiprint(f'> running {name}', colour=TEXTCOLOUR)
         guiprint(f'> pid {pid} log {logpath}', colour=TEXTCOLOUR)
         guiprint()
-        return 0
+        return launch
 
     # behind path
     if behind:
@@ -17792,10 +17130,11 @@ def run(args):
         try:
 
             # run via operations server
-            pid = opsrun(prog, prog_args, name, logpath, user, mode)
-
-            if pid is None:
-                raise Exception('operations server failed to run')
+            launch = opsrun(prog, prog_args, name, logpath, user, mode)
+            if not launch['ok']:
+                guiprint(f"> error running {prog} {launch['message']}", colour=ERRORCOLOUR)
+                return launch
+            pid = launch['data']['pid']
 
         except FileNotFoundError:
 
@@ -17834,6 +17173,8 @@ def run(args):
 
             cmdline = str(prog)
 
+        if launch['data'].get('id'):
+            logpath = "read log " + launch['data']['id']
         # add job record
         order = jobadd(cmdline, [int(pid)], 'running', mode, logpath)
 
@@ -17849,7 +17190,8 @@ def run(args):
 
         guiprint()
 
-        return 0
+        launch['data']['order'] = '%' + str(order)
+        return launch
 
     # foreground path
     try:
@@ -18214,6 +17556,20 @@ def singleoperation(args, includecompleted=False):
 
 def readlog(args):
 
+    if HEADLESS and BRICKENGINE is not None and len(args) == 1:
+        from brickcore.jobs import lookup, perform
+        from brickcore.context import Fault
+        try:
+            lookup(BRICKENGINE.ctx, args[0])
+        except Fault:
+            pass
+        else:
+            BRICKENGINE.ctx.begin()
+            outcome = perform(BRICKENGINE.ctx, 'read log', {'target': args[0]}, ())
+            for row in outcome.items:
+                guiprint(row.get('text', '<binary output>'))
+            return {'ok': outcome.status == 'ok', 'code': outcome.code, 'data': outcome.data}
+
     selected = singleoperation(args, includecompleted=True)
 
     if not selected:
@@ -18260,23 +17616,6 @@ def waitfor(args):
     guiprint(f'> waiting for operation {pid}; press ctrl-s to stop', colour=TEXTCOLOUR)
 
     while True:
-
-        if stoppable:
-
-            try:
-
-                for ch in pollchars(timeout_ms=0):
-
-                    if ch == STOPKEY or ch == '<STOP>':
-
-                        if f:
-                            f.close()
-
-                        guiprint('> stopped following log', colour=TEXTCOLOUR)
-                        return 0
-
-            except Exception:
-                pass
 
         try:
 
@@ -18965,6 +18304,7 @@ def netstatus(args=None):
     try:
 
         # open a netlink socket
+        from pyroute2 import IPRoute
         ip = IPRoute()
 
     except Exception as e:
@@ -19839,9 +19179,19 @@ def manifest(path):
     return entries
 
 
-def compare(args):
+def compare(args, *, details=False):
+
+    def outcome(code, **data):
+        # The original handler and format 1 use a nonzero exit for differences.
+        if not details:
+            return int(code != 'equal')
+        return {'ok': code == 'equal', 'code': code, 'data': data}
 
     connected = catalogueconnector('compare', args, 'with')
+    if not connected and len(args) == 3 and args[1].casefold() == 'with':
+        connected = args[0], args[2]
+    if not connected and len(args) == 2:
+        connected = tuple(args)
 
     if not connected:
         connected = positionalpair(args, want='path')
@@ -19861,7 +19211,7 @@ def compare(args):
     if not os.path.exists(left) or not os.path.exists(right):
 
         guiprint('> both comparison paths must exist', colour=ERRORCOLOUR)
-        return 1
+        return outcome('not_found', path=left if not os.path.exists(left) else right)
 
     if os.path.isdir(left) != os.path.isdir(right):
 
@@ -19876,12 +19226,12 @@ def compare(args):
         if lefthash is not None and lefthash == righthash:
 
             guiprint('> files are identical', colour=TEXTCOLOUR)
-            return 0
+            return outcome('equal', equal=True)
 
         guiprint('> files are different', colour=TEXTCOLOUR)
 
         if not textfile(left) or not textfile(right):
-            return 1
+            return outcome('different', equal=False)
 
         try:
 
@@ -19903,7 +19253,9 @@ def compare(args):
 
             guiprint(f'> error comparing files {e}', colour=ERRORCOLOUR)
 
-        return 1
+            return outcome('io_error')
+
+        return outcome('different', equal=False, complete=len(differences) <= 500)
 
     leftmanifest = manifest(left)
     rightmanifest = manifest(right)
@@ -19927,7 +19279,7 @@ def compare(args):
     if not rows:
 
         guiprint('> tiers are identical', colour=TEXTCOLOUR)
-        return 0
+        return outcome('equal', equal=True)
 
     showtable(['state', 'path'], rows[:500])
 
@@ -19935,7 +19287,7 @@ def compare(args):
         guiprint(f'> stopped after 500 differences; {len(rows) - 500} remain', colour=TEXTCOLOUR)
 
     guiprint(f'> {len(rows)} tier differences', colour=TEXTCOLOUR)
-    return 1
+    return outcome('different', equal=False, count=len(rows), complete=len(rows) <= 500)
 
 
 def replace(args):
@@ -20132,19 +19484,15 @@ def syntaxpaths(path):
 
     found = []
 
-    try:
+    def fail(error):
+        raise error
 
-        for root, dirs, files in os.walk(path):
-
-            dirs[:] = sorted([name for name in dirs if SHOWHIDDEN or not name.startswith('.')], key=str.casefold)
-
-            for name in sorted(files, key=str.casefold):
-
-                if name.lower().endswith('.py') and (SHOWHIDDEN or not name.startswith('.')):
-                    found.append(os.path.join(root, name))
-
-    except Exception:
-        return []
+    for root, dirs, files in os.walk(path, onerror=fail):
+        dirs[:] = sorted((name for name in dirs if SHOWHIDDEN or not name.startswith('.')), key=str.casefold)
+        for name in sorted(files, key=str.casefold):
+            if name.lower().endswith('.py') and (SHOWHIDDEN or not name.startswith('.')):
+                found.append(os.path.join(root, name))
+    return found
 
 
 def directivespec(name):
@@ -20159,8 +19507,6 @@ def directivespec(name):
             return spec
 
     return None
-
-    return found
 
 
 def checksyntax(args):
@@ -20183,7 +19529,11 @@ def checksyntax(args):
         guiprint(f'> {path} not found', colour=ERRORCOLOUR)
         return 1
 
-    paths = syntaxpaths(target)
+    try:
+        paths = syntaxpaths(target)
+    except OSError as error:
+        guiprint(f'> could not inspect tier {error}', colour=ERRORCOLOUR)
+        return 1
 
     if not paths:
 
@@ -20482,6 +19832,7 @@ def test(args):
 def pythoncall(operation, arguments=None, timeout=10.0, quiet=False,
                descriptor=None):
 
+    from python.python import PythonManagerError, request as pythonrequest
     try:
 
         result = pythonrequest(
@@ -21048,7 +20399,7 @@ DIRECTIVECATEGORIES = [
 
 DIRECTIVESPECS = [
     makespec('tier', ['t'], 'display the current tier', ['tier'], tier, category='tiers'),
-    makespec('change tier', ['ct'], 'change to another tier', ['change tier <tier>', 'change tier back'], changetier, grammar=makegrammar('dir', terms=['back'], completion='path', highlight_type='dir', highlight='single'), category='tiers'),
+    makespec('change tier', ['ct'], 'change to another tier', ['change tier <tier>'], None, grammar=makegrammar('dir', completion='path', highlight_type='dir', highlight='single'), category='tiers'),
     makespec('open tier', ['ot'], 'open one tier', ['open tier <tier>'], opentier, grammar=makegrammar('dir', completion='path', highlight_type='dir', highlight='single'), category='tiers'),
     makespec('open tiers', ['ots'], 'open tiers recursively', ['open tiers <tier>', 'open tiers <tier> up to <count> levels'], opentiers, grammar=makegrammar('dir', terms=['up to levels'], completion='path', highlight_type='dir', highlight='single'), category='tiers'),
     makespec('expose tier', ['et'], 'open one tier including hidden items', ['expose tier <tier>'], exposetier, grammar=makegrammar('dir', completion='path', highlight_type='dir', highlight='single'), category='tiers'),
@@ -21147,29 +20498,12 @@ DIRECTIVESPECS = [
     makespec('clear history', ['ch'], 'erase persisted brick history', ['clear history'], clearhistory, True, category='system'),
     makespec('clear', ['cl'], 'clear output', ['clear'], cleardir, category='system'),
     makespec('version', ['v'], 'show the t1os version', ['version'], version, category='system'),
-    makespec('help', [], 'show all directives', ['help'], help, category='system'),
+    makespec('help', [], 'show all directives', ['help', 'help directive'], None, category='system'),
     makespec('log out', [], 'log out of t1os', ['log out'], logout, headless=False, category='system'),
     makespec('shut down', [], 'shut down the terminal', ['shut down'], shutdown, headless=False, category='system'),
     makespec('restart', [], 'restart the terminal', ['restart'], restart, headless=False, category='system'),
     makespec('exit', [], 'exit brick', ['exit'], exitdir, headless=False, category='system'),
 ]
-
-DIRECTIVES = {}
-RESTRICTED = set()
-
-for spec in DIRECTIVESPECS:
-
-    names = [spec['name']] + list(spec['aliases'])
-    handler = spec['handler']
-
-    for name in names:
-
-        DIRECTIVES[name] = handler
-
-        if spec.get('restricted'):
-            RESTRICTED.add(name)
-
-
 
 # graphics diagnostic
 def graphicsdiagnostic():
@@ -21678,7 +21012,7 @@ def viewdiagnosticcommand():
             raise RuntimeError('image viewer CPU fallback did not blit the decoded surface')
 
         result['checks']['cpu_blit'] = True
-        result['checks']['directive'] = DIRECTIVES.get('view') is view
+        result['checks']['directive'] = directivespec('view')['handler'] is view
         result['passed'] = bool(result['checks']['directive'])
 
     except Exception as error:
@@ -21729,7 +21063,7 @@ def diagnosticparsing():
             if not isinstance(spec.get('grammar'), dict):
                 raise RuntimeError(f"directive grammar missing for {spec.get('name', '')}")
 
-        if len(names) != len(set(names)) or set(names) != set(DIRECTIVES):
+        if len(names) != len(set(names)) or not set(names).issubset(brickengine().ctx.language.by_name):
             raise RuntimeError('directive catalogue and dispatch differ')
 
         pythonspecs = [
@@ -21807,31 +21141,11 @@ def diagnosticparsing():
         if set(categories) != set(DIRECTIVECATEGORIES):
             raise RuntimeError('directive categories and catalogue differ')
 
-        SCROLL.clear()
-        STYLES.clear()
-        help()
-        helplines = [str(line).strip() for line in SCROLL]
-
-        for category in DIRECTIVECATEGORIES:
-
-            if str(category) not in helplines:
-                raise RuntimeError(f'help category missing for {category}')
-
-        SCROLL.clear()
-        STYLES.clear()
-        categoryresult = rundirective('help inspection', echo=False)
-        categorytext = '\n'.join(str(line) for line in SCROLL)
-        if categoryresult.get('ok') or 'help does not take an argument' not in categorytext:
-            raise RuntimeError('help accepted a category argument')
-
-        INPUTBUF = 'help oper'
-        CURSORPOS = len(INPUTBUF)
-        completeonce()
-
-        if INPUTBUF != 'help oper':
-            raise RuntimeError('help argument completion remains active')
-
-        result['checks']['help_single_form'] = True
+        from brickcore.language import tokens
+        language = brickengine().ctx.language
+        if language.parse('help read')[0].name != 'help' or 'help read' not in language.complete('help rea'):
+            raise RuntimeError('directive help or topic completion failed')
+        result['checks']['directive_help'] = True
 
         expected = {
             'rename': ('file', 'to'),
@@ -21865,23 +21179,17 @@ def diagnosticparsing():
                 raise RuntimeError(f"connector is not optional in help for {spec.get('name', '')}")
 
         result['checks']['catalogue_grammar'] = True
-        matched, count = matcheddirective(
-            shlex.split('install python module example version 1.0')
-        )
+        matched, count = language.head(list(tokens('install python module example version 1.0')))
 
         if (
-            matched != 'install python module'
+            matched.name != 'install python module'
             or count != 3
             or directivebounds('  install python module example') != (2, 23)
         ):
             raise RuntimeError('longest plain-English directive matching failed')
 
         result['checks']['long_directives'] = True
-        INPUTBUF = 'read some file with n'
-        CURSORPOS = len(INPUTBUF)
-        completeonce()
-
-        if not INPUTBUF.endswith('with numbers'):
+        if 'with numbers' not in language.complete('read "some file" '):
             raise RuntimeError('catalogue keyword completion failed')
 
         INPUTBUF = ''
@@ -21931,7 +21239,7 @@ def diagnosticparsing():
         )
         versionactual = diagnosticjson(versionresult.stdout)
 
-        if versionresult.returncode != 0 or not versionactual.get('passed') or OSVERSION not in '\n'.join(versionactual.get('output', [])):
+        if versionresult.returncode != 0 or not versionactual.get('passed') or versionactual.get('items') != [{'version': OSVERSION}]:
             raise RuntimeError('headless version execution failed')
 
         result['checks']['headless_success'] = True
@@ -21944,7 +21252,7 @@ def diagnosticparsing():
         )
         failactual = diagnosticjson(failresult.stdout)
 
-        if failresult.returncode == 0 or failactual.get('passed') or failactual.get('results', [{}])[0].get('code') != 'unknown':
+        if failresult.returncode == 0 or failactual.get('passed') or failactual.get('code') != 'unknown_directive':
             raise RuntimeError('headless failure result was not structured')
 
         result['checks']['headless_failure'] = True
@@ -21957,7 +21265,7 @@ def diagnosticparsing():
         )
         guardactual = diagnosticjson(guardresult.stdout)
 
-        if guardresult.returncode == 0 or guardactual.get('results', [{}])[0].get('code') != 'graphical_only':
+        if guardresult.returncode == 0 or guardactual.get('code') != 'graphical_only':
             raise RuntimeError('headless graphical directive guard failed')
 
         result['checks']['graphical_guard'] = True
@@ -22335,11 +21643,11 @@ def diagnosticdogfood():
 
         shutil.copy2(first, second)
         command = (
-            'show details awkward to in file.txt; '
-            'compare awkward to in file.txt with awkward with twin.txt; '
-            'replace old phrase with new phrase in awkward to in file.txt; '
-            'search exact new phrase in .; '
-            'copy awkward *.txt to copied tier'
+            'show details "awkward to in file.txt"; '
+            'compare "awkward to in file.txt" with "awkward with twin.txt"; '
+            'replace "old phrase" with "new phrase" in "awkward to in file.txt"; '
+            'search exact "new phrase" in .; '
+            'copy *.txt to "copied tier"'
         )
         process = subprocess.run(
             [sys.executable, BRICKPATH, 'execute', command],
@@ -22351,12 +21659,10 @@ def diagnosticdogfood():
         )
         actual = diagnosticjson(process.stdout)
 
-        if process.returncode != 0 or not actual.get('passed') or len(actual.get('results', [])) != 5:
-            detail = {
-                'stderr': actual.get('stderr') or process.stderr.strip(),
-                'results': actual.get('results'),
-                'output': actual.get('output'),
-            }
+        expected = ['details', 'equal', 'committed', 'searched', 'committed']
+        if (process.returncode != 0 or not actual.get('passed')
+                or [step['code'] for step in actual.get('steps', [])] != expected):
+            detail = {'stderr': process.stderr.strip(), 'code': actual.get('code'), 'steps': actual.get('steps')}
             raise RuntimeError(f"headless dogfood workflow failed {detail}")
 
         with open(first, encoding='utf-8') as stream:
@@ -22384,6 +21690,8 @@ def diagnosticdogfood():
 
 
 def diagnosticnetwork():
+    def succeeds(text):
+        return brickengine().run(text)['status'] == 'ok'
 
     global BRICKNETWORKDIR, BRICKNETWORKFILE, BRICKDNSFILE
     global BRICKNETWORKSTATE, BRICKFIREWALLSTATE, BRICKWIRELESSSTATE
@@ -22445,52 +21753,54 @@ def diagnosticnetwork():
 
         SCROLL.clear()
         STYLES.clear()
-        if not rundirective('nd', echo=False).get('ok'):
+        response = brickengine().run('nd')
+        if response['status'] != 'ok':
             raise RuntimeError('network details alias failed')
-        if 'diagnostic network' not in '\n'.join(str(line) for line in SCROLL):
+        if 'diagnostic network' not in {row['name'] for row in response['items']}:
             raise RuntimeError('network details omitted the active connection')
         result['checks']['details'] = True
 
-        if not rundirective('lni', echo=False).get('ok'):
+        if not succeeds('lni'):
             raise RuntimeError('network interface list failed')
         result['checks']['interfaces'] = True
 
-        if not rundirective('uni wlan0', echo=False).get('ok') or networkreadconfig().get('interface') != 'wlan0':
+        if not succeeds('uni wlan0') or networkreadconfig().get('interface') != 'wlan0':
             raise RuntimeError('preferred network interface did not persist')
         result['checks']['interface_selection'] = True
 
-        if not rundirective('sds 1.1.1.1 8.8.8.8', echo=False).get('ok'):
+        if not succeeds('sds 1.1.1.1 8.8.8.8'):
             raise RuntimeError('manual DNS directive failed')
         if networkdnsservers() != ['1.1.1.1', '8.8.8.8'] or networkreadconfig().get('dns') != 'manual':
             raise RuntimeError('manual DNS settings did not persist')
-        if not rundirective('dns', echo=False).get('ok'):
+        if not succeeds('dns'):
             raise RuntimeError('dns status alias failed')
         result['checks']['dns'] = True
 
-        if not rundirective('sna 192.0.2.10 24 192.0.2.1', echo=False).get('ok'):
+        if not succeeds('sna 192.0.2.10 24 192.0.2.1'):
             raise RuntimeError('manual address directive failed')
         addressconfig = networkreadconfig()
         if addressconfig.get('dhcp') != 'false' or addressconfig.get('address') != '192.0.2.10':
             raise RuntimeError('manual address did not persist')
         if not os.path.isfile(os.path.join(settings, 'wlan0.txt')):
             raise RuntimeError('selected interface configuration was not updated')
-        if rundirective('sda', echo=False).get('ok'):
+        if succeeds('sda'):
             raise RuntimeError('automatic DNS was allowed with a manual address')
-        if not rundirective('sna automatic', echo=False).get('ok') or not rundirective('sda', echo=False).get('ok'):
+        if not succeeds('sna automatic') or not succeeds('sda'):
             raise RuntimeError('automatic address and DNS directives failed')
         result['checks']['addressing'] = True
 
-        if not rundirective('sfw open', echo=False).get('ok') or networkreadconfig().get('firewall') != 'open':
+        if not succeeds('sfw open') or networkreadconfig().get('firewall') != 'open':
             raise RuntimeError('firewall profile did not persist')
-        if not rundirective('fws', echo=False).get('ok'):
+        if not succeeds('fws'):
             raise RuntimeError('firewall status alias failed')
         result['checks']['firewall'] = True
 
-        if not rundirective('sw', echo=False).get('ok') or not os.path.isfile(BRICKWIRELESSREQUEST):
+        if not succeeds('sw') or not os.path.isfile(BRICKWIRELESSREQUEST):
             raise RuntimeError('wi-fi scan request failed')
-        if not rundirective('lwn', echo=False).get('ok'):
+        response = brickengine().run('lwn')
+        if response['status'] != 'ok':
             raise RuntimeError('wi-fi list alias failed')
-        if 'nearby network' not in '\n'.join(str(line) for line in SCROLL):
+        if 'nearby network' not in {row['name'] for row in response['items']}:
             raise RuntimeError('wi-fi list omitted scan results')
         result['checks']['wifi'] = True
 
@@ -22660,7 +21970,7 @@ def focuseddirectivediagnosticcommand(suite):
 
 def directivediagnosticcommand():
 
-    global SCROLLOFF, HSCROLL, INPUTBUF, CURSORPOS, MULTILINES, PREVTIER
+    global SCROLLOFF, HSCROLL, INPUTBUF, CURSORPOS, MULTILINES
 
     result = {
         'passed': False,
@@ -22893,12 +22203,8 @@ def directivediagnosticcommand():
 
         STYLES.clear()
 
-        help()
-
-        helptext = '\n'.join(str(line) for line in SCROLL)
-
-        if 'open tiers' not in helptext or 'expose tiers' not in helptext:
-
+        language = brickengine().ctx.language
+        if not {'open tiers', 'expose tiers'}.issubset(language.by_name):
             raise RuntimeError('recursive tier directives are missing from help')
 
         result['checks']['recursive_tier_help'] = True
@@ -22909,14 +22215,13 @@ def directivediagnosticcommand():
         for spec in DIRECTIVESPECS:
             names.extend([spec.get('name', '')] + list(spec.get('aliases', [])))
 
-        if len(names) != len(set(names)) or set(names) != set(DIRECTIVES):
+        if len(names) != len(set(names)) or not set(names).issubset(brickengine().ctx.language.by_name):
             raise RuntimeError('directive catalogue and dispatch table differ')
 
         SCROLL.clear()
         STYLES.clear()
-        catalogue = rundirective('help', echo=False)
-
-        if not catalogue.get('ok') or 'compare two files or tiers' not in '\n'.join(str(line) for line in SCROLL):
+        catalogue = brickengine().run('help compare')
+        if catalogue['status'] != 'ok' or catalogue['items'][0]['name'] != 'compare':
             raise RuntimeError('directive catalogue help failed')
 
         INPUTBUF = 'show det'
@@ -22999,15 +22304,19 @@ def directivediagnosticcommand():
         # verify previous-tier navigation and bounded recursive display
         os.makedirs('navigation one', exist_ok=False)
         os.makedirs('navigation two', exist_ok=False)
-        PREVTIER = None
-        changetier([os.path.join(root, 'navigation one')])
-        changetier([os.path.join(root, 'navigation two')])
-        changetier(['back'])
+        from pathlib import Path
+        engine = brickengine()
+        engine.ctx.cwd = Path(root)
+        navigation = engine.run('change tier "navigation one" then change tier "../navigation two" '
+                                'then return to previous tier')
+        if navigation['status'] != 'ok' or str(engine.ctx.cwd) != os.path.join(root, 'navigation one'):
+            raise RuntimeError('return to previous tier failed')
+        missing = engine.run('ct back')
+        if missing['code'] != 'not_found' or str(engine.ctx.cwd) != os.path.join(root, 'navigation one'):
+            raise RuntimeError('ct back must only select a literal tier')
+        engine.ctx.cwd = engine.ctx.cwd.parent
+        engine.ctx.previous = None
 
-        if os.path.abspath(os.getcwd()) != os.path.abspath(os.path.join(root, 'navigation one')):
-            raise RuntimeError('change tier back did not return to the previous tier')
-
-        os.chdir(root)
         os.makedirs(os.path.join('recursive tier', 'child', 'deep'), exist_ok=False)
 
         with open(os.path.join('recursive tier', 'child', 'deep', 'hidden by depth.txt'), 'w') as stream:
@@ -23197,17 +22506,12 @@ def directivediagnosticcommand():
         # verify structured outcomes distinguish success and unknown directives
         SCROLL.clear()
         STYLES.clear()
-        success = rundirective('version', echo=False)
-        failure = rundirective('directive that does not exist', echo=False)
-        chained = runchain('version; tier', echo=False)
-
-        if (
-            not success.get('ok')
-            or failure.get('ok')
-            or len(chained) != 2
-            or not all(item.get('ok') for item in chained)
-            or not LASTDIRECTIVERESULT.get('ok')
-        ):
+        engine = brickengine()
+        success = engine.run('version')
+        failure = engine.run('directive that does not exist')
+        chained = engine.run('version; tier')
+        if (success['status'] != 'ok' or failure['status'] != 'failed'
+                or [s['status'] for s in chained['steps']] != ['ok', 'ok']):
             raise RuntimeError('structured directive outcomes failed')
 
         result['checks']['directive_outcomes'] = True
@@ -23374,7 +22678,7 @@ def main(startupfile=None, initialdirective=None):
         # with one directive represented as separate process arguments.  Brick
         # still performs its ordinary parser, path and permission checks.
         if initialdirective:
-            rundirective(str(initialdirective), echo=True)
+            submitbrickline([initialdirective], initialdirective)
 
         # Array opens selected Python source in Brick's already-confined
         # interactive console.  The mutable source remains an argument to this
@@ -23482,6 +22786,9 @@ def main(startupfile=None, initialdirective=None):
             cancelgoddess()
             goddess_thread.join(timeout=0.25)
 
+        if BRICKENGINE is not None:
+            BRICKENGINE.shutdown()
+
         # end active interactive software before releasing the window
         consoleclose()
 
@@ -23495,6 +22802,7 @@ def main(startupfile=None, initialdirective=None):
 # execute main
 if __name__ == '__main__':
 
+    BRICKIMPORTMS = round((time.perf_counter()-BRICKIMPORTSTART)*1000, 3)
     if len(sys.argv) > 1 and str(sys.argv[1]).strip().lower() == "execute":
 
         sys.exit(headlesscommand(sys.argv[2:]))
@@ -23523,7 +22831,11 @@ if __name__ == '__main__':
 
     if len(sys.argv) >= 3 and str(sys.argv[1]).strip().lower() == "--directive":
 
-        main(initialdirective=shlex.join(str(value) for value in sys.argv[2:]))
+        from brickcore.approvals import quote
+        initial = sys.argv[2]
+        if len(sys.argv) > 3:
+            initial += ' ' + ' '.join(quote(value) for value in sys.argv[3:])
+        main(initialdirective=initial)
 
     else:
 

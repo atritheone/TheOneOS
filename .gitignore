@@ -71,6 +71,9 @@ desktop.ini
 
 # Compiled and packaged dependencies
 *.exe
+# The per-user Lintel installer is a downloadable part of the repository.
+!/software/lintel/LintelSetup.exe
+!/flash/T1OS Logo.ico
 *.so
 *.a
 *.o

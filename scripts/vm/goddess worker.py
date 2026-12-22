@@ -561,9 +561,8 @@ class Worker:
             prompt += ('\n\nBRICK VERIFIED SUMMARY (paths are shown separately). '
                        'Repeat only the summary verbatim.\n' + summary)
         elif asks_about_back:
-            prompt += ('\n\nExplain only the supplied ct back behavior. Start by stating what happens '
-                       'when a real tier named BACK exists. Then state what happens when that tier is absent '
-                       'and a previous tier exists, and give the exact error when neither exists.')
+            prompt += ('\n\nCT BACK selects a literal child tier named back. If it is missing, '
+                       'the result is not_found. RETURN TO PREVIOUS TIER navigates to the prior tier.')
         reasoning_route = None
         if not uses_reference and self.args.mode == 'optimized':
             if request.get('thinking'):

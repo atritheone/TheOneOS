@@ -1,0 +1,241 @@
+{
+  "sources": "89bb7d58d05470fa1e34d7182648061ad410a794e5055cac8aef24510a4926c9",
+  "scripted": [
+    [
+      {
+        "kind": "result",
+        "status": "denied"
+      }
+    ],
+    [
+      {
+        "kind": "goddess",
+        "status": "session_required"
+      }
+    ],
+    [
+      {
+        "kind": "result",
+        "status": "ok"
+      }
+    ],
+    [
+      {
+        "kind": "result",
+        "status": "failed"
+      }
+    ],
+    [
+      {
+        "kind": "result",
+        "status": "ok"
+      }
+    ],
+    [
+      {
+        "kind": "result",
+        "status": "denied"
+      }
+    ],
+    [
+      {
+        "kind": "result",
+        "status": "ok"
+      }
+    ],
+    [
+      {
+        "kind": "goddess",
+        "status": "ok"
+      }
+    ],
+    [
+      {
+        "kind": "result",
+        "status": "failed"
+      }
+    ],
+    [
+      {
+        "kind": "result",
+        "status": "ok"
+      }
+    ],
+    [
+      {
+        "kind": "result",
+        "status": "ok"
+      }
+    ],
+    [
+      {
+        "kind": "goddess",
+        "status": "ok"
+      }
+    ],
+    [
+      {
+        "kind": "result",
+        "status": "ok"
+      }
+    ],
+    [
+      {
+        "kind": "result",
+        "status": "ok"
+      }
+    ],
+    [
+      {
+        "kind": "goddess",
+        "status": "ok"
+      }
+    ],
+    [
+      {
+        "kind": "goddess",
+        "status": "ok"
+      }
+    ],
+    [
+      {
+        "kind": "goddess",
+        "status": "ok"
+      }
+    ],
+    [
+      {
+        "kind": "result",
+        "status": "ok"
+      }
+    ],
+    [
+      {
+        "kind": "goddess",
+        "status": "ok"
+      }
+    ],
+    [
+      {
+        "kind": "goddess",
+        "status": "ok"
+      }
+    ],
+    [
+      {
+        "kind": "goddess",
+        "status": "ok"
+      }
+    ],
+    [
+      {
+        "kind": "proposal",
+        "status": "brick_action"
+      }
+    ],
+    [
+      {
+        "kind": "tool_result",
+        "status": "ok",
+        "tool_ok": true
+      },
+      {
+        "kind": "goddess",
+        "status": "ok",
+        "tool_ok": true
+      }
+    ],
+    [
+      {
+        "kind": "goddess",
+        "status": "no_approval"
+      }
+    ],
+    [
+      {
+        "kind": "proposal",
+        "status": "brick_action"
+      }
+    ],
+    [
+      {
+        "kind": "goddess",
+        "status": "ok"
+      }
+    ],
+    [
+      {
+        "kind": "goddess",
+        "status": "cancelled"
+      },
+      {
+        "kind": "control",
+        "status": "interrupted"
+      }
+    ],
+    [
+      {
+        "kind": "result",
+        "status": "ok"
+      }
+    ],
+    [
+      {
+        "kind": "goddess",
+        "status": "stale"
+      }
+    ],
+    [
+      {
+        "kind": "result",
+        "status": "ok"
+      }
+    ],
+    [
+      {
+        "kind": "proposal",
+        "status": "brick_action"
+      }
+    ],
+    [
+      {
+        "kind": "goddess",
+        "status": "stale_approval"
+      }
+    ],
+    [
+      {
+        "kind": "proposal",
+        "status": "brick_action"
+      }
+    ],
+    [
+      {
+        "kind": "tool_result",
+        "status": "ok",
+        "tool_ok": true
+      },
+      {
+        "kind": "goddess",
+        "status": "error",
+        "tool_ok": true
+      }
+    ],
+    [
+      {
+        "kind": "result",
+        "status": "ok"
+      }
+    ]
+  ],
+  "before": {
+    "FieldNotes": false,
+    "CancelledNotes": false,
+    "marker": false
+  },
+  "after": {
+    "FieldNotes": true,
+    "CancelledNotes": false,
+    "marker": false
+  }
+}

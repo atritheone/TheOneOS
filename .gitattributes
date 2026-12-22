@@ -30,3 +30,13 @@
 *.ttf binary
 *.woff binary
 *.woff2 binary
+
+# Release checks compare text from Windows and Linux checkouts.
+docs/brick/**/*.jsonl text eol=lf
+docs/brick/**/*.html text eol=lf
+software/lintel/**/*.cs text eol=lf
+software/lintel/**/*.manifest text eol=lf
+software/lintel/**/*.txt text eol=lf
+software/lintel/**/*.cmd text eol=crlf
+software/lintel/*.sha256 text eol=lf
+software/lintel/LintelSetup.exe binary

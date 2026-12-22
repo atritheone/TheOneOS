@@ -1,0 +1,16 @@
+{
+  "source": "Serial output from the disposable guest reset during publication",
+  "kernel": "7.1.5-t1os-virtualbox",
+  "previous_log_sha256": "c97b3d635ddde0956841720d105a390c9d9b567283931f6162459e4a7e3f031c",
+  "same_guest_retry": true,
+  "first_restart": [
+    "[    1.817862] Run /init as init process",
+    "[    1.827801] Kernel panic - not syncing: Attempted to kill init! exitcode=0x0000000b"
+  ],
+  "second_restart": [
+    "[    1.972597] Run /init as init process",
+    "I AM AWAKE, AND MY PYTHON RUNTIME IS READY.",
+    "I HAVE FINISHED STARTING THE DESKTOP."
+  ],
+  "recovery_result_sha256": "39cea1e28b5b87d3c92c338b396651d0725b8259abe4ead4032e7d04c47f7e7e"
+}

@@ -231,6 +231,7 @@ READYPENDING = {}
 READYPENDINGTTL = 30.0
 COMPLETEDKEEP = 50
 TELEMETRYLOCK = threading.Lock()
+SAMPLELOCK = threading.Lock()
 TELEMETRY = {'sampled': 0.0, 'sample_ms': 0, 'system': {}, 'processes': {}}
 TELEMETRYPREVIOUS = {}
 SYSTEMPREVIOUS = None
@@ -334,6 +335,7 @@ ACTIONDOMAINS = {
     'VM_TEST_LAUNCH': frozenset(('virtualbox',)),
     'VM_TEST_CLOSE': frozenset(('virtualbox',)),
     'VM_TEST_STATUS': frozenset(('virtualbox',)),
+    'BRICK_JOB': frozenset(('brick',)),
     'LAUNCH_CATALOGUE': frozenset(('expanse', 'desktop', 'brick')),
     'CATALOGUE_LIST': frozenset(('brick',)),
     'SESSION_LOGOUT': frozenset(('expanse', 'brick')),
@@ -749,6 +751,15 @@ def systemcounters():
 
 
 def sampletelemetry(force=False):
+
+    # The periodic sampler and explicit resource requests share the same
+    # previous counters. Check freshness inside the lock so concurrent
+    # readers share a completed snapshot instead of repeating the scan.
+    with SAMPLELOCK:
+        return collecttelemetry(force)
+
+
+def collecttelemetry(force=False):
 
     global TELEMETRY, TELEMETRYPREVIOUS, SYSTEMPREVIOUS, TELEMETRYPREVIOUSTIME
 
@@ -1818,9 +1829,24 @@ def vmtestbrickresult(stdout):
             result = json.loads(line.strip())
         except (json.JSONDecodeError, TypeError):
             continue
-        if isinstance(result, dict) and result.get('format') == 1:
+        if isinstance(result, dict) and result.get('format') == 2:
             return result
     return None
+
+
+# One supervisor per Operations process. Only the authenticated request
+# dispatcher and the two broker-owned VM launch paths can reach this object.
+_BRICKJOBS = None
+_BRICKJOBLOCK = threading.Lock()
+
+
+def brickjobs():
+    global _BRICKJOBS
+    with _BRICKJOBLOCK:
+        if _BRICKJOBS is None:
+            from brickcore.broker import Supervisor
+            _BRICKJOBS = Supervisor(sys.modules[__name__])
+        return _BRICKJOBS
 
 
 def handlevmtestbrickexecute(request):
@@ -1860,6 +1886,7 @@ def handlevmtestbrickexecute(request):
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
         )
+        brickjobs().bind(process)
         try:
             out, err = process.communicate(timeout=timeout)
             timedout = False
@@ -1894,6 +1921,9 @@ def handlevmtestbrickexecute(request):
     except Exception as error:
         print(f'> operations server VM test Brick error {error}', file=sys.stderr)
         return {'status': 'error', 'message': 'VM test Brick execution failed'}
+    finally:
+        if process is not None and _BRICKJOBS is not None:
+            _BRICKJOBS.release(process)
 
 
 def closevmbricksession(token):
@@ -1901,6 +1931,8 @@ def closevmbricksession(token):
     if session is None:
         return
     process = session['process']
+    if _BRICKJOBS is not None:
+        _BRICKJOBS.release(process)
     session['timer'].cancel()
     if process.poll() is None:
         process.terminate()
@@ -1950,6 +1982,7 @@ def handlevmtestbricksession(request):
                     preexec_fn=dropsandboxidentity, start_new_session=True, cwd='/', env=vmtestenvironment(),
                     stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, bufsize=0,
                 )
+                brickjobs().bind(process)
                 for stream in (process.stdin, process.stdout, process.stderr):
                     os.set_blocking(stream.fileno(), False)
                 token = os.urandom(16).hex()
@@ -1968,6 +2001,7 @@ def handlevmtestbricksession(request):
             if control == 'close' and 'frame' not in request:
                 closevmbricksession(token)
                 return {'status': 'ok', 'passed': True}
+            pipe_started = time.monotonic()
             if control == 'send' and isinstance(request.get('frame'), dict):
                 message = json.dumps(request['frame'], ensure_ascii=False).encode('utf-8') + b'\n'
                 if len(message) > 16 * 1024:
@@ -1982,9 +2016,25 @@ def handlevmtestbricksession(request):
                 raise ValueError('invalid Brick session control')
             session['last_used'] = time.monotonic()
 
+            # Coalesce short operations into one bridge reply, preserving
+            # long-running cancellation and pipe caps.
+            wait_started = time.monotonic()
+            if control == 'send':
+                deadline = wait_started + 0.030
+                while len(output) < 48 * 1024:
+                    ready, _, _ = select.select([process.stdout], [], [], max(0, deadline-time.monotonic()))
+                    if not ready:
+                        break
+                    chunk = os.read(process.stdout.fileno(), 48 * 1024-len(output))
+                    if not chunk:
+                        break
+                    output.extend(chunk)
+                    if b'"terminal":true' in output or time.monotonic() >= deadline:
+                        break
             for stream, buffer in ((process.stdout, output), (process.stderr, errors)):
                 try:
-                    buffer.extend(os.read(stream.fileno(), 64 * 1024))
+                    if len(buffer) < 64 * 1024:
+                        buffer.extend(os.read(stream.fileno(), 64 * 1024-len(buffer)))
                 except BlockingIOError:
                     pass
             stop = output.rfind(b'\n') + 1
@@ -1992,10 +2042,17 @@ def handlevmtestbricksession(request):
             del output[:stop]
             diagnostics = errors.decode('utf-8', errors='replace')
             errors.clear()
-            if len(output) > 64 * 1024:
+            if len(output) >= 64 * 1024:
                 closevmbricksession(token)
                 raise ValueError('Brick output frame too large')
+            # A complete send includes JSON encoding, the two pipes and
+            # decoding. A poll or split response has no single pipe duration.
+            pipe_ms = None
+            if control == 'send' and any(event.get('terminal') and
+                    event.get('id') == request['frame'].get('id') for event in events):
+                pipe_ms = round((time.monotonic()-pipe_started)*1000, 3)
             return {'status': 'ok', 'passed': True, 'events': events, 'diagnostics': diagnostics,
+                    'pipe_ms': pipe_ms, 'broker_wait_ms': round((time.monotonic()-wait_started)*1000, 3),
                     'exited': process.poll() is not None}
     except (OSError, UnicodeError, ValueError, TypeError, KeyError) as error:
         return {'status': 'error', 'message': str(error) or 'VM test Brick session denied'}
@@ -5073,6 +5130,9 @@ def handlerequest(request):
     if op == 'VM_TEST_STATUS':
         return handlevmteststatus(request)
 
+    if op == 'BRICK_JOB':
+        return brickjobs().request(request)
+
     if op == 'LAUNCH_CATALOGUE':
         return handlelaunchcatalogue(request)
 
@@ -5274,7 +5334,42 @@ def setupsocket():
     return serversock
 
 
+def telemetryworker(wake, stop):
+
+    while True:
+        wake.wait()
+        wake.clear()
+        if stop.is_set():
+            return
+        try:
+            sampletelemetry()
+        except Exception as error:
+            print(f'> operations server periodic telemetry error {error}', file=sys.stderr)
+
+
 def acceptloop(serversock):
+
+    # Keep authentication and child reaping on the original paths. A slow
+    # process census should not stall unrelated connections. One pending
+    # wake-up is enough even if a scan spans several maintenance intervals.
+    wake = threading.Event()
+    stop = threading.Event()
+    worker = threading.Thread(
+        target=telemetryworker, args=(wake, stop), name='operations telemetry', daemon=True)
+    try:
+        worker.start()
+    except RuntimeError as error:
+        print(f'> operations server sampling inline {error}', file=sys.stderr)
+        return acceptconnections(serversock, sampletelemetry)
+    try:
+        acceptconnections(serversock, wake.set)
+    finally:
+        stop.set()
+        wake.set()
+        worker.join(timeout=ACCEPTTIMEOUT)
+
+
+def acceptconnections(serversock, schedule):
 
     global SERVERSTOP
     global LASTREAP
@@ -5291,7 +5386,7 @@ def acceptloop(serversock):
             if now - LASTREAP >= REAPINTERVAL:
 
                 reaptracked()
-                sampletelemetry()
+                schedule()
                 LASTREAP = now
 
         except Exception as e:

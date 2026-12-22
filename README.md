@@ -16,6 +16,8 @@
 <p align="center">
   <a href="https://atritheone.com/theoneos">Website</a>
   ·
+  <a href="#brick-on-windows">Brick on Windows</a>
+  ·
   <a href="#design">Design</a>
   ·
   <a href="#components">Components</a>
@@ -26,6 +28,14 @@
 **The One OS** (T1OS) is an experimental operating system built almost entirely in Python on top of a 64-bit Linux kernel.
 
 The One OS is designed as a self-contained operating system rather than a conventional Linux distribution. It provides its own filesystem, shell, graphics stack, windowing system, system services, software, and APIs.
+
+## Brick on Windows
+
+[**Download Lintel for Windows x64**](https://github.com/atritheone/TheOneOS/raw/refs/heads/main/software/lintel/LintelSetup.exe) · [Installation guide](software/lintel/README.md) · [SHA-256](software/lintel/LintelSetup.exe.sha256)
+
+With WSL 2 enabled, run `LintelSetup.exe` as your Windows user. Reopen Windows Terminal and select **The One OS**, or type `lintel` in a new console. The unsigned installer includes Brick, its runtime, the Terminal profile and Fira Code. It works without a One OS VM, VirtualBox, Ubuntu or a USB drive. Run `lintel --local --status` to check the standalone installation.
+
+Brick opens at `1/` on a One OS USB when present, or in persistent local storage. Windows is `2/`. Other local drives start at `3/`. Use `lintel execute "list drives"` for JSON or `lintel session --jsonl` for a persistent agent session.
 
 ## Design
 
@@ -42,7 +52,7 @@ The One OS follows several core principles:
 
 Some of the core The One OS components include:
 
-- **brick** — the command shell.
+- **[brick](docs/brick/README.md)** — the plain-English command shell. Type `help read` to get started with typed pipelines, previews and recoverable changes.
 - **graphics** — the operating system's graphics and rendering API.
 - **windowserver** — manages graphical windows, input, focus, and display composition.
 - **operations** — manages running operations and system activity.
@@ -62,7 +72,9 @@ The One OS is under active development. Interfaces, APIs, filesystem structures,
 
 ## Local verification
 
-Development test suites and fixtures are kept outside Git. In a workspace with
+The [Brick verification guide](scripts/brick/README.md) covers the included shell
+checks and the comparisons with PowerShell and Bash. The general OS development
+test suites and fixtures are kept outside Git. In a workspace with
 the local suites installed, test, validation, and audit scripts use content-addressed
 incremental execution. See
 [scripts/INCREMENTAL TESTING.md](scripts/INCREMENTAL%20TESTING.md).

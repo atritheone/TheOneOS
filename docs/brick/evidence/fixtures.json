@@ -1,0 +1,147 @@
+{
+  "before15": {
+    "tiers": [
+      "archive",
+      "holding",
+      "src",
+      "src/lib",
+      "repo",
+      "clash"
+    ],
+    "files": [
+      [
+        "work/small.txt",
+        [
+          "ABCD"
+        ]
+      ],
+      [
+        "work/inbox/big.txt",
+        [
+          "0123456789"
+        ]
+      ],
+      [
+        "work/.hidden",
+        [
+          "H"
+        ]
+      ],
+      [
+        "names.txt",
+        [
+          "pear",
+          "apple",
+          "pear",
+          "kiwi"
+        ]
+      ],
+      [
+        "costs.csv",
+        [
+          "item,credits",
+          "plan,28",
+          "diagram,33",
+          "fee,5"
+        ]
+      ],
+      [
+        "config.json",
+        [
+          "{\"deploy\":{\"port\":8080,\"enabled\":true}}"
+        ]
+      ],
+      [
+        "src/probe.py",
+        [
+          "print(4729)"
+        ]
+      ],
+      [
+        "src/lib/bad.py",
+        [
+          "if True print(9)"
+        ]
+      ],
+      [
+        "repo/note.txt",
+        [
+          "one"
+        ]
+      ],
+      [
+        "log",
+        [
+          "literal file"
+        ]
+      ]
+    ]
+  },
+  "initialLog": "a9c949f28ebf4b3dce168246b75787708edf60cdd9593038e392e64c8fc65abf",
+  "editedLog": "ff6d9c26ba3ff3c6456f90f47d68b821d61488e4d928a7e3957181ea83318248",
+  "commands": {
+    "location": [
+      "tier",
+      "(Get-Location).Path",
+      "pwd"
+    ],
+    "tail": [
+      "read last 2 from app.log",
+      "Get-Content app.log -Tail 2",
+      "tail -n 2 app.log"
+    ],
+    "find": [
+      "search FAIL in app.log",
+      "Select-String -SimpleMatch FAIL app.log | Select-Object -ExpandProperty Line",
+      "grep -nF FAIL app.log"
+    ],
+    "hash": [
+      "show details app.log",
+      "(Get-FileHash app.log).Hash",
+      "sha256sum app.log"
+    ],
+    "chain": [
+      "read last 2 from app.log; read last 2 from app.log; read last 2 from app.log; read last 2 from app.log; read last 2 from app.log; read last 2 from app.log; read last 2 from app.log; read last 2 from app.log; read last 2 from app.log; read last 2 from app.log",
+      "Get-Content app.log -Tail 2; Get-Content app.log -Tail 2; Get-Content app.log -Tail 2; Get-Content app.log -Tail 2; Get-Content app.log -Tail 2; Get-Content app.log -Tail 2; Get-Content app.log -Tail 2; Get-Content app.log -Tail 2; Get-Content app.log -Tail 2; Get-Content app.log -Tail 2",
+      "tail -n 2 app.log; tail -n 2 app.log; tail -n 2 app.log; tail -n 2 app.log; tail -n 2 app.log; tail -n 2 app.log; tail -n 2 app.log; tail -n 2 app.log; tail -n 2 app.log; tail -n 2 app.log"
+    ],
+    "workflow": [
+      "read last 2 from app.log; search FAIL in app.log; show details app.log",
+      "Get-Content app.log -Tail 2; Select-String -SimpleMatch FAIL app.log | Select-Object -ExpandProperty Line; (Get-FileHash app.log).Hash",
+      "tail -n 2 app.log; grep -nF FAIL app.log; sha256sum app.log"
+    ]
+  },
+  "sourceCommands": {
+    "symbol": [
+      "search exact \"def checksyntax(\" in \"1/the one/build/brick/brick.py\"",
+      "Select-String -Path brick.py -SimpleMatch 'def checksyntax(' | ForEach-Object { \"$($_.LineNumber) $($_.Line)\" }",
+      "grep -inF 'def checksyntax(' brick.py"
+    ],
+    "context": [
+      "read \"1/the one/build/brick/brick.py\" from 20128 to 20165 with numbers",
+      "(Get-Content brick.py -TotalCount 20165)[20127..20164]",
+      "sed -n '20128,20165p' brick.py"
+    ],
+    "tail": [
+      "read last 5 from \"1/the one/build/brick/brick.py\"",
+      "Get-Content brick.py -Tail 5",
+      "tail -n5 brick.py"
+    ],
+    "digest": [
+      "show details \"1/the one/build/brick/brick.py\"",
+      "(Get-FileHash brick.py).Hash",
+      "sha256sum brick.py"
+    ],
+    "bulk": [
+      "read \"1/the one/build/brick/brick.py\" from 1 to 5100 with numbers",
+      "Get-Content brick.py -TotalCount 5100",
+      "head -n5100 brick.py"
+    ]
+  },
+  "order": [
+    "brick",
+    "powershell",
+    "bash"
+  ],
+  "pagedHash": "bc53ee28df267ae1fc4c11932617a8d71d2409500b03ac9e54eb8dddab009e2b"
+}
