@@ -184,7 +184,16 @@ def entries(original=()):
     new = {}
 
     def add(
-        name, rules="", clauses=(), output="record", *, effect="read", accepts=(), examples=(), description=""
+        name,
+        rules="",
+        clauses=(),
+        output="record",
+        *,
+        effect="read",
+        accepts=(),
+        examples=(),
+        description="",
+        aliases=(),
     ):
         if name in new:
             raise ValueError("duplicate directive " + name)
@@ -198,7 +207,7 @@ def entries(original=()):
             effect,
             tuple(accepts),
             tuple(examples),
-            tuple(original_spec.get("aliases", ())),
+            tuple(original_spec.get("aliases", ())) + aliases,
             description or original_spec.get("description", ""),
             category=original_spec.get("category", family),
         )
@@ -224,7 +233,8 @@ def entries(original=()):
     add("show saved tiers", output="path")
     add("forget saved tier", NAME, effect="session")
     for name in ("open tier", "open tiers", "expose tier", "expose tiers"):
-        add(name, ("", PATH), (DEPTH,) if name.endswith("s") else (), "path")
+        levels = ("up to {depth:natural} levels", "up to {depth:natural} level")
+        add(name, ("", PATH), levels if name.endswith("s") else (), "path")
     for name in ("list files", "list tiers"):
         add(name, ("", "in " + PATH), SCOPE, "path", examples=(name + ' in src recursively matching "*.py"',))
     for name in ("check file", "check tier", "check path"):
@@ -259,7 +269,13 @@ def entries(original=()):
         ),
     )
     for name in ("search files", "search tiers", "search names"):
-        add(name, ("{matching:word} in " + PATH, "{matching:word}"), (EXCEPT, HIDDEN), "path")
+        add(
+            name,
+            ("{matching:word} in " + PATH, "{matching:word}"),
+            (EXCEPT, HIDDEN),
+            "path",
+            aliases=(name.replace("search ", "s "),),
+        )
     add(
         "search",
         (

@@ -9,14 +9,14 @@ from .files import walk
 from .journal import Change
 
 
-def sources(ctx, root, matching="*.py"):
+def sources(ctx, root, matching="*.py", *, hidden=False):
     if root.is_file():
         if root.suffix.casefold() != ".py":
             raise Fault("python_source_required")
         return [root]
     return [
         p
-        for p, *_ in walk(ctx, root, {"matching": matching}, recursive=True, kind="file")
+        for p, *_ in walk(ctx, root, {"matching": matching, "hidden": hidden}, recursive=True, kind="file")
         if p.suffix.casefold() == ".py"
     ]
 
@@ -178,7 +178,10 @@ def perform(ctx, name, a, incoming):
             "tests_failed" if ctx.failures else "tests_passed",
             status="failed" if ctx.failures else "ok",
         )
-    paths = sources(ctx, root)
+    revealed = name == "check syntax" and (
+        getattr(ctx, "revealed", False) or getattr(ctx.host, "SHOWHIDDEN", False)
+    )
+    paths = sources(ctx, root, matching=None if name == "check syntax" else "*.py", hidden=revealed)
     if name == "show project":
         return result(
             [

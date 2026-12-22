@@ -60,11 +60,17 @@ For deep ranges and numbered tails Brick counts LF boundaries in 64 KiB blocks. 
 
 An LF ends a line. Brick removes a preceding CR from the line’s display text. A single CR and Unicode separators within a line remain data. Line edits follow the same coordinates. A file selection followed by `read each as bytes` or `read each as text` keeps the exact stream type when saved. The writer concatenates those parts in selection order without separators.
 
-Use `matching "*.py"` to declare a pattern. Where a directive accepts a wildcard selection, an unquoted wildcard expands only in the final path component. A quoted wildcard is a literal. Hidden entries are opt-in for ordinary listings. Search with an explicit scope scans contents. A bare search term finds names. Content search returns one row per matching line and ignores case by default. `matching case` changes that. The bounded pattern grammar accepts character classes, anchors, escaped literals and dots. Repetition, groups and backreferences are unsupported. A binary or undecodable file encountered during a tree search is reported as skipped and can make the result partial.
+Use `matching "*.py"` to declare a pattern. Where a directive accepts a wildcard selection, an unquoted wildcard expands only in the final path component. A quoted wildcard is a literal. Hidden entries are opt-in for ordinary listings. `search files`, `search tiers` and `search names` accept `s files`, `s tiers` and `s names` respectively. They match names regardless of case, including when you supply a pattern and scope. For example, `s files *.py in .` finds both `app.py` and `app.PY`. Plain `search word in folder` scans contents. A bare search term finds names. Content search returns one row per matching line and ignores case by default. `matching case` changes that. The bounded pattern grammar accepts character classes, anchors, escaped literals and dots. Repetition, groups and backreferences are unsupported. A binary or undecodable file encountered during a tree search is reported as skipped and can make the result partial.
 
 Use `as json`, `as records` or `as jsonl`, `as csv`, `as tsv`, `as a table` or `as toml` for structured input. JSON arrays produce rows. Scalar values get a `value` field. JSON Lines requires objects. Ambiguous duplicate keys and malformed headers fail. CSV cells start as text. Numeric operations use decimal arithmetic, and an inexact average returns a numerator and denominator. The JSON transport renders non-integral decimal objects as strings to preserve their value. Integer totals remain JSON numbers. Quote a field to read a literal dot in its name. Unquoted dotted fields select nested data.
 
 Record output uses the destination suffix. Appending validates a JSON array, existing JSON Lines or a compatible CSV or TSV header before changing it. Other suffixes write one selected value per line. Use `replacing` explicitly to overwrite. A durable append can carry an operation key.
+
+`ots` and `ets` display an indented tree, grouped by tier and limited to 2,000 displayed entries. Their JSON rows keep the full path, depth and metadata. Use `up to 1 level` for just the immediate entries. `reveal` includes hidden entries in `ots`, name searches and recursive `check syntax`. `ets` always includes hidden entries.
+
+`copy my notes.txt` duplicates that file when the full name exists. Without a destination Brick picks the first free sibling name, starting with `my notes - copy.txt` and then `my notes - copy 2.txt`. Use `copy my to notes.txt` or a structured call with explicit source and destination to request a transfer even when `my notes.txt` exists.
+
+`compare` succeeds for equal inputs. A mismatch returns `failed` with code `different`, sets `equal` to false on the step and retains difference rows unless a summary was requested. This stops a dependent `then` step and can select `otherwise`.
 
 When comparing JSON, a boolean is distinct from a number, even inside an array or object. `1` and `1.00` compare equal. If grouping on a field named `count` would collide with the generated count, rename it first. For instance, use `read data.json as json then rename field count to amount then count by amount`.
 
@@ -328,6 +334,8 @@ forget environment BRICK_PROJECT
 ```
 
 Child environment names are limited to `BRICK_PROJECT`, `BRICK_STUDY`, `BRICK_TEST`, `BRICK_DATA` and `BRICK_MODE`. A variable lives only in its session. Six program arguments of up to 256 bytes each and 32 KiB of input are supported on the private Runner path. Output files must be new. Each log stream retains up to 256 KiB. Inspect `dropped` and treat a partial log as incomplete. The broker permits eight active jobs and 64 retained job slots. Exited results expire after 300 seconds. A different session cannot take ownership by presenting a job ID.
+
+Use `follow log %1` to follow new output without replaying earlier bytes. A name, PID or job ID also works. Stop with Ctrl+S in the interactive shell, or cancel a JSONL request. The operation keeps running. A duration is optional within the normal request limit. Standalone JSONL requests send first-page items as they arrive, followed by the final receipt and any continuation cursor. One-shot JSON requests return the collected rows together. Use `read log` for previously retained output.
 
 ## Repeat work with recipes
 

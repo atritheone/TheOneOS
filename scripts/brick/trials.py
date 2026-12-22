@@ -20,6 +20,9 @@ FAIL = {
     "51": "already_exists",
 }
 
+# Unlike a refusal, a comparison mismatch returns useful difference rows.
+EXPECTED_FAILURES = {**FAIL, "11": "different", "48": "different"}
+
 # The historical proposal column occasionally left a requested observation to
 # the assertion, or treated a step that the other shells ran as fixture setup.
 # Preserve the literal proposal replay as a separate regression suite.
@@ -78,9 +81,10 @@ def replay(send, *, skip=(), report=None, matched=False):
             r = dict(r, additional=[ok(t) for t in extra])
         if report:
             report(n, r)
-        assert r["status"] == ("failed" if n in FAIL else "ok"), (n, r)
-        if n in FAIL:
-            assert r["code"] == FAIL[n], (n, r)
+        failure = EXPECTED_FAILURES.get(n)
+        assert r["status"] == ("failed" if failure else "ok"), (n, r)
+        if failure:
+            assert r["code"] == failure, (n, r)
         assert r["complete"], (n, r)
         items = r["items"]
         step = r["steps"][-1]

@@ -8,7 +8,7 @@ import sys
 import time
 from pathlib import Path
 
-from .context import Fault, encode, result
+from .context import LIMITS, Fault, encode, result
 from .protocol import Engine, events
 
 
@@ -62,7 +62,10 @@ def create(host, gui):
 
 def tier_listing(reply):
     last = next((s for s in reversed(reply["steps"]) if s["status"] != "skipped"), {})
-    return last.get("directive") in ("open tier", "expose tier") and last.get("code") == "listed"
+    return (
+        last.get("directive") in ("open tier", "expose tier", "open tiers", "expose tiers")
+        and last.get("code") == "listed"
+    )
 
 
 def human_reply(engine, reply):
@@ -103,9 +106,37 @@ def display_rows(reply):
                 )
         return
     last = next((s for s in reversed(reply["steps"]) if s["status"] != "skipped"), {})
+    if schema == "difference" and last.get("directive") == "compare" and "equal" in last:
+        yield "> " + last["kind"] + (" are identical" if last["equal"] else " are different")
+        for row in reply["items"]:
+            if "right" in row:
+                if row.get("diff"):
+                    yield row["diff"].rstrip("\n")
+                elif row.get("diff_omitted"):
+                    yield "> diff omitted for files over 256 KiB"
+            else:
+                yield row["state"] + "  " + row["path"]
+        return
     if schema == "path" and tier_listing(reply):
-        for row in sorted(reply["items"], key=lambda item: (item["kind"] != "tier", item["name"].casefold())):
-            yield row["name"]
+        # JSON stays in traversal order. Group siblings across all pages
+        # for the USB's depth-first, tier-first presentation.
+        children = {}
+        for row in reply["items"]:
+            parent = row["path"].rpartition("/")[0] if row["depth"] > 1 else None
+            children.setdefault(parent, []).append(row)
+
+        def tree(parent):
+            siblings = children.get(parent, ())
+            for row in sorted(siblings, key=lambda item: (item["kind"] != "tier", item["name"].casefold())):
+                yield "  " * (row["depth"] - 1) + row["name"]
+                if row["kind"] == "tier":
+                    yield from tree(row["path"])
+
+        for index, line in enumerate(tree(None)):
+            if index == 2000 and last["directive"] in ("open tiers", "expose tiers"):
+                yield "> stopped after 2000 items"
+                break
+            yield line
         return
     for row in reply["items"]:
         if not isinstance(row, dict):
@@ -261,6 +292,8 @@ def render(host, reply, *, context=None, columns=110):
             host.guiprint("> plan " + step["plan"])
         if step.get("change"):
             host.guiprint("> change " + step["change"])
+        if step["code"] == "different" and step["directive"] == "compare" and step is reply["steps"][-1]:
+            continue
         if step["status"] != "ok":
             problem = step.get("message") or step["code"].replace("_", " ")
             if step.get("path"):
@@ -276,7 +309,8 @@ def render(host, reply, *, context=None, columns=110):
     elif (
         not reply["items"]
         and reply["status"] == "ok"
-        and reply["code"] != "cleared"
+        and reply["code"] not in ("cleared", "equal")
+        and not (reply["steps"] and reply["steps"][-1]["directive"] == "follow log")
         and not tier_listing(reply)
     ):
         host.guiprint("> " + reply["code"].replace("_", " "))
@@ -346,9 +380,29 @@ def dispatch(session, engine, frame):
         send({"v": 2, "id": identity, "kind": "started", "terminal": False, "seq": 0})
         started = True
 
-    reply = engine.request(frame, on_start=start)
+    sent = size = 0
+    seq = 1
+
+    def on_log(row):
+        # Stream the first page with the same size and fragmentation rules
+        # as a normal reply. Later pages remain available through the cursor.
+        nonlocal sent, size, seq
+        size += len(encode(row)) + 1
+        if sent >= frame.get("page_rows", LIMITS["page_rows"]) or (sent and size > LIMITS["page"]):
+            return
+        chunk = {"id": identity, "schema": "log.v1", "items": [row], "offset": sent}
+        for event in events(chunk, seq=seq):
+            if not event["terminal"]:
+                send(event)
+                seq += 1
+        sent += 1
+
+    reply = engine.request(frame, on_start=start, on_log=on_log)
     if not started:
         start()
-    for event in events(reply):
+    if sent:
+        # A cancellation after live output must still acknowledge those rows.
+        reply = dict(reply, items=[], rows=sent)
+    for event in events(reply, seq=seq):
         send(event)
     return reply["code"] != "closed"

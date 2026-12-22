@@ -64,6 +64,8 @@ def argument_schema(spec, required):
             for key in args:
                 dependencies[key] = sorted(set(args) - {key})
     props = {k: slot(k, v) for k, v in fields.items()}
+    if spec["name"] == "copy" and required.get("destination") == "word":
+        props["positional"] = {"const": True}
     if "glob" in fields.values():
         props["wildcard"] = {"const": True}
     refs = [k for k, v in required.items() if v in ("glob", "path")]

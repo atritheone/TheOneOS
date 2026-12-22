@@ -6685,151 +6685,49 @@ def operationallowed(pid, info):
         return False
 
 
-def logtail(logpath, pid, stoppable=False):
+def followstop():
+    stopped = any(ch in (STOPKEY, '<STOP>') for ch in pollchars(timeout_ms=0))
+    renderframe(False)
+    return stopped
 
+
+def logtail(logpath, pid, stop=None):
+    import codecs
+
+    # Only new bytes belong to the tail. An operation may create its log
+    # after it starts, or exit with a final write between polls.
     try:
+        position = os.path.getsize(logpath)
+    except FileNotFoundError:
+        position = 0
 
-        # normalise inputs
-        logpath = str(logpath)
-
-        pid = int(pid)
-
-    except Exception:
-
-        # invalid inputs
-        guiprint('> invalid log tail parameters', colour=ERRORCOLOUR)
-        return
-
-    f = None
-
-    pos = 0
-
-    opened = False
-
-    start = float(time.time())
-
-    try:
-
-        # capture start offset so we do not replay old log content
-        if os.path.exists(logpath):
-            pos = int(os.path.getsize(logpath))
-
-    except Exception:
-        pos = 0
-
+    started = time.monotonic()
     while True:
-
+        if stop and stop():
+            return 0
         try:
-
-            # if process ended before log exists, do not hang forever
-            if not procalive(pid) and not opened:
-
-                try:
-
-                    # allow short grace period for log creation
-                    if float(time.time()) - start > 0.5:
-                        break
-
-                except Exception:
-                    break
-
-        except Exception:
+            stream = open(logpath, 'rb')
             break
-
-        try:
-
-            # stop if process ended and we already opened the log at least once
-            if not procalive(pid) and opened:
-                break
-
-        except Exception:
-            break
-
-        if not f:
-
-            try:
-
-                # try open log
-                f = open(logpath, 'rb')
-
-                opened = True
-
-            except FileNotFoundError:
-
-                # log not created yet
-                time.sleep(0.05)
-                continue
-
-            except PermissionError:
-
-                # cannot read log
-                guiprint('> permission denied reading log', colour=ERRORCOLOUR)
-                return 1
-
-            except Exception as e:
-
-                # other open error
-                guiprint(f'> error opening log {e}', colour=ERRORCOLOUR)
-                return 1
-
-
-        # seek to last read position
-        f.seek(pos)
-
-        try:
-
-            # read new bytes
-            data = f.read()
-
-        except Exception:
-            data = b''
-
-        if data:
-
-
-            # update cursor
-            pos = f.tell()
-
-            try:
-
-                # decode and print linewise
-                text = data.decode('utf-8', errors='replace')
-
-                for line in text.splitlines():
-                    guiprint(line, colour=TEXTCOLOUR)
-
-            except Exception as e:
-
-                # decode/print error
-                guiprint(f'> error decoding log {e}', colour=ERRORCOLOUR)
-
-        else:
-
-            # nothing new yet
+        except FileNotFoundError:
+            if not procalive(pid) and time.monotonic() - started > 0.5:
+                return 0
             time.sleep(0.05)
 
-    if f:
-        f.close()
-
-    # final flush after exit
-    try:
-        f = open(logpath, 'rb')
-    except Exception:
-        return 0
-
-    f.seek(pos)
-
-    data = f.read()
-
-    if data:
-
-        text = data.decode('utf-8', errors='replace')
-
-        for line in text.splitlines():
-            guiprint(line, colour=TEXTCOLOUR)
-
-    f.close()
-    return 0
+    decoder = codecs.getincrementaldecoder('utf8')('replace')
+    with stream:
+        stream.seek(position)
+        while True:
+            if stop and stop():
+                return 0
+            alive = procalive(pid)
+            data = stream.read(32768)
+            final = not alive and not data
+            for line in decoder.decode(data, final=final).splitlines():
+                guiprint(line, colour=TEXTCOLOUR)
+            if final:
+                return 0
+            if not data:
+                time.sleep(0.05)
 
 
 def stopfore(pid):
@@ -17586,7 +17484,7 @@ def readlog(args):
     return read([logpath])
 
 
-def followlog(args):
+def followlog(args, *, stop=followstop):
 
     selected = singleoperation(args)
 
@@ -17602,7 +17500,7 @@ def followlog(args):
         return 1
 
     guiprint(f'> following {logpath}; press ctrl-s to stop', colour=TEXTCOLOUR)
-    return logtail(logpath, int(pid), stoppable=True)
+    return logtail(logpath, int(pid), stop=stop)
 
 
 def waitfor(args):

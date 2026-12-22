@@ -522,6 +522,26 @@ class Console:
         tx.put(path, (old + "\n".join(lines) + "\n").encode(), replace=True)
         return tx.finish()
 
+    @contextlib.contextmanager
+    def follow_keys(self):
+        if not self.terminal or not sys.stdin.isatty():
+            yield None
+            return
+        # Raw input disables the terminal's Ctrl+S flow control while following.
+        old = termios.tcgetattr(0)
+        try:
+            tty.setraw(0, termios.TCSANOW)
+
+            def stopped():
+                if not select.select([0], [], [], 0)[0]:
+                    return False
+                data = os.read(0, 64)
+                return not data or b"\x13" in data or b"\x03" in data
+
+            yield stopped
+        finally:
+            termios.tcsetattr(0, termios.TCSANOW, old)
+
     def submit(self, text):
         reply = self.engine.run(text)
         if self.host.exit:

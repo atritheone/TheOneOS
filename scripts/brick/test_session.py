@@ -1,20 +1,27 @@
 import ast
+import base64
 import io
 import json
+import os
 import queue
 import re
 import sys
 import tempfile
 import threading
+import time
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import patch
 
 from catalogue import BUILD, shipped
 
 sys.path.insert(0, str(BUILD))
 from brickcore.approvals import propose
 from brickcore.context import Fault
+from brickcore.entry import dispatch
 from brickcore.protocol import Engine
+from client import assemble
 
 
 class SessionTests(unittest.TestCase):
@@ -23,6 +30,88 @@ class SessionTests(unittest.TestCase):
         self.addCleanup(temp.cleanup)
         self.root = Path(temp.name).resolve()
         self.shell = Engine(root=self.root, language=shipped())
+
+    def test_follow_log_emits_before_exit_and_pages_without_replay(self):
+        job = {
+            "id": "J1",
+            "name": "demo.py",
+            "pid": 42,
+            "order": "%1",
+            "state": "running",
+            "exit": None,
+            "dropped": {"stdout": 0, "stderr": 0},
+            "stdout_bytes": 3,
+            "stderr_bytes": 0,
+        }
+        self.shell.ctx.jobs["J1"] = job
+        output = io.StringIO()
+        offsets = []
+        before_exit = []
+        chunks = iter([b"first\n\xe2", b"\x82\xac\n"])
+        data = bytearray(b"old")
+
+        def request(ctx, method, **args):
+            if method == "get" and "wait_ms" in args:
+                block = next(chunks, None)
+                if block is None:
+                    before_exit.extend(json.loads(s)["kind"] for s in output.getvalue().splitlines())
+                    job.update(state="exited", exit=0)
+                else:
+                    data.extend(block)
+                    job["stdout_bytes"] = len(data)
+            if method == "log":
+                offsets.append(args["offset"])
+                return {"job": job, "data": base64.b64encode(data[args["offset"] :])}
+            return {"job": job}
+
+        with patch("brickcore.jobs.request", request):
+            dispatch(
+                SimpleNamespace(output=output),
+                self.shell,
+                {"v": 2, "op": "submit", "id": "tail", "text": "follow log 42", "page_rows": 1},
+            )
+        frames = iter(map(json.loads, output.getvalue().splitlines()))
+        reply = assemble("tail", lambda: next(frames))
+        self.assertEqual(before_exit, ["started", "items"])
+        self.assertEqual(offsets, [3, 10])
+        self.assertEqual(reply["items"], [{"stream": "stdout", "text": "first\n"}])
+        more = self.shell.run(op="page", cursor=reply["next"])
+        self.assertEqual(more["items"], [{"stream": "stdout", "text": "€\n"}])
+        self.assertIsNone(more["next"])
+
+    def test_native_follow_reads_only_new_bytes_and_obeys_stop(self):
+        path = BUILD / "brick/brick.py"
+        nodes = [
+            node
+            for node in ast.parse(path.read_bytes()).body
+            if isinstance(node, ast.FunctionDef) and node.name in ("followlog", "followstop", "logtail")
+        ]
+        log = self.root / "desktop.log"
+        log.write_bytes(b"old\n")
+        lines = []
+        keys = iter([[], [], ["\x13"]])
+
+        def poll(timeout_ms):
+            if log.stat().st_size == 4:
+                with log.open("ab") as handle:
+                    handle.write(b"new\n")
+            return next(keys)
+
+        scope = {
+            "os": os,
+            "time": time,
+            "STOPKEY": "\x13",
+            "pollchars": poll,
+            "renderframe": lambda _: None,
+            "guiprint": lambda line, **kw: lines.append(line),
+            "TEXTCOLOUR": "white",
+            "singleoperation": lambda args: ("42", {"log": str(log)}),
+            "procalive": lambda pid: True,
+        }
+        handlers = compile(ast.Module(body=nodes, type_ignores=[]), str(path), "exec")
+        exec(handlers, scope)  # noqa: S102 - only the three local, shipped handler definitions above
+        self.assertEqual(scope["followlog"](["42"]), 0)
+        self.assertEqual(lines[1:], ["new"])
 
     def test_approval(self):
         text = 'create bad then "stop"; clear'

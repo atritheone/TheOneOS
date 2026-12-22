@@ -2,6 +2,7 @@
 
 import codecs
 import fnmatch
+import os
 import re
 import stat
 import time
@@ -77,6 +78,18 @@ def transfer(tx, source, target, move=False, sync=False):
             tx.put(path, None, replace=True)
 
 
+def duplicate_target(ctx, source):
+    stem, ext = os.path.splitext(source.name)
+    number = 1
+    while True:
+        ctx.tick(count=1)
+        suffix = "" if number == 1 else f" {number}"
+        candidate = source.with_name(f"{stem} - copy{suffix}{ext}")
+        if not os.path.lexists(candidate):
+            return candidate
+        number += 1
+
+
 def copy_move(ctx, tx, name, a):
     if name == "rename files in":
         root = ctx.resolve(a["path"])
@@ -90,14 +103,25 @@ def copy_move(ctx, tx, name, a):
                 transfer(tx, path, root / new, move=True)
         return
     is_tier = name.endswith(" tier") or name == "sync"
-    selected = selection(ctx, a["source"], a.get("wildcard"), is_tier)
-    dest = ctx.resolve(a["destination"], write=True) if "destination" in a else None
+    source_name, destination = a["source"], a.get("destination")
+    if name == "copy" and a.get("positional"):
+        joined = source_name + " " + destination
+        if ctx.resolve(joined, links=False).is_file():
+            source_name, destination = joined, None
+    selected = selection(ctx, source_name, a.get("wildcard"), is_tier)
+    dest = ctx.resolve(destination, write=True) if destination is not None else None
     if len(selected) > 1 and (not dest or not dest.is_dir()):
         raise Fault("destination_tier_required")
     for source in selected:
         if a.get("unchanged") and source not in ctx.bound:
             raise Fault("revision_required")
-        target = dest or source.with_name(source.stem + " copy" + source.suffix)
+        target = dest
+        if target is None:
+            target = (
+                duplicate_target(ctx, source)
+                if name == "copy"
+                else source.with_name(source.stem + " copy" + source.suffix)
+            )
         if dest and dest.is_dir() and name != "sync" and not name.startswith("rename"):
             target = dest / source.name
         transfer(tx, source, target, move=name.startswith(("move", "rename")), sync=name == "sync")

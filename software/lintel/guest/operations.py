@@ -233,6 +233,11 @@ class Operations:
             time.sleep(0.01)
         if method == "stop" and row["state"] == "running":
             (folder / "cancel").touch(exist_ok=True)
+        if method == "get" and row["state"] == "running":
+            # Worker status is checkpointed periodically. The byte offsets
+            # for a live tail must reflect writes since the last checkpoint.
+            for stream in ("stdout", "stderr"):
+                row[stream + "_bytes"] = (folder / stream).stat().st_size
         answer = {"status": "ok", "job": public(row)}
         if method == "log":
             stream = frame["stream"]

@@ -68,6 +68,60 @@ class IntegrityTests(unittest.TestCase):
         self.ok('write "hello" to "x as y" and "z to" as lines')
         self.assertEqual((self.root / "z to").read_bytes(), b"hello\n")
 
+    def test_copy_numbered_siblings_and_complete_names(self):
+        for source in ("test.txt", "my notes.txt", "my other notes.txt", ".config", "a.tar.gz"):
+            path = self.put(source, b"source")
+            for suffix in ("", " 2"):
+                target = self.root / (path.stem + " - copy" + suffix + path.suffix)
+                preview = self.ok("copy " + source + " as a preview")
+                self.assertFalse(target.exists())
+                self.assertEqual(preview["items"][0]["path"], "1/" + target.name)
+                self.ok("copy " + source)
+                self.assertEqual(target.read_bytes(), b"source")
+        self.put("my", b"short")
+        self.ok("copy my notes.txt")
+        self.assertFalse((self.root / "notes.txt").exists())
+        self.assertEqual((self.root / "my notes - copy 3.txt").read_bytes(), b"source")
+        self.ok("copy my to notes.txt")
+        self.assertEqual((self.root / "notes.txt").read_bytes(), b"short")
+        self.assertEqual(self.send('copy "my" "notes.txt"')["code"], "already_exists")
+        self.assertEqual(self.send("copy my to notes.txt")["code"], "already_exists")
+
+    def test_search_aliases_and_syntax_discovery(self):
+        (self.root / "nested").mkdir()
+        self.put("nested/good.py", b"x = 1")
+        self.put("nested/bad.PY", b"x =")
+        self.put(".hidden.py", b"x =")
+        for mode, pattern in (("files", "*.py"), ("names", "good"), ("tiers", "nested")):
+            query = f" {mode} {pattern} in ."
+            full = self.ok("search" + query)
+            self.assertTrue(full["items"])
+            self.assertEqual(self.ok("s" + query)["items"], full["items"])
+        names = {r["name"] for r in self.ok("s files *.py in .")["items"]}
+        self.assertEqual(names, {"good.py", "bad.PY"})
+        result = self.send("check syntax .")
+        self.assertEqual(result["status"], "failed")
+        self.assertEqual([r["path"] for r in result["items"]], ["1/nested/bad.PY"])
+        self.engine.ctx.revealed = True
+        names = {r["name"] for r in self.ok("s files *.py in .")["items"]}
+        self.assertEqual(names, {"good.py", "bad.PY", ".hidden.py"})
+        result = self.send("check syntax .")
+        self.assertEqual(result["steps"][0]["checked"], 3)
+        self.assertEqual(result["steps"][0]["failures"], 2)
+
+    def test_unequal_comparisons_keep_differences_and_stop_then(self):
+        self.put("a", b"before")
+        self.put("b", b"after")
+        reply = self.send("compare a b")
+        self.assertEqual((reply["status"], reply["code"]), ("failed", "different"))
+        self.assertIn("-before", reply["items"][0]["diff"])
+        self.assertFalse(reply["steps"][0]["equal"])
+        self.send("compare a with b then create incorrect")
+        self.assertFalse((self.root / "incorrect").exists())
+        self.ok("compare a with b otherwise create correct")
+        self.assertTrue((self.root / "correct").exists())
+        self.assertEqual(self.ok("compare a a")["code"], "equal")
+
     def test_incomplete_exec_modifiers(self):
         for text in ("run x in", "run x up to 1", "run x saving output to", "run x behind extra"):
             with self.subTest(text=text):
@@ -84,7 +138,7 @@ class IntegrityTests(unittest.TestCase):
         self.put("b.log", b"b")
         (self.root / "archive").mkdir()
         self.assertEqual(self.send("copy *.log")["code"], "destination_tier_required")
-        self.assertEqual(self.send("copy one two three")["code"], "invalid_arguments")
+        self.assertEqual(self.send("copy one two three")["code"], "not_found")
         self.ok("copy *.log archive")
         self.assertEqual((self.root / "archive/a.log").read_bytes(), b"a")
         self.assertEqual((self.root / "archive/b.log").read_bytes(), b"b")
@@ -200,7 +254,8 @@ class IntegrityTests(unittest.TestCase):
         self.put("x.json", b'{"key":[true,{"n":0}]}')
         for value in (b'{"key":[1,{"n":0}]}', b'{"key":[true,{"n":false}]}'):
             self.put("y.json", value)
-            self.assertEqual(self.ok("compare x.json with y.json as json")["code"], "different")
+            result = self.send("compare x.json with y.json as json")
+            self.assertEqual((result["status"], result["code"]), ("failed", "different"))
         self.put("y.json", b'{"key":[true,{"n":0.00}]}')
         self.assertEqual(self.ok("compare x.json with y.json as json")["code"], "equal")
 

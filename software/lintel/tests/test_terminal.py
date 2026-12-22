@@ -128,6 +128,23 @@ class InteractiveTier(unittest.TestCase):
         self.proc.write("/\r")
         self.wait_for_prompt("1/")
 
+    def test_follow_log_streams_and_ctrl_s_leaves_job_running(self):
+        with tempfile.TemporaryDirectory(prefix="Lintel tail ") as folder:
+            path = Path(folder).resolve() / "tail.py"
+            if path.drive.casefold() != os.environ["SystemDrive"].casefold():
+                self.skipTest("requires a temporary folder on the Windows drive")
+            path.write_text(
+                'import time\nfor i in range(200):\n    print("live output", i, flush=True)\n    time.sleep(0.1)\n'
+            )
+            self.directive('run "2/' + "/".join(path.parts[1:]) + '" behind', "1/")
+            self.proc.write(" follow log %1\r")
+            self.wait_for(lambda data: "live output" in data, timeout=6)
+            self.proc.write("\x13")
+            self.wait_for_prompt("1/")
+            self.directive("operation details %1", "1/")
+            self.assertIn("tail.py  running", "\n".join(self.screen.display))
+            self.directive("stop operation %1", "1/")
+
     def test_program_transcript(self):
         with tempfile.TemporaryDirectory(prefix="Lintel display ") as folder:
             path = Path(folder).resolve() / "terminal.py"

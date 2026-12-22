@@ -1,6 +1,6 @@
 {
   "language": 2,
-  "catalogue": "222889d517abcf5a92840b75cd8c8e426dc3759426e44fff9c5c4fe006d3400f",
+  "catalogue": "bcf3a99f624c964ad9d1b3eb7a8bb281e3e10c26036a6fd6a295f0f625be93bc",
   "links": [
     "then",
     "also",
@@ -938,7 +938,7 @@
         "ots"
       ],
       "category": "tiers",
-      "description": "open tiers recursively",
+      "description": "Show an indented tree with tiers first. Use up to 1 level to show only the immediate children.",
       "usages": [
         "open tiers",
         "open tiers <path>"
@@ -959,7 +959,13 @@
         {
           "form": "up to <depth> levels",
           "args": {
-            "depth": "int"
+            "depth": "natural"
+          }
+        },
+        {
+          "form": "up to <depth> level",
+          "args": {
+            "depth": "natural"
           }
         }
       ],
@@ -1071,7 +1077,7 @@
         "ets"
       ],
       "category": "tiers",
-      "description": "open tiers recursively including hidden items",
+      "description": "Show the indented tree including hidden files and tiers.",
       "usages": [
         "expose tiers",
         "expose tiers <path>"
@@ -1092,7 +1098,13 @@
         {
           "form": "up to <depth> levels",
           "args": {
-            "depth": "int"
+            "depth": "natural"
+          }
+        },
+        {
+          "form": "up to <depth> level",
+          "args": {
+            "depth": "natural"
           }
         }
       ],
@@ -1630,7 +1642,7 @@
       "name": "compare",
       "aliases": [],
       "category": "inspection",
-      "description": "Compare two files or two trees. Equal and different are valid outcomes. Missing inputs fail.",
+      "description": "Compare two files or tiers. Equal inputs succeed. Differences fail with code different and retain the diff.",
       "usages": [
         "compare <left> with <right>",
         "compare <left> <right>"
@@ -1869,9 +1881,11 @@
       "id": "files.search_files",
       "version": 2,
       "name": "search files",
-      "aliases": [],
+      "aliases": [
+        "s files"
+      ],
       "category": "files",
-      "description": "Find file names recursively using a substring or a declared name pattern.",
+      "description": "Find file names recursively by substring or pattern, ignoring case. Use reveal to include hidden entries.",
       "usages": [
         "search files <matching> in <path>",
         "search files <matching>"
@@ -1946,7 +1960,9 @@
       "id": "files.search_tiers",
       "version": 2,
       "name": "search tiers",
-      "aliases": [],
+      "aliases": [
+        "s tiers"
+      ],
       "category": "files",
       "description": "Find tier names recursively using a substring or a declared name pattern.",
       "usages": [
@@ -2023,7 +2039,9 @@
       "id": "files.search_names",
       "version": 2,
       "name": "search names",
-      "aliases": [],
+      "aliases": [
+        "s names"
+      ],
       "category": "files",
       "description": "Find both files and tiers recursively by name.",
       "usages": [
@@ -2566,7 +2584,7 @@
         "co"
       ],
       "category": "files",
-      "description": "copy a file",
+      "description": "Duplicate an existing file beside it, numbering further copies. Use to for an explicit destination.",
       "usages": [
         "copy <source> to <destination>",
         "copy <source> <destination>",
@@ -6784,7 +6802,7 @@
       "name": "follow log",
       "aliases": [],
       "category": "operations",
-      "description": "Wait for completion or the given duration and collect the retained output so far.",
+      "description": "Follow new operation output until completion or the requested duration. Press Ctrl+S to stop following in Brick. Use read log for earlier output.",
       "usages": [
         "follow log <target>"
       ],
@@ -6838,7 +6856,7 @@
       "provider": "jobs",
       "headless": true,
       "examples": [
-        "follow log J4 for 20 seconds"
+        "follow log %1"
       ],
       "preview": false,
       "result_fields": [
@@ -7488,7 +7506,7 @@
       "name": "check syntax",
       "aliases": [],
       "category": "development",
-      "description": "Compile a Python source or recursively inspect a tier without executing code. Report file, line and column.",
+      "description": "Check Python syntax recursively without running code. Extensions ignore case. Use reveal to include hidden files.",
       "usages": [
         "check syntax <path>"
       ],

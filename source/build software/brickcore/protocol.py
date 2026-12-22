@@ -291,7 +291,7 @@ class Engine:
             if entry.get("thread"):
                 entry["thread"].join(timeout=2)
 
-    def request(self, frame, on_start=None):
+    def request(self, frame, on_start=None, on_log=None):
         ctx = self.ctx
         started = time.perf_counter()
         cpu_start = time.process_time()
@@ -314,7 +314,7 @@ class Engine:
             trim(ctx)
             if frame.get("op") != "close":
                 ctx.drive(ctx.cwd)
-            response = self._handle(frame)
+            response = self._handle(frame, on_log)
         except Exception as error:  # noqa: BLE001 - isolate the provider at the request boundary
             f = failure(error)
             response = dict(status=f.status, code=f.code, **f.data)
@@ -360,7 +360,7 @@ class Engine:
                 ctx.receipts.popitem(last=False)
         return response
 
-    def _handle(self, frame):
+    def _handle(self, frame, on_log=None):
         ctx = self.ctx
         op = frame.get("op")
         if (
@@ -427,7 +427,14 @@ class Engine:
             reservation, previous = reserve(ctx, frame["key"], steps)
             if previous:
                 return page(ctx, previous, rows)
-        response = sequence(ctx, steps, validated=True)
+        # Only a standalone follow can publish rows before the final result.
+        # In a chain a later step may consume or replace those rows.
+        if len(steps) == 1 and steps[0].name == "follow log":
+            ctx.emit_log = on_log
+        try:
+            response = sequence(ctx, steps, validated=True)
+        finally:
+            ctx.emit_log = None
         response.update(parse_ms=parse_ms, bind_ms=bind_ms)
         if reservation:
             from .journal import locked, persist
@@ -457,9 +464,9 @@ class Engine:
         return page(ctx, response, rows)
 
 
-def events(response):
+def events(response, *, seq=1):
     """Only emit whole JSON objects. Oversize rows carry contiguous byte offsets."""
-    seq, batch, size = 1, [], 0
+    batch, size = [], 0
     base = {
         "v": 2,
         "id": response["id"],

@@ -13,7 +13,7 @@ from collections import defaultdict
 from pathlib import Path
 
 from catalogue import BUILD, shipped
-from trials import EVIDENCE, FAIL, LOG, TASKS, requests_for
+from trials import EVIDENCE, EXPECTED_FAILURES, FAIL, LOG, TASKS, requests_for
 
 DATA = EVIDENCE / "v2"
 RESULT = EVIDENCE.parent / "measurements.md"
@@ -82,7 +82,7 @@ def dump(path, rows):
     path.write_text(content, encoding="utf8", newline="\n")
 
 
-def check_trials(records, suite, lang):
+def check_trials(records, suite, lang, *, failures=EXPECTED_FAILURES):
     assert [r["id"] for r in records] == [t["id"] for t in TASKS]
     for row, task in zip(records, TASKS, strict=True):
         n = task["id"]
@@ -91,8 +91,8 @@ def check_trials(records, suite, lang):
         for kind in ("english", "typed"):
             data = row[kind]
             assert data["verified"] and data["id"] == n
-            assert data["status"] == ("failed" if n in FAIL else "ok")
-            assert n not in FAIL or data["code"] == FAIL[n]
+            assert data["status"] == ("failed" if n in failures else "ok")
+            assert n not in failures or data["code"] == failures[n]
             if matched:
                 assert data["requests"] == commands
                 assert data["attachment_bytes"] == (len(LOG.encode()) if n == "04" else 0)
@@ -444,7 +444,8 @@ def render():
     verify_runs(runs, verified, repeat)
     for suite, _, name in RUNS.values():
         if name:
-            check_trials(read_lines(DATA / name), suite, lang)
+            # These historical builds reported unequal inputs as a successful comparison.
+            check_trials(read_lines(DATA / name), suite, lang, failures=FAIL)
     from bench_scale import WORKFLOW
 
     extra = check_scale(read_lines(DATA / "scale.jsonl"))

@@ -13,6 +13,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 import uuid
 from concurrent.futures import ThreadPoolExecutor
@@ -128,6 +129,56 @@ class LintelTests(unittest.TestCase):
             plain("--local", "--cd", "1/", data=b"tier\r\nchange tier master\r\ntier\r\n").splitlines(),
             ["1/", "1/master", "1/master"],
         )
+
+    def test_usb_compatibility(self):
+        (self.root / "tree/branch").mkdir(parents=True)
+        (self.root / "tree/branch/x.py").write_text("print(1)")
+        (self.root / "tree/.hidden").touch()
+        (self.root / "tree/a").touch()
+        (self.root / "my notes.txt").write_text("original")
+        for directive in ("ots", "ets"):
+            lines = plain("--local", directive + " tree", cwd=self.root).splitlines()
+            hidden = [".hidden"] if directive == "ets" else []
+            self.assertEqual(lines, ["branch", "  x.py", *hidden, "a"])
+        with session("--local", "--cd", self.tier) as client:
+            checked(client.submit("copy my notes.txt"))
+            checked(client.submit("copy my notes.txt"))
+            for end in ("", " 2"):
+                self.assertEqual((self.root / f"my notes - copy{end}.txt").read_text(), "original")
+            paths = checked(client.submit("s files *.py in tree"))["items"]
+            self.assertEqual([r["name"] for r in paths], ["x.py"])
+            (self.root / "tree/.hidden.py").write_text("bad =")
+            checked(client.submit("check syntax tree"))
+            checked(client.submit("reveal"))
+            self.assertEqual(client.submit("check syntax tree")["code"], "syntax_error")
+            checked(client.submit("reveal"))
+            (self.root / "tree/bad.PY").write_text("bad =")
+            self.assertEqual(client.submit("check syntax tree")["code"], "syntax_error")
+        self.assertIn(
+            "files are different", plain("--local", "compare tree/a tree/bad.PY", cwd=self.root, code=1)
+        )
+        self.assertIn("files are identical", plain("--local", "compare tree/a tree/a", cwd=self.root))
+
+    def test_follow_omits_old_output_and_keeps_both_streams(self):
+        file = self.root / "tail.py"
+        file.write_text(
+            'import sys, time\nprint("before", flush=True)\ntime.sleep(1)\n'
+            'print("after", flush=True)\nprint("warning", file=sys.stderr)\n'
+        )
+        with session("--local", "--cd", self.tier) as client:
+            started = checked(client.submit("run tail.py behind"))
+            job = started["steps"][0]["job"]
+            for _ in range(100):
+                if checked(client.submit("read log " + job))["items"]:
+                    break
+                time.sleep(0.01)
+            else:
+                self.fail("job did not write initial output")
+            reply = checked(client.submit("follow log tail.py"))
+            self.assertEqual(
+                {r["stream"]: r["text"] for r in reply["items"]}, {"stdout": "after\n", "stderr": "warning\n"}
+            )
+            self.assertEqual(checked(client.submit("follow log %1 for 1 second"))["items"], [])
 
     def test_plain_tier_shows_names_only(self):
         file = self.root / "DumpStack.log"

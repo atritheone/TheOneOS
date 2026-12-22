@@ -42,6 +42,12 @@ The fixed header shows the current tier, even when you scroll back to output fro
 
 `open tier` (`ot`) and `expose tier` (`et`) display names only, alphabetized within two groups, tiers first and files second. `et` also shows hidden entries. `reveal` toggles hidden entries for `ot`. The JSON commands keep full paths, kinds and sizes.
 
+Use `ots` for an indented tree or `ets` to include hidden entries. Both list tiers before files. Try `ots up to 1 level` or `ets source up to 2 levels`. The display stops at 2,000 entries. JSON callers can page through the full listing.
+
+`copy my notes.txt` duplicates an existing file as `my notes - copy.txt`, then `my notes - copy 2.txt`. To name the destination explicitly, use `copy my notes.txt to archive/notes.txt`. Use `s files *.py in .` to search filenames and `check syntax .` to check Python files recursively. Both recognise mixed-case Python extensions and include hidden sources when `reveal` is active.
+
+After `run software.py behind`, use `follow log %1` to watch new output from the first job in the session. You can also supply its name, PID or job ID. Ctrl+S stops following and leaves the program running. Use `read log %1` for earlier output. A duration such as `for 20 seconds` is optional. The standard ten-minute request limit applies.
+
 Use the mouse wheel or Page Up and Page Down to scroll. Ctrl+Home jumps to the oldest output and Ctrl+End returns to the prompt. Typing also returns to the prompt and keeps any unfinished directive. Hold Shift while dragging to select text in Windows Terminal. Ctrl+L clears the screen and its scrollback.
 
 The interactive shell keeps up to 10,000 rows of output in memory. Closing the shell returns to the previous terminal screen. Piped commands and JSON sessions use ordinary streams.
@@ -77,6 +83,8 @@ Use `lintel --local` to work independently of attached One OS media. `lintel --s
 ## For agents
 
 `lintel execute "list drives"` returns one JSON result. Check `passed`, `status` and `code` before using `items`. Keep a `lintel session --jsonl` process open for related calls, typed requests, pagination and cancellation. It retains the current tier and avoids a process launch per directive.
+
+`compare` exits with 0 for identical inputs and 1 for differences. For unequal inputs the JSON result has `status` set to `failed` and `code` set to `different`. Inspect the difference rows before calling `checked`. A standalone `follow log` request in a JSONL session streams its first page as data arrives. A one-shot `lintel execute` returns its collected rows at the end.
 
 ```python
 import os

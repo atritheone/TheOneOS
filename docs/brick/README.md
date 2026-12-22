@@ -4,7 +4,7 @@
 
 Implementation and VM results · 22 December 2026
 
-Brick now understands **235 directives** with 79 aliases. It keeps all 105 original directive names. The full set of 56 comparison tasks passed through both the English and structured interfaces on the authenticated VirtualBox test image. The suite includes six cases where the right answer is a specific refusal.
+Brick understands **235 directives** and keeps all 105 original directive names and 79 original aliases. Three additional aliases, `s files`, `s tiers` and `s names`, select the corresponding name searches. The full set of 56 comparison tasks passed through both the English and structured interfaces on the authenticated VirtualBox test image. The suite includes six expected refusals and two comparisons where different inputs must return a failure with the differences.
 
 ## Try it
 

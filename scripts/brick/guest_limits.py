@@ -92,7 +92,8 @@ def run(exchange):
         assert ok("read separators as text")["items"] == [{"text": "\ufeffa\r\nz\rend"}]
         ok("save text to bool.json from input", input='{"key":[true,0]}')
         ok("save text to int.json from input", input='{"key":[1,0]}')
-        assert ok("compare bool.json with int.json as json")["code"] == "different"
+        mismatch = shell.send("compare bool.json with int.json as json")
+        assert (mismatch["status"], mismatch["code"]) == ("failed", "different")
         number = "1234567890123456789012345678912345"
         ok("save text to numbers.json from input", input='[{"count":' + number + "}]")
         condition = ok("read numbers.json as json then where count is " + number + " then count")

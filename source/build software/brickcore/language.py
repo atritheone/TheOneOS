@@ -153,7 +153,7 @@ def file_words(rules, clauses):
     ) | frozenset(parts(c)[0] for c in clauses if c and isinstance(parts(c)[0], str))
 
 
-def match(rule, words, reserved=()):
+def match(rule, words, reserved=(), *, whole_source=False):
     """Bounded backtracking only at a declared connective. Never ask the disk."""
     pattern = parts(rule)
     answers = []
@@ -178,7 +178,7 @@ def match(rule, words, reserved=()):
         if offset >= len(words):
             return
         key, kind = p
-        if kind == "glob" and key == "source" and "to" not in pattern:
+        if kind == "glob" and key == "source" and "to" not in pattern and not whole_source:
             # The legacy positional forms require a single source token,
             # with the same quote-sensitive expansion as the longer form.
             ends = (offset + 1,)
@@ -280,6 +280,8 @@ def bind(spec, args):
             extra = shape(clause)
             if extra.keys() <= args.keys():
                 slots.update(extra)
+        if spec.name == "copy" and required.get("destination") == "word":
+            slots["positional"] = "true"
         if "glob" in slots.values():
             slots["wildcard"] = "true"
         if "path" in slots.values() or "glob" in slots.values():
@@ -333,7 +335,7 @@ def bind(spec, args):
         raise Fault("incompatible_input")
     if args.get("context", 0) > 100 or args.get("depth", 0) > 128:
         raise Fault("limit_exceeded")
-    if spec.name in ("watch", "follow", "follow log", "watch system performance") and not (
+    if spec.name in ("watch", "follow", "watch system performance") and not (
         "seconds" in args or "minutes" in args
     ):
         raise Fault("duration_required")
@@ -370,7 +372,7 @@ def parse_args(spec, rest):
         rest = rest[:-length]
     reserved = file_words(spec.rules, spec.clauses)
     for rule in spec.rules:
-        fields = match(rule, rest, reserved)
+        fields = match(rule, rest, reserved, whole_source=spec.name == "copy" and rule == "{source:glob}")
         if fields is None:
             continue
         if fields.keys() & args.keys():
@@ -378,6 +380,16 @@ def parse_args(spec, rest):
         if spec.name == "replace" and "with" not in rule and any(w.key == "with" for w in rest):
             raise Fault("invalid_arguments", "Use replace old with new in path.")
         values = {**fields, **args}
+        # Keep parsing independent of the filesystem. Only an unquoted
+        # positional pair is ambiguous with a single existing filename.
+        if (
+            spec.name == "copy"
+            and len(rest) == 2
+            and "destination" in fields
+            and not fields.get("wildcard")
+            and all(not w.quoted and not w.parameter for w in rest)
+        ):
+            values["positional"] = True
         references = {k[11:]: values.pop(k) for k in tuple(values) if k.startswith("@parameter:")}
         bound = bind(spec, values)
         # Only the recipe compiler can supply parameter tokens. Ordinary

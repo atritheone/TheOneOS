@@ -39,11 +39,15 @@ def sorted_entries(ctx, root):
     return sorted(children, key=lambda s: (s.casefold(), s))
 
 
-def walk(ctx, root, args, *, recursive=False, kind=None):
+def walk(ctx, root, args, *, recursive=False, kind=None, fold_names=False):
     """One bounded, stable traversal shared by all providers."""
     depth = args.get("depth", 128 if recursive or args.get("recursive") else 1)
+    if depth == 0:
+        return
     hidden = args.get("hidden", False)
     include, exclude = args.get("matching"), args.get("except")
+    if fold_names and include:
+        include = include.casefold()
     stack = [(root, 0)]
     while stack:
         folder, level = stack.pop()
@@ -68,8 +72,10 @@ def walk(ctx, root, args, *, recursive=False, kind=None):
                 item_kind = "special"
             if kind and item_kind != kind:
                 continue
-            if include and not fnmatch.fnmatchcase(rel if "/" in include else name, include):
-                continue
+            if include:
+                subject = rel if "/" in include else name
+                if not fnmatch.fnmatchcase(subject.casefold() if fold_names else subject, include):
+                    continue
             yield child, item_kind, level + 1, info
         stack.extend(reversed(children))
 
@@ -163,6 +169,8 @@ def compare(ctx, a):
     return result(
         [] if a.get("summary") else rows,
         "different" if rows else "equal",
+        status="failed" if rows else "ok",
+        kind="tiers" if left.is_dir() else "files",
         equal=not rows,
         differences=len(rows),
         schema="difference",
@@ -608,19 +616,19 @@ def perform(ctx, name, a, incoming):
             "search files": "file",
             "search tiers": "tier",
         }.get(name)
-        revealed = name in ("open tier", "open tiers", "list files", "list tiers") and (
-            getattr(ctx, "revealed", False) or (ctx.gui and getattr(ctx.host, "SHOWHIDDEN", False))
-        )
+        search_names = name.startswith("search ")
+        revealed = getattr(ctx, "revealed", False) or getattr(ctx.host, "SHOWHIDDEN", False)
         options = dict(a, hidden=a.get("hidden") or revealed or name.startswith("expose "))
         needle = None
-        if name.startswith("search ") and not any(c in options["matching"] for c in "*?["):
+        if search_names and not any(c in options["matching"] for c in "*?["):
             needle = options.pop("matching").casefold()
         entries = walk(
             ctx,
             path,
             options,
-            recursive=name in ("open tiers", "expose tiers") or name.startswith("search "),
+            recursive=name in ("open tiers", "expose tiers") or search_names,
             kind=kind,
+            fold_names=search_names,
         )
         if needle:
             entries = (e for e in entries if needle in e[0].name.casefold())

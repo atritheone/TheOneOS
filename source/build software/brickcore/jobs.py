@@ -1,6 +1,7 @@
 """Typed Runner jobs. Every private operation goes back through the broker."""
 
 import base64
+import codecs
 import contextlib
 import time
 
@@ -25,10 +26,19 @@ def request(ctx, method, **fields):
     return response
 
 
-def lookup(ctx, key):
+def lookup(ctx, key, *, following=False):
     if key in ctx.jobs:
         return key
     matches = [k for k, row in ctx.jobs.items() if key in (str(row["pid"]), row["name"], row["order"])]
+    if following and not key.startswith("%") and not key.isdigit():
+        target = key.casefold()
+        names = {k: row["name"].casefold() for k, row in ctx.jobs.items()}
+        matches = [k for k, name in names.items() if target in (name, name.removesuffix(".py"))]
+        if not matches:
+            matches = [k for k, name in names.items() if target in name]
+        if len(matches) > 1:
+            running = [k for k in matches if request(ctx, "get", job=k)["job"]["state"] == "running"]
+            matches = running or matches
     if len(matches) > 1:
         raise Fault("ambiguous_operation", choices=matches)
     if not matches:
@@ -112,6 +122,73 @@ def captured(ctx, key, last=None):
         except UnicodeError:
             values.append({"stream": stream, "base64": base64.b64encode(raw).decode("ascii")})
     return values, job, data
+
+
+def follow(ctx, key, args):
+    """Tail both owned streams from their current byte offsets, never stopping the job."""
+    job = request(ctx, "get", job=key)["job"]
+    streams = ("stdout", "stderr")
+    offsets = {s: job[s + "_bytes"] for s in streams}
+    console = getattr(ctx.host, "console", None)
+    live = ctx.gui or console is not None
+    errors = "replace" if live else "surrogateescape"
+    decoders = {s: codecs.getincrementaldecoder("utf8")(errors) for s in streams}
+    rows = []
+
+    def emit(stream, block, final=False):
+        text = decoders[stream].decode(block, final=final)
+        if not text:
+            return
+        if live:
+            ctx.host.guiprint(("stderr  " if stream == "stderr" else "") + text.removesuffix("\n"))
+            return
+        try:
+            text.encode("utf8")
+            row = {"stream": stream, "text": text}
+        except UnicodeEncodeError:
+            raw = text.encode("utf8", "surrogateescape")
+            row = {"stream": stream, "base64": base64.b64encode(raw).decode("ascii")}
+        rows.append(row)
+        if getattr(ctx, "emit_log", None):
+            ctx.emit_log(row)
+
+    end = time.monotonic() + seconds(args, 600)
+    if live and (ctx.gui or console.terminal):
+        ctx.host.guiprint(f"> following {key}, press ctrl-s to stop")
+    control = console.follow_keys() if console else contextlib.nullcontext()
+    with control as stop:
+        while True:
+            ctx.tick()
+            if (stop and stop()) or (ctx.gui and not console and ctx.host.followstop()):
+                break
+            for stream in streams:
+                # Read only up to this poll's snapshot. A write during a read
+                # must not advance either cursor past the other stream's final poll.
+                available = job[stream + "_bytes"]
+                while offsets[stream] < available:
+                    ctx.tick()
+                    reply = request(ctx, "log", job=key, stream=stream, offset=offsets[stream])
+                    block = base64.b64decode(reply["data"], validate=True)[: available - offsets[stream]]
+                    if not block:
+                        raise Fault("log_unavailable")
+                    offsets[stream] += len(block)
+                    ctx.tick(size=len(block))
+                    emit(stream, block)
+            remaining = end - time.monotonic()
+            if job["state"] != "running" or remaining <= 0:
+                break
+            job = request(ctx, "get", job=key, wait_ms=max(1, min(80, int(remaining * 1000))))["job"]
+    for stream in streams:
+        emit(stream, b"", final=True)
+    return result(
+        rows,
+        "log",
+        job=key,
+        exit=job["exit"],
+        dropped=job["dropped"],
+        status="partial" if any(job["dropped"].values()) else "ok",
+        schema="log",
+    )
 
 
 def completion(job, rows=None):
@@ -225,8 +302,26 @@ def perform(ctx, name, a, incoming):
         key = lookup(ctx, incoming[0]["id"])
     else:
         try:
-            key = lookup(ctx, a["target"])
+            key = lookup(ctx, a["target"], following=name == "follow log")
         except Fault as e:
+            if (
+                name == "follow log"
+                and e.code == "job_unavailable"
+                and ctx.gui
+                and hasattr(ctx.host, "followlog")
+            ):
+                # Desktop operations created outside this shell use the native
+                # operation registry. Keep that lookup off the headless channel.
+                end = time.monotonic() + seconds(a, 600)
+
+                def stop():
+                    ctx.tick()
+                    return time.monotonic() >= end or ctx.host.followstop()
+
+                code = ctx.host.followlog([a["target"]], stop=stop)
+                return result(
+                    code="log" if not code else "job_unavailable", status="failed" if code else "ok"
+                )
             if ctx.host and name == "operation details" and e.code == "job_unavailable":
                 return ctx.legacy(name, [a["target"]])
             raise
@@ -236,13 +331,9 @@ def perform(ctx, name, a, incoming):
         request(ctx, "stop", job=key)
         job = wait(ctx, key, 2)
         return result([job], "stopped", job=key, exit=job["exit"])
-    if name in ("read its log", "read log", "follow log"):
-        if name == "follow log":
-            try:
-                wait(ctx, key, seconds(a))
-            except Fault as error:
-                if error.code != "wait_timed_out":
-                    raise
+    if name == "follow log":
+        return follow(ctx, key, a)
+    if name in ("read its log", "read log"):
         rows, job, _ = captured(ctx, key, a.get("last"))
         return result(
             rows,

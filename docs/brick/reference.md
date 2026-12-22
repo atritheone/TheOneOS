@@ -2,7 +2,7 @@
 
 [Start here](README.md) · [Protocol and operation](implementation.md) · [Full machine-readable grammar](catalogue.json)
 
-**235 directives and 79 aliases**. Each example is parsed by the same registry as the shell. Replace sample paths and IDs with your own. Examples show syntax. They can change data, run software or control the operating system.
+**235 directives and 82 aliases**. Each example is parsed by the same registry as the shell. Replace sample paths and IDs with your own. Examples show syntax. They can change data, run software or control the operating system.
 
 Ask for `help replace` to see legal endings in order. The JSON catalogue also gives the stable ID, typed arguments, mutual exclusions, limits, error codes and input requirements. Use `list directives available here` to check the current session.
 
@@ -56,9 +56,9 @@ The last column gives the effect and default result type. A selected format or p
 | `check file` | `check file app.log`<br>Test whether a path names a readable regular file. Permission failures are errors. | read · predicate |
 | `check path` | `check path settings.json for writing`<br>Test for a file or tier. A missing path yields false and can select an otherwise branch. | read · predicate |
 | `check tier` | `check tier build`<br>Test whether a path names a readable tier. Use for writing to check write access too. | read · predicate |
-| `compare` | `compare project with reference showing names only`<br>Compare two files or two trees. Equal and different are valid outcomes. Missing inputs fail. | read · difference |
+| `compare` | `compare project with reference showing names only`<br>Compare two files or tiers. Equal inputs succeed. Differences fail with code different and retain the diff. | read · difference |
 | `convert` | `convert notes.txt to utf8 with windows line endings`<br>Rewrite a UTF-8 text file with a chosen line ending convention. | write · change · preview |
-| `copy`<br>`co` | `copy app.log to archive/next.log as a preview`<br>Copy a file | write · change · preview |
+| `copy`<br>`co` | `copy app.log to archive/next.log as a preview`<br>Duplicate an existing file beside it, numbering further copies. Use to for an explicit destination. | write · change · preview |
 | `copy tier`<br>`cpt` | `copy tier project to backup as a preview`<br>Copy a tier | write · change · preview |
 | `create`<br>`cr` | `create test.txt`<br>Create a new empty file. With if missing, leave an existing file and its timestamp intact. | write · change · preview |
 | `create tier`<br>`crt` | `create tier work/inbox/ready with parents`<br>Create a tier. Add with parents for missing ancestors and if missing for a repeatable request. | write · change · preview |
@@ -69,7 +69,7 @@ The last column gives the effect and default result type. A selected format or p
 | `discard plan` | `discard plan P7`<br>Drop a preview without applying its changes. | session · record |
 | `empty` | `empty permanently`<br>Empty the rubbish | irreversible · record |
 | `expose tier`<br>`et` | `expose tier`<br>Open one tier including hidden items | read · path |
-| `expose tiers`<br>`ets` | `expose tiers`<br>Open tiers recursively including hidden items | read · path |
+| `expose tiers`<br>`ets` | `expose tiers`<br>Show the indented tree including hidden files and tiers. | read · path |
 | `follow` | `follow app.log for 30 seconds`<br>Collect new UTF-8 text appended to a file during the given time. | read · line |
 | `forget saved tier` | `forget saved tier project`<br>Remove a saved name without changing the tier or its contents. | session · record |
 | `format` | `format config.json as json`<br>Validate and indent a JSON document. Duplicate keys are ambiguous and fail validation. | write · change · preview |
@@ -81,7 +81,7 @@ The last column gives the effect and default result type. A selected format or p
 | `move`<br>`mo` | `move notes.txt to archive as a preview`<br>Move a file | write · change · preview |
 | `move tier`<br>`mvt` | `move tier project to backup as a preview`<br>Move a tier | write · change · preview |
 | `open tier`<br>`ot` | `open tier`<br>Open one tier | read · path |
-| `open tiers`<br>`ots` | `open tiers`<br>Open tiers recursively | read · path |
+| `open tiers`<br>`ots` | `open tiers`<br>Show an indented tree with tiers first. Use up to 1 level to show only the immediate children. | read · path |
 | `read` | `read app.log from 2 to 3 with numbers`<br>Line and byte ranges start at 1 and include the end. Binary reads return base64. Attach input separately. | read · line |
 | `recover changes` | `recover changes`<br>Restore only recorded post-images. Newer edits require review. | write · record |
 | `remember this tier as` | `remember this tier as project`<br>Name the working tier for later use in this session. | session · record |
@@ -97,9 +97,9 @@ The last column gives the effect and default result type. A selected format or p
 | `save bytes to` | `save bytes to image.bin from input`<br>Write the verified bytes of an upload without text decoding. | write · change · preview |
 | `save text to` | `save text to notes.txt from input`<br>Write attached UTF-8 text exactly, without adding a line break. Request replacing to overwrite. | write · change · preview |
 | `search`<br>`s` | `search "timeout" in logs with 2 lines around`<br>Literal search ignores case by default. Patterns allow classes, anchors, escapes and dots. One row per matching line. | read · match |
-| `search files` | `search files "*.txt" in work`<br>Find file names recursively using a substring or a declared name pattern. | read · path |
-| `search names` | `search names "readme" in project`<br>Find both files and tiers recursively by name. | read · path |
-| `search tiers` | `search tiers "settings" in project`<br>Find tier names recursively using a substring or a declared name pattern. | read · path |
+| `search files`<br>`s files` | `search files "*.txt" in work`<br>Find file names recursively by substring or pattern, ignoring case. Use reveal to include hidden entries. | read · path |
+| `search names`<br>`s names` | `search names "readme" in project`<br>Find both files and tiers recursively by name. | read · path |
+| `search tiers`<br>`s tiers` | `search tiers "settings" in project`<br>Find tier names recursively using a substring or a declared name pattern. | read · path |
 | `show change` | `show change C8`<br>Look up a retained change by ID, including paths, state and any recovery conflicts. | read · record |
 | `show changes in plan` | `show changes in plan P7`<br>Inspect the selected paths, fingerprints, match counts and available diffs of a live preview. | read · record |
 | `show details` | `show details project without counting contents`<br>Show file or tier details | read · path |
@@ -154,7 +154,7 @@ The last column gives the effect and default result type. A selected format or p
 | Directive and aliases | Example | Effect and result |
 |---|---|---|
 | `cancel request` | `cancel request R9`<br>Interrupt a currently executing request by sending this single directive on the same connection. | stop · record |
-| `follow log` | `follow log J4 for 20 seconds`<br>Wait for completion or the given duration and collect the retained output so far. | read · log |
+| `follow log` | `follow log %1`<br>Follow new operation output until completion or the requested duration. Press Ctrl+S to stop following in Brick. Use read log for earlier output. | read · log |
 | `forget environment` | `forget environment BRICK_STUDY`<br>Remove a session value from the environment of future children. | session · record |
 | `list operations`<br>`lo` | `list operations started here`<br>List visible operations, optionally limiting results to those started in this session. | read · operation |
 | `operation details`<br>`od` | `operation details J4`<br>Inspect a job's identity, state, exit and retained output counts. | read · operation |
@@ -175,7 +175,7 @@ The last column gives the effect and default result type. A selected format or p
 |---|---|---|
 | `build project` | `build project`<br>Launch the selected project's build.py using Runner. Review project code before running it. | launch · build |
 | `check project` | `check project`<br>Compile the project's Python sources to report syntax errors without executing them. | read · diagnostic |
-| `check syntax` | `check syntax project`<br>Compile a Python source or recursively inspect a tier without executing code. Report file, line and column. | read · diagnostic |
+| `check syntax` | `check syntax project`<br>Check Python syntax recursively without running code. Extensions ignore case. Use reveal to include hidden files. | read · diagnostic |
 | `find definition` | `find definition "syntaxpaths" in project`<br>Find Python definitions and assignments by spelling. This is a lexical search. | read · symbol |
 | `find references to` | `find references to "syntaxpaths" in project`<br>Find Python name loads and attribute reads by spelling. Dynamic references may be absent. | read · symbol |
 | `format project` | `format project as a preview`<br>Trim trailing spaces and add final newlines only where the Python syntax tree stays identical. | write · record · preview |
