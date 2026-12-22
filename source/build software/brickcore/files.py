@@ -608,7 +608,10 @@ def perform(ctx, name, a, incoming):
             "search files": "file",
             "search tiers": "tier",
         }.get(name)
-        options = dict(a, hidden=a.get("hidden") or name.startswith("expose "))
+        revealed = name in ("open tier", "open tiers", "list files", "list tiers") and (
+            getattr(ctx, "revealed", False) or (ctx.gui and getattr(ctx.host, "SHOWHIDDEN", False))
+        )
+        options = dict(a, hidden=a.get("hidden") or revealed or name.startswith("expose "))
         needle = None
         if name.startswith("search ") and not any(c in options["matching"] for c in "*?["):
             needle = options.pop("matching").casefold()

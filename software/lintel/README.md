@@ -38,7 +38,13 @@ help run
 run software.py behind
 ```
 
-The first line shows the current tier. Try `ct 2/` to switch to the Windows drive, then `ot` to list its contents. The heading stays at `2/` while the listing scrolls. Use `return to previous tier` to go back.
+The fixed header shows the current tier, even when you scroll back to output from another drive. Try `ct 2/` to switch to Windows, then `ot` to list its contents. Use `return to previous tier` to go back.
+
+`open tier` (`ot`) and `expose tier` (`et`) display names only, alphabetized within two groups, tiers first and files second. `et` also shows hidden entries. `reveal` toggles hidden entries for `ot`. The JSON commands keep full paths, kinds and sizes.
+
+Use the mouse wheel or Page Up and Page Down to scroll. Ctrl+Home jumps to the oldest output and Ctrl+End returns to the prompt. Typing also returns to the prompt and keeps any unfinished directive. Hold Shift while dragging to select text in Windows Terminal. Ctrl+L clears the screen and its scrollback.
+
+The interactive shell keeps up to 10,000 rows of output in memory. Closing the shell returns to the previous terminal screen. Piped commands and JSON sessions use ordinary streams.
 
 Tab completes directives and filenames. The up and down arrows recall commands. Right accepts the grey suggestion. Ctrl+C interrupts and Ctrl+D at an empty prompt closes the shell. A leading space leaves a directive out of interactive history.
 

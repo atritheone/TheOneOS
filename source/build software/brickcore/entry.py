@@ -60,6 +60,27 @@ def create(host, gui):
     return engine
 
 
+def tier_listing(reply):
+    last = next((s for s in reversed(reply["steps"]) if s["status"] != "skipped"), {})
+    return last.get("directive") in ("open tier", "expose tier") and last.get("code") == "listed"
+
+
+def human_reply(engine, reply):
+    # Join the pages before grouping names. The JSON protocol keeps its
+    # original order, fields and page boundaries.
+    if engine.ctx.gui and not tier_listing(reply):
+        return reply
+    while reply["next"]:
+        page = engine.run(op="page", cursor=reply["next"])
+        if page["status"] != "ok":
+            return page
+        reply["items"].extend(page["items"])
+        reply.update(
+            next=page["next"], complete=page["complete"], rows=len(reply["items"]), reason=page["reason"]
+        )
+    return reply
+
+
 def display_rows(reply):
     """Format known schemas. Arbitrary file data never becomes display instructions."""
     schema = reply.get("schema", "").split(".")[0]
@@ -82,6 +103,10 @@ def display_rows(reply):
                 )
         return
     last = next((s for s in reversed(reply["steps"]) if s["status"] != "skipped"), {})
+    if schema == "path" and tier_listing(reply):
+        for row in sorted(reply["items"], key=lambda item: (item["kind"] != "tier", item["name"].casefold())):
+            yield row["name"]
+        return
     for row in reply["items"]:
         if not isinstance(row, dict):
             yield json.dumps(row, ensure_ascii=False, default=str)
@@ -248,7 +273,12 @@ def render(host, reply, *, context=None, columns=110):
         host.guiprint(
             "> " + (reply.get("message") or reply["code"].replace("_", " ")), colour=host.ERRORCOLOUR
         )
-    elif not reply["items"] and reply["status"] == "ok" and reply["code"] != "cleared":
+    elif (
+        not reply["items"]
+        and reply["status"] == "ok"
+        and reply["code"] != "cleared"
+        and not tier_listing(reply)
+    ):
         host.guiprint("> " + reply["code"].replace("_", " "))
     if reply["next"]:
         host.guiprint("> read next page of " + reply["next"])
@@ -268,6 +298,7 @@ def gui(engine, text, *, call=None):
     width = getattr(getattr(host, "gfx", None), "_xres", 0)
     margin = sum(getattr(host, key, 0) for key in ("LEFTPAD", "SCROLLBAR_WIDTH", "SCROLLBAR_MARGIN"))
     columns = (width - margin) // max(1, getattr(host, "SPACEW", 1)) if width else 110
+    reply = human_reply(engine, reply)
     render(host, reply, context=ctx, columns=columns)
     return {"ok": reply["status"] == "ok", "code": reply["code"], "data": reply, "items": reply["items"]}
 

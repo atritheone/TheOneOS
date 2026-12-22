@@ -3,8 +3,10 @@
 import os
 import select
 import shutil
+import tempfile
 import time
 import unittest
+from pathlib import Path
 
 try:
     import pyte
@@ -35,6 +37,11 @@ class InteractiveTier(unittest.TestCase):
                 self.wait_for(lambda _: not self.proc.isalive(), timeout=5)
         finally:
             self.proc.close()
+            # pywinpty 3.1 marks a process closed on EOF before closing
+            # the two local sockets used by its reader thread.
+            self.proc.fileobj.close()
+            if hasattr(self.proc, "_server"):
+                self.proc._server.close()
 
     def wait_for(self, condition, timeout=15):
         data = ""
@@ -57,14 +64,13 @@ class InteractiveTier(unittest.TestCase):
             cursor = self.screen.cursor
             return (
                 "\x1b[?2004h" in data
-                and cursor.y >= 2
+                and cursor.y >= 4
                 and cursor.x == 2
                 and self.screen.display[cursor.y].startswith("> ")
             )
 
         self.wait_for(ready)
-        self.assertEqual(self.screen.display[0].rstrip(), tier)
-        self.assertEqual(self.screen.display[1].rstrip(), "")
+        self.assertEqual([s.rstrip() for s in self.screen.display[:4]], ["", tier, "", ""])
 
     def directive(self, text, tier):
         # Leading spaces keep these tests out of the user's history.
@@ -87,19 +93,70 @@ class InteractiveTier(unittest.TestCase):
         self.directive("ct 1/unknown-lintel-tier-3639", "2/Users")
         self.directive("return to previous tier", "2/")
         self.directive("help", "2/")
-        # A fixed scrolling region alone can leave the title in place but
-        # silently lose everything that has scrolled above the prompt.
-        history = ["".join(row[k].data for k in sorted(row)).rstrip() for row in self.screen.history.top]
-        self.assertIn("1/master/", history)
-        self.assertIn("2/Users/", history)
-        self.assertFalse(any(" bytes" in line for line in history if line.startswith("2/")))
+        # Scroll into drive 1's old output while the header stays on drive 2.
+        self.assertFalse(self.screen.history.top)
+        self.proc.write("\x1b[1;5H")
+        self.wait_for(lambda _: self.screen.display[4].rstrip() == ">  ot" and self.screen.cursor.hidden)
+        self.assertEqual(self.screen.display[1].rstrip(), "2/")
+        self.assertIn("master", [line.rstrip() for line in self.screen.display])
+        self.assertNotIn("1/master/", [line.rstrip() for line in self.screen.display])
+        self.proc.write("\x1b[6~")
+        self.wait_for(lambda _: self.screen.display[4].rstrip() != ">  ot")
+        self.assertEqual(self.screen.display[1].rstrip(), "2/")
+        self.proc.write("\x1b[5~")
+        self.wait_for(lambda _: self.screen.display[4].rstrip() == ">  ot")
+        self.resize(42, 9)
+        self.wait_for(lambda data: data and self.screen.display[4].rstrip() == ">  ot")
+        self.assertEqual(self.screen.display[1].rstrip(), "2/")
+        self.proc.write("\x1b[1;5F")
+        self.wait_for(lambda _: self.screen.display[-1].rstrip() == ">" and not self.screen.cursor.hidden)
+        self.assertEqual(self.screen.display[1].rstrip(), "2/")
+
+    def test_wheel_and_draft(self):
+        self.directive("ct 2/", "2/")
+        self.directive("help", "2/")
+        self.proc.write(" ct 1")
+        self.wait_for(lambda _: self.screen.display[-1].startswith(">  ct 1") and self.screen.cursor.x == 7)
+        bottom = self.screen.display.copy()
+        self.proc.write("\x1b[<64;12;4M")
+        self.wait_for(lambda _: self.screen.display[7:11] == bottom[4:8] and self.screen.cursor.hidden)
+        self.assertEqual(self.screen.display[:4], bottom[:4])
+        self.proc.write("\x1b[<65;12;4M")
+        self.wait_for(lambda _: self.screen.display == bottom and self.screen.cursor.x == 7)
+        self.proc.write("\x1b[5~")
+        self.wait_for(lambda _: self.screen.cursor.hidden)
+        self.proc.write("/\r")
+        self.wait_for_prompt("1/")
+
+    def test_program_transcript(self):
+        with tempfile.TemporaryDirectory(prefix="Lintel display ") as folder:
+            path = Path(folder).resolve() / "terminal.py"
+            if path.drive.casefold() != os.environ["SystemDrive"].casefold():
+                self.skipTest("requires a temporary folder on the Windows drive")
+            path.write_text(
+                'import sys\nprint("tty",sys.stdin.isatty(),sys.stdout.isatty(),sys.stderr.isatty())\n'
+                'print("first line")\nvalue=input("Your word? ")\n'
+                'print("reply",value)\nprint("last line", file=sys.stderr)\n'
+            )
+            self.proc.write(' run "2/' + "/".join(path.parts[1:]) + '"\r')
+            self.wait_for(lambda data: "Your word?" in data)
+            self.proc.write("test\r")
+            self.wait_for_prompt("1/")
+            self.directive("help", "1/")
+            self.proc.write("\x1b[1;5H")
+            self.wait_for(lambda _: "last line" in [line.rstrip() for line in self.screen.display])
+            transcript = "\n".join(self.screen.display)
+            self.assertIn("tty True True True", transcript)
+            self.assertIn("first line", transcript)
+            self.assertIn("reply test", transcript)
+            self.assertEqual(self.screen.display[1].rstrip(), "1/")
 
     def test_resize_and_clear(self):
         self.directive("ct master then ct development", "1/master/development")
         self.directive("ct 1/master then ct missing-lintel-tier-3639", "1/master")
         self.directive("ct development", "1/master/development")
         self.directive("clear", "1/master/development")
-        self.assertEqual(self.screen.cursor.y, 2)
+        self.assertEqual(self.screen.cursor.y, 4)
         self.proc.write(" ct 2/Us")
 
         def check_draft(tier):
@@ -108,7 +165,7 @@ class InteractiveTier(unittest.TestCase):
                 return (
                     data
                     and cursor.x == 10
-                    and self.screen.display[0].rstrip() == tier
+                    and self.screen.display[1].rstrip() == tier
                     and self.screen.display[cursor.y].startswith(">  ct 2/Us")
                 )
 
@@ -122,9 +179,9 @@ class InteractiveTier(unittest.TestCase):
         self.proc.write("ers\r")
         self.wait_for_prompt("2/Users")
         self.proc.write("\x0c")
-        self.wait_for(lambda data: data and self.screen.cursor.y == 2 and self.screen.cursor.x == 2)
-        self.assertEqual(self.screen.display[0].rstrip(), "2/Users")
-        self.assertEqual([s.rstrip() for s in self.screen.display[1:3]], ["", ">"])
+        self.wait_for(lambda data: data and self.screen.cursor.y == 4 and self.screen.cursor.x == 2)
+        self.assertEqual(self.screen.display[1].rstrip(), "2/Users")
+        self.assertEqual([s.rstrip() for s in self.screen.display[:5]], ["", "2/Users", "", "", ">"])
 
 
 if __name__ == "__main__":

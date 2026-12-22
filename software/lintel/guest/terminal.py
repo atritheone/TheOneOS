@@ -6,13 +6,15 @@ import contextlib
 import fcntl
 import io
 import os
+import re
 import select
 import shutil
 import signal
+import socket
+import subprocess
 import sys
 import termios
 import tty
-import unicodedata
 from pathlib import Path
 
 from brickcore import entry
@@ -21,15 +23,25 @@ from brickcore.context import Fault, result
 from brickcore.journal import Change
 from brickcore.language import tokens
 from host import history
+from operations import invocation
+from screen import (
+    ENTER,
+    ERASE,
+    ESC,
+    LEAVE,
+    RESET,
+    SCROLL,
+    SGR,
+    TEXT,
+    Screen,
+    safe,
+    width,
+)
 
-ESC = "\x1b"
-TEXT = ESC + "[38;2;239;239;239m"
 HINT = ESC + "[38;2;106;106;106m"
 RED = ESC + "[38;2;255;0;0m"
-RESET = ESC + "[0m"
 BOLD = ESC + "[1m"
 NORMAL = ESC + "[22m"
-ERASE = "\r" + ESC + "[2K"
 KEYS = {
     "[A": "up",
     "[B": "down",
@@ -48,19 +60,13 @@ KEYS = {
     "[4~": "end",
     "[1;5D": "prev",
     "[1;5C": "next",
+    "[5~": "pageup",
+    "[6~": "pagedown",
+    "[1;5H": "oldest",
+    "[1;5F": "latest",
     "[200~": "paste",
     "[201~": "endpaste",
 }
-
-
-def safe(value):
-    return "".join(c if c in "\n\t" or c.isprintable() else "�" for c in str(value))
-
-
-def width(text):
-    return sum(
-        0 if unicodedata.combining(c) else 2 if unicodedata.east_asian_width(c) in "FW" else 1 for c in text
-    )
 
 
 def emit(text):
@@ -118,7 +124,12 @@ def keys(resize=None):
             sequence, pending = sequence + pending[0], pending[1:]
             if sequence not in ("[", "O") and "@" <= sequence[-1] <= "~":
                 break
-        yield KEYS.get(sequence, "ignore")
+        mouse = re.fullmatch(r"\[<(\d+);\d+;\d+[Mm]", sequence)
+        if mouse:
+            button = int(mouse[1]) & ~28
+            yield {64: "wheelup", 65: "wheeldown"}.get(button, "ignore")
+        else:
+            yield KEYS.get(sequence, "ignore")
 
 
 @contextlib.contextmanager
@@ -126,81 +137,11 @@ def prompt():
     old = termios.tcgetattr(0)
     try:
         tty.setraw(0, termios.TCSANOW)
-        emit(ESC + "[?2004h")
+        emit("\x1b[?1006h\x1b[?1000h\x1b[?2004h")
         yield
     finally:
         termios.tcsetattr(0, termios.TCSANOW, old)
-        emit(RESET + ESC + "[?2004l")
-
-
-SAVE = ESC + "7"
-RESTORE = ESC + "8"
-HOME = ESC + "[H"
-RESET_REGION = ESC + "[r"
-
-
-def tier_label(value, columns):
-    """Fit one line, keeping the drive number and the end of long paths."""
-    text = safe(value).replace("\n", "�").replace("\t", "�")
-    available = max(1, columns - 1)
-    if width(text) <= available:
-        return text
-    prefix = text.partition("/")[0] + "/"
-    if width(prefix) + 1 >= available:
-        return prefix[:available]
-    space = available - width(prefix) - 1
-    start = len(text)
-    while start and width(text[start - 1]) <= space:
-        space -= width(text[start - 1])
-        start -= 1
-    return prefix + "…" + text[start:]
-
-
-class TierHeader:
-    """Keep the working tier above the transcript in an interactive VT."""
-
-    def __init__(self, ctx):
-        self.ctx = ctx
-        self.size = None
-        self.label = None
-        self.rows = 0
-
-    def paint(self, *, force=False):
-        size = shutil.get_terminal_size((80, 24))
-        label = tier_label(self.ctx.display(), size.columns)
-        if not force and (size, label) == (self.size, self.label):
-            return ""
-        geometry = size != self.size
-        self.size, self.label = size, label
-        # Leave room for at least two rows of input and output.
-        self.rows = min(2, max(0, size.lines - 2))
-        region = ESC + f"[{self.rows + 1};{size.lines}r" if self.rows else RESET_REGION
-        if not self.rows:
-            return SAVE + RESET_REGION + RESTORE
-        title = HOME + ERASE + TEXT + label + RESET
-        if self.rows == 2:
-            title += ESC + "[2;1H" + ERASE
-        return SAVE + (region if geometry or force else "") + title + RESTORE
-
-    def clear(self):
-        title = self.paint(force=True)
-        emit(RESET_REGION + ESC + "[2J" + HOME + title + ESC + f"[{self.rows + 1};1H")
-
-    def output(self, text):
-        # Scrolling inside fixed margins discards lines on many terminals.
-        # Move the body into the normal buffer for each batch so Windows
-        # Terminal keeps its own scrollback, then put the header back in place.
-        update = self.paint()
-        n = self.rows
-        if not n:
-            emit(update + text)
-            return
-        remove = SAVE + RESET_REGION + HOME + ESC + f"[{n}M" + RESTORE + ESC + f"[{n}A"
-        insert = "\r\n" * n + SAVE + HOME + ESC + f"[{n}L" + RESTORE
-        emit(remove + text + insert + self.paint(force=True))
-
-    def restore(self):
-        emit(SAVE + RESET_REGION + RESTORE + RESET)
+        emit(RESET + "\x1b[?2004l\x1b[?1000l\x1b[?1006l")
 
 
 class Console:
@@ -212,8 +153,8 @@ class Console:
         self.path = Path(self.host.HISTFILE)
         self.history = history(self.path) if self.ctx.gui else []
         self.keys = keys()
-        self.header = TierHeader(self.ctx) if self.terminal and self.ctx.gui else None
-        self.pending = None
+        self.screen = Screen(shutil.get_terminal_size((80, 24))) if self.terminal and self.ctx.gui else None
+        self.batching = False
 
     def remember(self, text):
         if not text or text.startswith(" ") or text in ("clear history", "exit", "log out"):
@@ -235,28 +176,31 @@ class Console:
         ink = RED if colour == self.host.ERRORCOLOUR else TEXT
         self.output(ink + (BOLD if bold else "") + safe(value) + RESET + "\n")
 
+    def redraw(self):
+        self.screen.resize(shutil.get_terminal_size((80, 24)))
+        emit(self.screen.frame(self.ctx.display()))
+
     def output(self, text):
-        if self.pending is not None:
-            self.pending.append(text)
-        elif self.header:
-            self.header.output(text)
-        else:
+        if not self.screen:
             emit(text)
+            return
+        # Only our own SGR styling can reach the screen. File contents
+        # and directive data have already passed through safe().
+        text = text.removeprefix(ERASE).replace("\r", "").removesuffix("\n")
+        for line in text.split("\n"):
+            self.screen.add(line)
+        if not self.batching:
+            self.redraw()
 
     @contextlib.contextmanager
     def batch(self):
-        if not self.header:
-            yield
-            return
-        self.pending = []
+        self.batching = True
         try:
             yield
         finally:
-            lines, self.pending = self.pending, None
-            if lines:
-                self.output("".join(lines))
-            else:
-                emit(self.header.paint())
+            self.batching = False
+            if self.screen:
+                self.redraw()
 
     def view(self, ctx, name):
         # The same One OS Pillow build as Viewer. A VT cell holds two pixels
@@ -264,7 +208,9 @@ class Console:
         from PIL import Image, ImageOps
 
         terminal = shutil.get_terminal_size((80, 24))
-        frame = (max(1, min(240, terminal.columns - 1)), max(2, min(240, terminal.lines * 2 - 8)))
+        # Leave a row each for the result and the next prompt.
+        rows = self.screen.body if self.screen else terminal.lines
+        frame = (max(1, min(240, terminal.columns - 1)), max(2, min(240, (rows - 2) * 2)))
         raw = ctx.read(ctx.resolve(name))
         try:
             with Image.open(io.BytesIO(raw)) as image:
@@ -277,13 +223,15 @@ class Console:
         except (Image.DecompressionBombError, OSError, ValueError) as error:
             raise Fault("invalid_image") from error
         pixels = canvas.load()
+        rows = []
         for y in range(0, canvas.height, 2):
             cells = []
             for x in range(canvas.width):
                 r, g, b = pixels[x, y]
                 r2, g2, b2 = pixels[x, y + 1]
                 cells.append(f"\x1b[38;2;{r};{g};{b};48;2;{r2};{g2};{b2}m▀")
-            emit("".join(cells) + RESET + "\n")
+            rows.append("".join(cells) + RESET)
+        self.output("\n".join(rows) + "\n")
         return result(code="displayed")
 
     def copy(self, text):
@@ -293,8 +241,9 @@ class Console:
         emit(ESC + "]52;c;" + base64.b64encode(raw).decode("ascii") + "\x07")
 
     def clear(self):
-        if self.header:
-            self.header.clear()
+        if self.screen:
+            self.screen.clear()
+            self.redraw()
         elif self.terminal:
             emit(ESC + "[2J" + ESC + "[H")
 
@@ -373,7 +322,7 @@ class Console:
     def draw(self, text, pos, *, final=False):
         # Horizontally scroll only the input while editing. Show the entire
         # original line in scrollback on Enter, even after a terminal resize.
-        cells = max(4, shutil.get_terminal_size((80, 24)).columns - 3)
+        cells = max(1, shutil.get_terminal_size((80, 24)).columns - 3)
         start, end = 0, len(text)
         hint = ""
         if not final:
@@ -414,10 +363,22 @@ class Console:
                 if key == "eof":
                     return None
                 if key == "resize":
-                    if self.header:
-                        emit(self.header.paint())
+                    if self.screen:
+                        self.redraw()
+                        if not self.screen.back:
+                            self.draw(text, pos)
+                    continue
+                if key == "ignore":
+                    continue
+                if self.screen and key in SCROLL and not pasting:
+                    self.screen.scroll(key)
+                    self.redraw()
+                    if not self.screen.back:
                         self.draw(text, pos)
                     continue
+                if self.screen and self.screen.back:
+                    self.screen.scroll("latest")
+                    self.redraw()
                 if key == "paste":
                     pasting = True
                     continue
@@ -435,7 +396,6 @@ class Console:
                     self.output(ERASE + "> ^C\r\n")
                     return ""
                 elif key == "\x04" and not text:
-                    emit("\r\n")
                     return None
                 elif key == "\x0c":
                     self.clear()
@@ -490,6 +450,54 @@ class Console:
                     pos += 1
                 self.draw(text, pos)
 
+    def foreground(self, arguments, options):
+        # Keep all three terminal handles intact. Only program writes go
+        # into the transcript, never keystrokes or terminal echo.
+        reader, writer = socket.socketpair()
+        with reader, writer:
+            fd = writer.fileno()
+            command = invocation(["--transcript", str(fd), *arguments])
+            with subprocess.Popen(command, pass_fds=(fd,), **options) as program:
+                writer.close()
+                try:
+                    self.record_program(program, reader)
+                    return program.wait()
+                except KeyboardInterrupt:
+                    program.kill()
+                    raise Fault("cancelled", status="cancelled") from None
+                except BaseException:
+                    program.kill()
+                    raise
+
+    def record_program(self, program, reader):
+        decoder = codecs.getincrementaldecoder("utf8")("replace")
+        tail = ""
+
+        def record(line):
+            self.screen.add(safe(SGR.sub("", line.removesuffix("\r").rsplit("\r", 1)[-1])))
+
+        try:
+            while True:
+                if not select.select([reader], [], [], 0.1)[0]:
+                    if program.poll() is not None:
+                        break
+                    continue
+                data = reader.recv(65536)
+                if not data:
+                    break
+                *lines, tail = (tail + decoder.decode(data)).split("\n")
+                for line in lines:
+                    record(line)
+                if len(tail) > 65536:
+                    record(tail)
+                    tail = ""
+        finally:
+            tail += decoder.decode(b"", final=True)
+            if tail:
+                record(tail)
+            self.screen.previous = None
+            self.redraw()
+
     def edit(self, ctx, name):
         path = ctx.resolve(name, write=True)
         old = ctx.read(path).decode("utf-8") if path.is_file() else ""
@@ -500,6 +508,9 @@ class Console:
         try:
             while True:
                 line = input()
+                if self.screen:
+                    self.screen.add(safe(line))
+                    self.screen.previous = None
                 if line == ".":
                     break
                 lines.append(line)
@@ -515,14 +526,7 @@ class Console:
         reply = self.engine.run(text)
         if self.host.exit:
             return 0
-        if not self.ctx.gui:
-            while reply["next"]:
-                page = self.engine.run(op="page", cursor=reply["next"])
-                if page["status"] != "ok":
-                    reply = page
-                    break
-                reply["items"].extend(page["items"])
-                reply["next"] = page["next"]
+        reply = entry.human_reply(self.engine, reply)
         # Plain foreground programs keep their two byte streams and exit
         # code when a Windows process calls Lintel. JSON always uses receipts.
         steps = reply["steps"]
@@ -562,22 +566,21 @@ class Console:
             entry.render(self.host, reply, context=self.ctx, columns=columns)
 
     def interact(self):
-        if not self.header:
+        if not self.screen:
             return self.loop()
         with resize_events() as resize:
             self.keys = keys(resize)
             try:
-                self.header.clear()
+                emit(ENTER)
+                self.redraw()
                 return self.loop()
             finally:
-                self.header.restore()
+                emit(LEAVE)
 
     def loop(self):
         self.host.services.start(self)
         while not self.host.exit:
             try:
-                if self.header:
-                    emit(self.header.paint())
                 text = self.read()
                 if text is None:
                     break

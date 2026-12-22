@@ -299,6 +299,30 @@ internal static class Setup {
         Console.WriteLine(Run(command, null, "--version"));
         Console.WriteLine("Choose The One OS in Windows Terminal, or type lintel in a new console.");
     }
+    static void CleanStaging() {
+        // Windows can briefly hold the launcher after the smoke test exits.
+        // Retry just the installer-owned files. Cleanup cannot change the
+        // result of a completed installation or hide an earlier failure.
+        for (int attempt = 0; attempt < 6; ++attempt) {
+            if (attempt > 0) Thread.Sleep(50 << (attempt - 1));
+            for (int i = Staged.Count - 1; i >= 0; --i) {
+                try {
+                    File.Delete(Staged[i]);
+                    Staged.RemoveAt(i);
+                } catch (IOException) { }
+                  catch (UnauthorizedAccessException) { }
+            }
+            try {
+                if (!Directory.Exists(Temp)) return;
+                if (Staged.Count == 0) {
+                    Directory.Delete(Temp, false);
+                    return;
+                }
+            } catch (IOException) { }
+              catch (UnauthorizedAccessException) { }
+        }
+        Console.Error.WriteLine("Lintel setup could not remove temporary files in " + Temp);
+    }
     static int Main(string[] args) {
         bool quiet = args.Length == 1 && args[0] == "--quiet";
         try {
@@ -332,10 +356,7 @@ internal static class Setup {
             Console.Error.WriteLine("Lintel setup: " + error.Message);
             return 1;
         } finally {
-            foreach (string item in Staged) {
-                try { File.Delete(item); } catch (IOException) { }
-            }
-            try { if (Directory.Exists(Temp)) Directory.Delete(Temp, false); } catch (IOException) { }
+            CleanStaging();
             if (args.Length == 0 && !Console.IsInputRedirected && !Console.IsOutputRedirected) {
                 Console.WriteLine("Press Enter to close.");
                 Console.ReadLine();

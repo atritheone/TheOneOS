@@ -8,7 +8,7 @@ from pathlib import Path
 from types import SimpleNamespace
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "source/build software"))
-from brickcore.entry import display_rows, help_lines, render
+from brickcore.entry import display_rows, help_lines, human_reply, render
 from brickcore.guide import BRIEF, brief
 from brickcore.protocol import Engine
 from catalogue import shipped
@@ -51,11 +51,21 @@ class HelpTests(unittest.TestCase):
         self.assertIn("change tier <path>", messages)
         self.assertIn("Examples", messages)
 
-    def test_tier_lists_paths_but_retains_sizes_for_queries(self):
+    def test_single_tier_shows_names_but_retains_paths_and_sizes_for_queries(self):
         root = self.engine.ctx.cwd
         (root / "DumpStack.log").write_bytes(b"x" * 8192)
         (root / "folder").mkdir()
-        for directive in ("open tier", "ot", "expose tier", "open tiers", "list files"):
+        (root / "Zebra").mkdir()
+        (root / ".hidden").write_text("hidden")
+        (root / "alpha").touch()
+        names = ["folder", "Zebra", "alpha", "DumpStack.log"]
+        for directive in ("open tier", "ot", "expose tier", "et"):
+            reply = self.engine.run(directive)
+            expected = names[:2] + [".hidden"] + names[2:] if directive.startswith("e") else names
+            self.assertEqual(list(display_rows(reply)), expected)
+            row = next(item for item in reply["items"] if item["name"] == "DumpStack.log")
+            self.assertEqual((row["path"], row["size"]), ("1/DumpStack.log", 8192))
+        for directive in ("open tiers", "list files"):
             with self.subTest(directive=directive):
                 reply = self.engine.run(directive)
                 lines = list(display_rows(reply))
@@ -65,8 +75,24 @@ class HelpTests(unittest.TestCase):
                     self.assertIn("1/folder/", lines)
                 row = next(item for item in reply["items"] if item["name"] == "DumpStack.log")
                 self.assertEqual(row["size"], 8192)
-        self.assertEqual(list(display_rows(self.engine.run("list files then keep size"))), ["8192"])
+        self.assertEqual(list(display_rows(self.engine.run("list files then keep size"))), ["0", "8192"])
         self.assertIn("size 8192", " ".join(display_rows(self.engine.run("show details DumpStack.log"))))
+
+    def test_tier_grouping_spans_pages_and_empty_tiers_are_quiet(self):
+        root = self.engine.ctx.cwd
+        self.engine.ctx.gui = True
+        messages = []
+        host = SimpleNamespace(guiprint=lambda text, **_: messages.append(text))
+        (root / "empty").mkdir()
+        render(host, self.engine.run("ot empty"))
+        self.assertEqual(messages, [])
+        for name in ("a_file", "b_file", "c_file"):
+            (root / name).touch()
+        reply = self.engine.run("ot", page_rows=2)
+        self.assertTrue(reply["next"])
+        all_rows = human_reply(self.engine, reply)
+        self.assertIsNone(all_rows["next"])
+        self.assertEqual(list(display_rows(all_rows)), ["empty", "a_file", "b_file", "c_file"])
 
     def test_category_filter_and_ordinary_data(self):
         reply = self.engine.run("help tiers")

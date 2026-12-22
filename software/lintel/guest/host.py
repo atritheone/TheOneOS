@@ -16,7 +16,7 @@ import time
 from pathlib import Path
 
 import modules
-from brickcore import changes, files, jobs, native, system
+from brickcore import changes, jobs, native, system
 from brickcore.context import Fault, ident, inside, result
 from brickcore.journal import persist
 from operations import PROC, Operations, invocation
@@ -91,10 +91,6 @@ class Host:
 
     def provide(self, ctx, step, a, incoming):
         name = step.name
-        if name in ("open tier", "open tiers", "list files", "list tiers") and getattr(
-            ctx, "revealed", False
-        ):
-            return files.perform(ctx, name, dict(a, hidden=True), incoming)
         if name == "read service log":
             return self.services.read(a)
         if name in ("list drives", "drive details"):
@@ -131,14 +127,17 @@ class Host:
             if len(args) > 6 or any(len(v.encode()) > 256 or "\n" in v or "\r" in v for v in args):
                 raise Fault("invalid_arguments")
             ctx.verify()
-            with subprocess.Popen(
-                invocation([str(path), *args]), cwd=ctx.cwd, env={**os.environ, **ctx.environment}
-            ) as program:
-                try:
-                    code = program.wait()
-                except KeyboardInterrupt:
-                    program.kill()
-                    raise Fault("cancelled", status="cancelled") from None
+            options = {"cwd": ctx.cwd, "env": {**os.environ, **ctx.environment}}
+            arguments = [str(path), *args]
+            if ctx.gui and self.console and self.console.screen:
+                code = self.console.foreground(arguments, options)
+            else:
+                with subprocess.Popen(invocation(arguments), **options) as program:
+                    try:
+                        code = program.wait()
+                    except KeyboardInterrupt:
+                        program.kill()
+                        raise Fault("cancelled", status="cancelled") from None
             return result(
                 code="exited" if not code else "nonzero_exit",
                 status="ok" if not code else "failed",

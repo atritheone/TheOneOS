@@ -129,13 +129,18 @@ class LintelTests(unittest.TestCase):
             ["1/", "1/master", "1/master"],
         )
 
-    def test_plain_tier_shows_paths_only(self):
+    def test_plain_tier_shows_names_only(self):
         file = self.root / "DumpStack.log"
         file.write_bytes(b"x" * 8192)
         (self.root / "folder").mkdir()
-        for directive in ("open tier", "ot"):
+        (self.root / ".private").touch()
+        (self.root / "Zebra").mkdir()
+        (self.root / "a file").touch()
+        for directive in ("open tier", "ot", "expose tier", "et"):
             listing = plain("--local", directive, cwd=self.root)
-            self.assertCountEqual(listing.splitlines(), [numbered(file), self.tier + "/folder/"])
+            hidden = [".private"] if directive.startswith("e") else []
+            self.assertEqual(listing.splitlines(), ["folder", "Zebra", *hidden, "a file", "DumpStack.log"])
+        self.assertEqual(plain("--local", "ot folder", cwd=self.root), "")
         listing = receipt("open tier", "--local", "--cd", self.tier)
         info = next(item for item in listing["items"] if item["path"] == numbered(file))
         self.assertEqual(info["size"], 8192)
