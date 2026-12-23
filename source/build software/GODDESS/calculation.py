@@ -166,6 +166,25 @@ def coin_streak_answer(count):
 
 
 def simple_probability(question):
+    deliveries = re.fullmatch(
+        rf'({COUNT}) deliveries are independent\. each delivery has a ({NUMBER}){PERCENT} chance of being late\. '
+        rf'(?:for the ({COUNT}) deliveries, )?what is the probability (?:that )?at least one is late'
+        r'(?:\? give the result as a percentage)?', question,
+    )
+    if deliveries:
+        count, rate, repeated_count = deliveries.groups()
+        count = int(SMALL_NUMBERS.get(count, count))
+        if repeated_count and int(SMALL_NUMBERS.get(repeated_count, repeated_count)) != count:
+            return 'HOW MANY DELIVERIES SHOULD I INCLUDE?'
+        rate = Fraction(rate) / 100
+        if rate > 1:
+            return 'WHAT IS THE CHANCE OF ONE LATE DELIVERY? THE PERCENTAGE MUST BE BETWEEN 0 AND 100.'
+        if count <= 64:
+            probability = 1 - (1 - rate) ** count
+            result = receipt(probability, exact_fraction=True)
+            result['explanation'] = (f'THE PROBABILITY IS {format_value(probability * 100)}%. '
+                                     'I SUBTRACTED THE CHANCE THAT ALL DELIVERIES ARE ON TIME FROM ONE.')
+            return result
     occurrence = re.fullmatch(
         rf'an? ([a-z]+) or ([a-z]+) light turns on independently on each of ({COUNT}) trials '
         r'and both colou?rs are equally likely\. what is the probability of at least one ([a-z]+) light', question,

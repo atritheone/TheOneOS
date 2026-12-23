@@ -670,7 +670,7 @@ class Worker:
             self.unload()
         cold = self.model is None
         if self.args.mode == 'optimized':
-            from goddess_gguf import GgufBackend, GPU_START_MIB, MODEL_DIRECTORY, free_vram_mib
+            from goddess_gguf import GgufBackend, GPU_START_MIB, free_vram_mib, model_files
             if cold:
                 if self.gpu_guard is not None:
                     self.gpu_guard.prepare(cancelled)
@@ -678,12 +678,8 @@ class Worker:
                 if free is not None and free < GPU_START_MIB:
                     return {'status': 'resource_pressure',
                             'answer': "I NEED MORE FREE MEMORY ON THE DESKTOP GPU TO ANSWER THAT."}
-                default_model = MODEL_DIRECTORY / 'goddess-e4b-02-Q5_K_M.gguf'
-                model_path = Path(os.environ.get('T1OS_GODDESS_GGUF', default_model))
-                draft = MODEL_DIRECTORY / 'mtp-gemma-4-E4B-it-Q8_0.gguf'
-                if model_path != default_model or os.environ.get('T1OS_GODDESS_DISABLE_MTP') == '1' or not draft.is_file():
-                    draft = None
-                self.model = GgufBackend(model_path, draft=draft, draft_tokens=1, log=self.args.gguf_log)
+                model_path, lora, draft = model_files()
+                self.model = GgufBackend(model_path, lora=lora, draft=draft, draft_tokens=1, log=self.args.gguf_log)
                 self.last_pressure_check = time.monotonic()
             ready = time.monotonic()
             cancellable = cancelled if max_tokens >= 480 else None
@@ -699,10 +695,19 @@ class Worker:
                 response = guarded_generate(turns, 220, thinking=False)
             length_retry = sections_recovered = False
             details_retry = False
+            explanation_retry = False
             if words >= 300:
                 response, length_retry, sections_recovered = finish_long_reply(response, generate, turns, max_tokens, words, guide)
             elif required_details:
                 response, details_retry = retry_missing_details(response, generate, turns, max_tokens, required_details)
+            elif (general and not (writing or transform or python_requested or json_requested or thinking or recall or continuation)
+                  and EXPLANATION_QUESTION.search(question) and response.get('stop_type') in ('limit', 'length')):
+                retry_turns = [{'role': 'system', 'content': 'ANSWER THE QUESTION DIRECTLY AND ACCURATELY IN COMPLETE UPPERCASE SENTENCES.'},
+                               *turns[1:]]
+                retry = generate(retry_turns, max_tokens)
+                explanation_retry = True
+                if retry['content'].strip() and retry.get('stop_type') not in ('limit', 'length'):
+                    response = retry
             answer = response['content'].strip()
             if json_requested and (match := JSON_FENCE.fullmatch(answer)):
                 try:
@@ -724,7 +729,7 @@ class Worker:
                 return {'status': 'incomplete', 'answer': "I COULDN'T FINISH THAT ANSWER. TRY A SHORTER QUESTION."}
             extra_metrics = {'backend': 'llama.cpp', 'generation': response.get('timings', {}), 'tool_retry': retried,
                              'length_retry': length_retry, 'sections_recovered': sections_recovered,
-                             'details_retry': details_retry,
+                             'details_retry': details_retry, 'explanation_retry': explanation_retry,
                              'comparison_joined': comparison is not None,
                              'reasoning_route': reasoning_route, 'reasoning_fallback': reasoning_fallback,
                              'gpu_paced': response.get('gpu_paced', False),

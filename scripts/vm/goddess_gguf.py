@@ -24,6 +24,23 @@ GPU_START_MIB = GPU_RESERVE_MIB + 4096
 REASONING_TOKENS = 192
 
 
+def model_files():
+    aggressive = MODEL_DIRECTORY / 'Gemma-4-E4B-Aggressive-Q5_K_M.gguf'
+    merged = MODEL_DIRECTORY / 'goddess-e4b-02-Q5_K_M.gguf'
+    configured = os.environ.get('T1OS_GODDESS_GGUF')
+    if configured:
+        model = Path(configured)
+    else:
+        model = merged if merged.is_file() and not aggressive.is_file() else aggressive
+    lora = None
+    if model.name.casefold() == aggressive.name.casefold():
+        lora = MODEL_DIRECTORY / 'goddess-e4b-02-lora-f32.gguf'
+    draft = MODEL_DIRECTORY / 'mtp-gemma-4-E4B-it-Q8_0.gguf'
+    if model != merged or os.environ.get('T1OS_GODDESS_DISABLE_MTP') == '1' or not draft.is_file():
+        draft = None
+    return model, lora, draft
+
+
 class InferenceCancelled(Exception):
     """Brick withdrew the request before inference completed."""
 
@@ -162,7 +179,9 @@ class ProcessMemoryCounters(ctypes.Structure):
 
 class GgufBackend:
     def __init__(self, model, placement='host', draft=None, cache='f16', context=4096, log=None,
-                 server=RUNTIME, draft_tokens=3):
+                 server=RUNTIME, draft_tokens=3, lora=None):
+        if lora is not None and not Path(lora).is_file():
+            raise FileNotFoundError(f'GODDESS LoRA adapter is missing: {lora}')
         self.start = time.monotonic()
         self.process = None
         self.log = open(log, 'ab') if log else tempfile.TemporaryFile()
@@ -183,6 +202,8 @@ class GgufBackend:
             command += ['--load-mode', 'mmap', '--lazy-mode', 'on']
         elif placement != 'auto':
             raise ValueError(f'Unknown GGUF placement {placement}')
+        if lora:
+            command += ['--lora', lora]
         if draft:
             command += ['--spec-type', 'draft-mtp', '--spec-draft-model', draft, '--spec-draft-n-max', str(draft_tokens)]
         try:
