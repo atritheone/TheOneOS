@@ -29,7 +29,7 @@ HELP = """Lintel    The One OS on Windows
 
 Use --local first to ignore media containing The One OS, or --usb [D:] to require it.
 Use --here for the caller's current directory. --json is an alias for execute.
-  lintel --local --mcp                   Serve project tools for Codex on stdio
+  lintel --local --mcp [--compact]         Serve project tools for Codex on stdio
 
 With piped stdin and no directive, each line is a Brick directive.
 Inside Brick, enter help, list drives or help run. Press Ctrl+D to leave."""
@@ -103,7 +103,7 @@ def run(drives, current, args, channel, language=None):
     if args == ["--version"]:
         print(f"Lintel · The One OS {release['version']} · Brick · Python {release['python']}")
         return 0
-    if args == ["--mcp"]:
+    if args in (["--mcp"], ["--mcp", "--compact"]):
         mode, start, words = "mcp", translate(drives, current), []
     else:
         mode, start, words = ("status", "1/", []) if args == ["--status"] else configure(args, current, drives)
@@ -127,7 +127,7 @@ def run(drives, current, args, channel, language=None):
         if mode == "mcp":
             from .mcp import serve
 
-            return serve(engine)
+            return serve(engine, compact="--compact" in args)
         if mode == "session":
             from .session import Session
 

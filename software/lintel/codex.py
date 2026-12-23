@@ -19,7 +19,7 @@ def probe(exe):
         env = {k: v for k, v in os.environ.items() if not k.upper().startswith("LINTEL_")}
         env["LOCALAPPDATA"] = folder
         proc = subprocess.Popen(
-            [exe, "--local", "--mcp"], cwd=work, env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE
+            [exe, "--local", "--mcp", "--compact"], cwd=work, env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE
         )
         try:
 
@@ -71,7 +71,7 @@ def probe(exe):
             answer = call("create test.txt", 12, change=True)
             if not (work / "demo/test.txt").is_file():
                 raise RuntimeError("Missing change")
-            call("undo change " + answer["steps"][0]["change"], 13, change=True)
+            call("undo change " + answer["change"], 13, change=True)
             call("create ../../blocked.txt", 14, change=True, denied=True)
             call("run example.txt", 15, denied=True)
             if (work / "demo/test.txt").exists() or list(Path(folder).rglob("blocked.txt")):
@@ -100,7 +100,7 @@ def configure(exe, remove):
     end = "# END Lintel managed MCP\n"
     settings = {
         "command": str(exe),
-        "args": ["--local", "--mcp"],
+        "args": ["--local", "--mcp", "--compact"],
         "default_tools_approval_mode": "writes",
         "tools": {"change": {"approval_mode": "prompt"}},
     }
@@ -108,18 +108,22 @@ def configure(exe, remove):
         header
         + "[mcp_servers.lintel]\ncommand = "
         + json.dumps(str(exe), ensure_ascii=False)
-        + '\nargs = ["--local", "--mcp"]\ndefault_tools_approval_mode = "writes"\ntools.change.approval_mode = "prompt"\n'
+        + '\nargs = ["--local", "--mcp", "--compact"]\ndefault_tools_approval_mode = "writes"\ntools.change.approval_mode = "prompt"\n'
         + end
     )
+    old_block = block.replace(', "--compact"]', ']')
+    legacy = current == dict(settings, args=settings["args"][:-1]) and body.count(old_block) == 1
     if remove:
         if current is None:
             print("Lintel is already absent from Codex.")
             return
-        if current != settings or body.count(block) != 1:
+        if not legacy and (current != settings or body.count(block) != 1):
             raise RuntimeError(
                 "Lintel registration was customized. Preserve the custom settings and remove it manually."
             )
-        body = body.replace(block, "", 1)
+        body = body.replace(old_block if legacy else block, "", 1)
+    elif legacy:
+        body = body.replace(old_block, block, 1)
     else:
         if current == settings:
             print("Lintel already configured.")
@@ -150,7 +154,7 @@ def configure(exe, remove):
             tmp.rename(conf)
     finally:
         tmp.unlink(missing_ok=True)
-    print("Removed Lintel from Codex." if remove else "Registered Lintel for Codex. Open a new thread.")
+    print("Removed Lintel from Codex." if remove else "Registered Lintel for Codex. Restart the MCP connection.")
 
 
 if __name__ == "__main__":

@@ -53,12 +53,21 @@ Install Lintel using the Windows steps above. From this checkout run the followi
 python -I software/lintel/codex.py
 ```
 
-This checks the installed executable in a temporary project, then adds a user-level `lintel` entry in `CODEX_HOME/config.toml` (normally `~/.codex/config.toml`). Open a new Codex thread in a project folder. You can verify discovery with `codex mcp get lintel` if you have the CLI. Try asking Codex to “Use Lintel to run read windows system processors” or “Use Lintel to search TODO in . then count”.
+This checks the installed executable in a temporary project, then adds a user-level `lintel` entry in `CODEX_HOME/config.toml` (normally `~/.codex/config.toml`). When upgrading, rerun the command after installing the new build. It updates an unmodified managed entry and leaves custom entries alone. Restart the MCP connection and open your project in Codex. You can verify discovery with `codex mcp get lintel` if you have the CLI.
 
-Codex launches `lintel.exe --local --mcp` over standard input and output. This uses the same native Python engine as Brick's JSON Lines session. No extra package, network listener or service is required. It leaves your default shell and Windows Terminal profile alone.
+Codex launches `lintel.exe --local --mcp --compact` over standard input and output. This uses the same native Python engine as Brick's JSON Lines session. No extra package, network listener or service is required. It leaves your default shell and Windows Terminal profile alone.
 
-- The **brick** tool accepts a plain English `directive` for project reads, pipelines, navigation, saved values, help and selected Windows inventory. For example, `{"directive":"list windows services then count"}`. Responses include the current tier, status, items and a cursor when more data is available. Use `read next page of <cursor>` to continue.
+- The **brick** tool accepts a plain English `directive` for project reads, pipelines, navigation, saved values, help and selected Windows inventory. For example, `{"directive":"list files then count"}` in a folder with two files returns `{"count":2}`. Filter and aggregate in Brick to keep replies small.
 - The **change** tool accepts one supported reversible project change at a time. The registration requests approval for this tool. For example, `create notes.txt` returns a change ID. Use `undo change <id>` within the same connection. Codex controls approvals. Direct stdio clients must enforce their own approval policy.
+
+Both tools accept an optional `reply` field. Use `compact` for the requested data, `brief` for the original MCP envelope or `full` for all fields and timings. Direct clients starting `lintel --local --mcp` still default to `brief`. For example, `{"directive":"list files","reply":"full"}` includes file revisions. Use `list files then keep name and size` to select just those fields.
+
+Compact replies use the following conventions.
+
+- `tier` and navigation return `cwd`. Listings use paths relative to that tier where possible. File reads use `first` and an array of `lines`. Search matches group rows by path with a shared `columns` list. Uniform records can use `columns` and `rows` in the same order.
+- Follow `next` with `read next page of <cursor>` until the cursor is absent or null. Use the same connection. Check MCP `isError` and any status, skipped steps, limits or recovery warnings. Partial and complex outcomes can return the full envelope.
+- Committed edits include `change`, the request `id` and `paths` containing path, action and revision triples. Undo reports its own change ID and `undone`. Inspect an uncertain outcome before retrying a write.
+- Use `show last result` immediately after a query for the original receipt, or `show request <id>` for one of the last 128 receipts on this connection. Receipts store execution metadata separately from output rows. Request `full` up front when you need every original row field. Transaction journals survive disconnection. Session receipts, cursors and MCP undo permissions do not.
 
 The connection starts at the working folder Codex supplies on a numbered Windows drive. Check `tier` before editing. Choose a project folder rather than the drive root or your home directory. Navigation and values last for that connection. The adapter restricts file access to the starting project and does not expose arbitrary program launches, remote operations, registry edits, service control or permanent deletion. It runs as your Windows user. Only enable it on trusted projects. An MCP tool has its own access controls and does not inherit shell sandbox enforcement.
 

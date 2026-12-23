@@ -49,6 +49,7 @@ def build(cache, target, offline):
         files["app/lintel_windows/" + p.name] = p.read_bytes()
     for key, src in {
         "app/windows_brick.py": ROOT / "source/build software/brick/brick.py",
+        "app/GODDESS/calculation.py": ROOT / "source/build software/GODDESS/calculation.py",
         "client.py": ROOT / "scripts/brick/client.py",
         "profile.json": HERE / "windows/profile.json",
         "__main__.py": HERE / "setup.py",
