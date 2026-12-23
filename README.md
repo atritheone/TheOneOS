@@ -10,18 +10,60 @@
 <h1 align="center">The One OS</h1>
 
 <p align="center">
-  <a href="https://atritheone.com/theoneos">Website</a> ·
-  <a href="#building-from-source">Build the OS</a> ·
-  <a href="#brick-on-windows">Brick on Windows</a> ·
-  <a href="#use-brick-directly-in-codex">Codex</a> ·
-  <a href="#lintel-reference">Lintel reference</a>
+  <a href="https://atritheone.com/theoneos">Download</a> ·
+  <a href="#virtualbox">VirtualBox</a> ·
+  <a href="#bootable-usb">Bootable USB</a> ·
+  <a href="#first-boot">First boot</a> ·
+  <a href="#update-a-t1os-usb">USB update</a> ·
+  <a href="#building-from-source">Source</a> ·
+  <a href="#brick-on-windows">Brick on Windows</a>
 </p>
 
-**The One OS (T1OS)** is an experimental operating system written primarily in Python. It uses a 64-bit Linux kernel for hardware support and provides its own desktop, shell, filesystem and system services.
+**The One OS (T1OS)** is an experimental operating system written primarily in Python. It runs on a modified 64-bit Linux kernel and provides its own desktop, shell, filesystem and system services.
 
-Applications use T1OS APIs. The filesystem has no symbolic links or standard Linux paths such as `/usr`, `/proc` and `/dev`. APIs and filesystem layouts may change during development.
+## Get Started
+
+For a fresh installation, [download The One OS](https://atritheone.com/theoneos) and extract `The_One_OS_0.32.rar`. Run T1OS in **VirtualBox** or use **USB Flasher** to create a bootable drive. Neither option requires building from source.
+
+Already running 0.32 on USB? [Update to 0.32a](#update-a-t1os-usb) to keep your account and files.
+
+### VirtualBox
+
+1. Open the extracted `.ova` file in VirtualBox, or select **File → Import Appliance** and choose the file.
+2. Complete the import. If you want to share files with the host, add a shared folder with **Auto-mount** enabled.
+3. Start the imported virtual machine.
+
+### Bootable USB
+
+**Flashing permanently erases the selected USB drive.** Back up anything you need and double-check the target drive.
+
+1. Connect a spare USB drive (up to 256 GiB) to a rear motherboard USB-A port wired directly to the CPU. Use a port rated for at least 5 Gbps, preferably 10 Gbps.
+2. On Windows, run **The One OS USB Flasher** as administrator. Select the `.t1os` installer from the full release and the target drive. Confirm erasure and select **Flash The One OS**.
+3. When flashing finishes, copy your Polyhedron image to the T1OS USB drive.
+4. If you use BitLocker, have your recovery key ready before changing firmware settings. Disable Secure Boot in BIOS/UEFI if enabled.
+5. Restart, open the one-time boot menu and select the **first partition** of the flashed USB drive.
+
+### First Boot
+
+Follow the prompts to create your account. T1OS supports one user. On subsequent boots, log in with your username and password.
+
+Open **Brick**, the T1OS shell, and type `help` to list available directives. Try `help read` for a specific command.
+
+### Update a T1OS USB
+
+**The One OS USB Updater** updates system files on an existing T1OS USB while preserving your account and personal files. It cannot update a VirtualBox machine.
+
+1. [Download](https://atritheone.com/theoneos) and extract `The_One_OS_0.32_to_0.32a.rar`. Keep the included updater and its `.t1os` update file together.
+2. Connect your T1OS 0.32 USB drive to a Windows PC and run **The One OS USB Updater** as administrator.
+3. If no update appears, select **Browse** and choose the `.t1os` file from the update archive.
+4. Select the drive showing **T1OS 0.32**, tick the confirmation box and select **Update to 0.32a**. Wait for the update to finish before booting from the USB again.
 
 ## Building from Source
+
+<details>
+<summary>Developer requirements and USB image build</summary>
+
+Applications use T1OS APIs. The filesystem has no symbolic links or standard Linux paths such as `/usr`, `/proc` and `/dev`. APIs and filesystem layouts may change during development.
 
 The OS build requires Windows, PowerShell 7 and Ubuntu on WSL. A USB image also needs platform toolchains, generated runtimes, firmware and a prepared storage image.
 
@@ -33,11 +75,18 @@ Preview the [USB build](scripts/build/build%20hardware%20usb.ps1) from the repos
 
 Omit `-PlanOnly` to build and validate the image. Add `-WithTests` for local checks.
 
+The Windows utilities are in [software/usb flasher](software/usb%20flasher) and [software/usb updater](software/usb%20updater).
+
 Related builds include [RootHealth](scripts/build/build%20roothealth.ps1) (engine, source bundle and GPL) and [Chromium](scripts/build/build%20chromium%20runtime.ps1) (overlay verified against pinned Chromium and Skia sources).
+
+</details>
 
 ## Brick on Windows
 
-**Lintel** runs the Brick shell on Windows x64 with CPython 3.13 or 3.14. It requires no WSL, compiler or USB drive.
+**Lintel** is an optional way to run the Brick shell on Windows without booting T1OS. It requires Windows x64 and CPython 3.13 or 3.14.
+
+<details>
+<summary>Install Lintel and optionally connect it to Codex</summary>
 
 For a fresh install, run these commands from the repository root under your regular Windows account. **Moving from WSL?** Read the [migration steps](#lintel-reference) first.
 
@@ -73,6 +122,8 @@ Restart the MCP connection, open a trusted project folder and check `tier` befor
 - `change` makes one approved, reversible edit. Use `undo change <id>` on the same connection.
 
 File access stays within the project. Drive roots and home directories are excluded. MCP runs with your Windows permissions, independently of the shell sandbox. Direct clients must enforce approvals.
+
+</details>
 
 ## Lintel Reference
 
