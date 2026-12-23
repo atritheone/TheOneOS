@@ -12,7 +12,7 @@ from functools import lru_cache
 import windows_brick as brick
 
 from .drives import k
-from .files import check_handle, durable_stream, pinned, scope, translate, write_all
+from .files import check_handle, durable_stream, pinned, scope, translate, write_all, write_staged
 
 
 @lru_cache(maxsize=1)
@@ -35,6 +35,7 @@ def prepare(volumes, target, scratch, entries, held):
             raise brick.Fault("stale_revision")
         directories = {temp}
         files = {}
+        children = {temp: set()}
         total = 0
         for name, data, digest in entries:
             if not name.startswith(scratch + "/") or "\\" in name or ":" in name:
@@ -50,6 +51,7 @@ def prepare(volumes, target, scratch, entries, held):
                 raise PermissionError()
             if data is None and digest == "tier":
                 directories.add(child)
+                children[child] = set()
             else:
                 if not isinstance(data, bytes):
                     raise PermissionError()
@@ -60,6 +62,7 @@ def prepare(volumes, target, scratch, entries, held):
                 if hashlib.sha256(raw).hexdigest() != digest:
                     raise brick.Fault("stale_revision")
                 files[child] = raw, bytes.fromhex(digest)
+            children[child.parent].add(child.name)
         manifest = {temp: (info.st_ino, None)}
         for folder in sorted(directories - {temp}, key=lambda p: len(p.parts)):
             with pinned(folder.parent, base=temp):
@@ -71,9 +74,9 @@ def prepare(volumes, target, scratch, entries, held):
         def stage(item):
             path, (content, digest) = item
             with pinned(path.parent, base=temp):
-                stream = durable_stream(path)
+                stream = durable_stream(path, rename=True)
                 try:
-                    write_all(stream, content)
+                    write_staged(stream, content)
                     current = os.fstat(stream.fileno())
                     if current.st_nlink != 1 or current.st_size != len(content):
                         raise brick.Fault("stale_revision")
@@ -101,17 +104,10 @@ def prepare(volumes, target, scratch, entries, held):
             finally:
                 brick.join_workers(futures)
             manifest.update(f.result() for f in futures)
-        return (target, scratch, info.st_ino, manifest), observed
+        return (target, scratch, info.st_ino, manifest, children), observed
 
 
-def verify_tree(root, manifest, held):
-    children = {}
-    for path, (_, digest) in manifest.items():
-        if digest is None:
-            children[path] = set()
-        if path != root:
-            children[path.parent].add(path.name)
-
+def verify_tree(root, manifest, held, children):
     def verify(item):
         path, (identity, digest) = item
         if digest is None:
@@ -149,17 +145,22 @@ def verify_tree(root, manifest, held):
             brick.join_workers(futures)
 
 
-def rename_new(h, root):
-    encoded = str(root).encode("utf-16-le")
-
+@lru_cache(maxsize=64)
+def rename_layout(length):
     class Rename(c.Structure):
         _fields_ = [
             ("replace", c.c_uint),
             ("parent", c.c_void_p),
             ("size", c.c_uint),
-            ("name", c.c_char * (len(encoded) + 2)),
+            ("name", c.c_char * (length + 2)),
         ]
 
+    return Rename
+
+
+def rename_new(h, root):
+    encoded = str(root).encode("utf-16-le")
+    Rename = rename_layout(len(encoded))
     value = Rename(0, None, len(encoded))
     c.memmove(c.addressof(value) + Rename.name.offset, encoded, len(encoded))
     if not k.SetFileInformationByHandle(c.c_void_p(h), 3, c.byref(value), c.sizeof(value)):
@@ -172,7 +173,7 @@ def close_held(held):
 
 
 def publish(volumes, reservation, held):
-    target, scratch, identity, manifest = reservation
+    target, scratch, identity, manifest, children = reservation
     _, _, root = translate(volumes, target)
     _, _, temp = translate(volumes, scratch)
     with pinned(root.parent, parent_only=True):
@@ -185,8 +186,15 @@ def publish(volumes, reservation, held):
             info = temp.lstat()
             if info.st_ino != identity or info.st_file_attributes & 1024:
                 raise brick.Fault("stale_revision")
-            verify_tree(temp, manifest, held)
+            verify_tree(temp, manifest, held, children)
             rename_new(h, root)
+            # Closing members before rename opens a gap for late additions.
+            # Check the installed names while still holding the renamed root.
+            for folder, expected in children.items():
+                installed = root if folder == temp else root / folder.relative_to(temp)
+                with pinned(installed, base=root):
+                    if set(os.listdir(installed)) != expected:
+                        raise brick.Fault("stale_revision")
         finally:
             k.CloseHandle(h)
         if root.lstat().st_ino != identity:
@@ -242,7 +250,7 @@ def stage_file(volumes, reservations, held, target, scratch, before, payload):
         original = fingerprint(path) if before is not None else None
         if original and original[-1] != before or not original and path.exists():
             raise brick.Fault("stale_revision")
-        stream, info = stage(temp, payload, rename=original is None)
+        stream, info = stage(temp, payload)
         try:
             digest = read_digest(stream.fileno(), info.st_size).hex()
             staged = (info.st_ino, info.st_mtime_ns, digest)
@@ -275,7 +283,20 @@ def commit_file(volumes, reservations, held, target, scratch):
             if original is None and guard is not None:
                 # Exclusive write-through handle. A late arrival cannot be clobbered.
                 rename_new(msvcrt.get_osfhandle(guard.fileno()), path)
-                ok = True
+                # Read the installed bytes through the same exclusive handle.
+                # Bind the visible name to that handle before releasing it.
+                guard.seek(0)
+                digest = read_digest(guard.fileno(), info.st_size).hex()
+                live = path.lstat()
+                if (
+                    live.st_file_attributes & 1024
+                    or live.st_nlink != 1
+                    or live.st_ino != info.st_ino
+                    or live.st_size != info.st_size
+                    or digest != staged[-1]
+                ):
+                    raise brick.Fault("stale_revision")
+                return True
             elif original is None:
                 ok = k.MoveFileExW(c.c_wchar_p(str(temp)), c.c_wchar_p(str(path)), 8)
             else:

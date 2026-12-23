@@ -25523,6 +25523,10 @@ def wait_for_writer(ctx, fd, shared=False):
 def locked(ctx):
     with LOCK:
         folder = state_dir(ctx)
+        if os.name == "nt" and hasattr(ctx, "writer_scope"):
+            with ctx.writer_scope():
+                yield
+            return
         fd = os.open(
             getattr(ctx, "writer_lock", folder / "writer.lock"),
             os.O_RDWR | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0),
@@ -25871,11 +25875,11 @@ def space(ctx, required):
     # prepared/committed frames. Never evict a live record or consume its reserve.
     active = {p.stem for p in ctx.state.glob("C*.active")} if getattr(ctx, "writer_slot", None) is not None else set()
     with os.scandir(ctx.state) as scan:
-        records = [
-            (e.stat(follow_symlinks=False).st_mtime_ns, e.name, e.stat(follow_symlinks=False).st_size)
-            for e in scan
-            if e.name.startswith("C") and e.name.endswith(".json")
-        ]
+        records = []
+        for e in scan:
+            if e.name.startswith("C") and e.name.endswith(".json"):
+                info = e.stat(follow_symlinks=False)
+                records.append((info.st_mtime_ns, e.name, info.st_size))
     total = sum(v[2] for v in records) + 8192 * len(active)
     count = len(records)
     if total + required <= QUOTA and count < CHANGES:
@@ -26204,6 +26208,9 @@ def publish_tree(tx, doc, record, segment=None):
     syncdir(root.parent)
     tx.published = {}
     for path, entry, info in zip(tx.changes, doc["entries"], tree_evidence(ctx, tx.changes, native), strict=True):
+        if native and (getattr(info, "st_file_attributes", 0) & 1024
+                       or (entry["after"] != "tier" and info.st_nlink != 1)):
+            raise Fault("stale_revision")
         live, _ = staged_evidence(ctx, path, info)
         tx.published[path] = statkey(info)
         if live[:4] != entry["staged"][:4]:
@@ -26482,9 +26489,14 @@ class Change:
             if checked and getattr(self, "private_tree", False):
                 break
             parent = path.parent
-            while not parent.exists():
-                parent = parent.parent
-            volume = parent.stat().st_dev
+            while True:
+                try:
+                    volume = parent.stat().st_dev
+                    break
+                except FileNotFoundError:
+                    if parent == parent.parent:
+                        raise
+                    parent = parent.parent
             if volume in checked:
                 continue
             checked.add(volume)
@@ -26945,7 +26957,11 @@ def control(ctx, name, a):
             )
             if fingerprint(data) != old:
                 raise Fault("invalid_journal")
-            tx.put(path, data, replace=True, mode=entry["mode"])
+            # snapshot() recorded this exact before-image. Change.put checks
+            # its live revision again. Reading it a third time for a tree
+            # could exceed the request quota even for a valid extraction.
+            tx.put(path, data, replace=True, mode=entry["mode"],
+                   observed=actual if isinstance(actual, bytes) else None)
         return tx.finish()
     raise Fault("unknown_directive")
 
@@ -27376,16 +27392,22 @@ def literal_matches(ctx, path, expressions, context, source, counters, observed=
     offset = 0
     number = 1
     last = -1
+    simple_count = count_only and not context and len(expressions) == 1
     for first in expressions[0].finditer(text):
         if first.start() < last:
             continue
         ctx.tick()
-        left = text.rfind("\n", offset, first.start()) + 1
-        left = max(offset, left)
         right = text.find("\n", first.end())
         if right == -1:
             right = len(text)
         last = right + 1
+        # A single literal already matched. Count this line once without
+        # slicing it or recomputing its match and display coordinates.
+        if simple_count:
+            counters["matches"] += 1
+            yield {}
+            continue
+        left = max(offset, text.rfind("\n", offset, first.start()) + 1)
         number += text.count("\n", offset, left)
         offset = left
         line = text[left:right].removesuffix("\r")

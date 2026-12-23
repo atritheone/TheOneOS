@@ -21,11 +21,13 @@ FRAGMENT = LOCAL / "Microsoft/Windows Terminal/Fragments/Lintel/lintel.json"
 COMMAND = LOCAL / "Microsoft/WinGet/Links/lintel.exe"
 
 ENTRY = b"""import os, sys
-from pathlib import Path
-app = Path(sys.argv[0]).resolve().parents[1]/'app'
-if Path(sys.argv[0]).resolve().parent.name.lower() == "links":
-    app = Path(sys.argv[0]).resolve().parents[3]/'Programs/Lintel/app'
-sys.path[:0] = [str(app), str(app/'lib')]
+directory = os.path.dirname(os.path.realpath(sys.argv[0]))
+if os.path.basename(directory).lower() == "links":
+    local = os.path.dirname(os.path.dirname(os.path.dirname(directory)))
+    app = os.path.join(local, 'Programs', 'Lintel', 'app')
+else:
+    app = os.path.join(os.path.dirname(directory), 'app')
+sys.path[:0] = [app, os.path.join(app, 'lib')]
 for f in (sys.stdin,sys.stdout,sys.stderr):
     if f is not None:
         f.reconfigure(encoding='utf-8',newline='\\n' if f!=sys.stdin else None)
@@ -77,6 +79,17 @@ def assemble(archive, folder):
     meta = json.loads(release.read_bytes())
     meta["python"] = sys.version.split()[0]
     replace(release, json.dumps(meta).encode())
+    # The isolated launcher uses -B. Prepare checked caches once, with the
+    # same interpreter that will run the installed files. A source change
+    # invalidates the cache even if timestamp and length are unchanged.
+    import py_compile
+
+    app = folder / "app"
+    for source in [app / "windows_brick.py", *release.parent.glob("*.py")]:
+        py_compile.compile(
+            str(source), dfile=source.relative_to(app).as_posix(), doraise=True,
+            invalidation_mode=py_compile.PycInvalidationMode.CHECKED_HASH,
+        )
     return meta
 
 

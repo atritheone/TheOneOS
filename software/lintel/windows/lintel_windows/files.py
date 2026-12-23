@@ -381,17 +381,27 @@ def copy_files(volumes, path, pattern, wildcard):
         if not folder.is_dir() or not pattern or "/" in pattern or "\\" in pattern or pattern in (".", ".."):
             return None
         if not wildcard:
-            if os.path.isreserved(pattern) or (folder / pattern).lstat().st_file_attributes & 1024:
+            if os.path.isreserved(pattern):
                 return None
-        selected = brick.selection(reader, pattern, wildcard, False)
+            source = folder / pattern
+            info = source.lstat()
+            if info.st_file_attributes & 1024 or not brick.stat.S_ISREG(info.st_mode):
+                return None
+            # A literal source needs no wildcard enumeration. Bind the read
+            # and its mode to this observation and recheck the live name.
+            selected = [source]
+        else:
+            selected = brick.selection(reader, pattern, True, False)
         items = []
         for source in selected:
             if source.parent != folder:
                 raise PermissionError()
-            data = reader.read(source)
+            if wildcard:
+                info = reader.metadata(source)
+            data = reader.read(source, observed=info)
             if reader.bytes > brick.LIMITS["output"]:
                 raise brick.Fault("change_too_large")
-            items.append((source.name, data))
+            items.append((source.name, data, brick.stat.S_IMODE(info.st_mode) & 0o777))
         reader.recheck(reader.versions)
         return dict(
             bytes=reader.bytes,
@@ -564,7 +574,21 @@ def write_all(stream, data):
         view = view[size:]
 
 
-def stage(path, payload, *, rename):
+def write_staged(stream, payload):
+    """Remove an incomplete private file while its creating handle is exclusive."""
+    try:
+        write_all(stream, payload)
+    except BaseException:
+        # FileDispositionInfo targets only the object we created. If deletion
+        # is denied, leave the evidence for normal recovery. Never reopen a
+        # name after losing the guard to clean up a failed write.
+        h = c.c_void_p(msvcrt.get_osfhandle(stream.fileno()))
+        delete = c.c_ubyte(1)
+        k.SetFileInformationByHandle(h, 4, c.byref(delete), c.sizeof(delete))
+        raise
+
+
+def stage(path, payload):
     """The caller has translated the destination and pinned its parent."""
     import re
 
@@ -574,9 +598,9 @@ def stage(path, payload, *, rename):
         raise PermissionError()
     if len(payload) > brick.LIMITS["file"]:
         raise brick.Fault("file_too_large")
-    stream = durable_stream(path, rename=rename)
+    stream = durable_stream(path, rename=True)
     try:
-        write_all(stream, payload)
+        write_staged(stream, payload)
         key = os.fstat(stream.fileno())
         if key.st_size != len(payload) or key.st_nlink != 1:
             raise brick.Fault("stale_revision")

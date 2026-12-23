@@ -1,6 +1,7 @@
 """Exercise the installed Windows journal with abrupt exits in disposable profiles."""
 
 import argparse
+import errno
 import json
 import os
 import subprocess
@@ -18,7 +19,7 @@ COMMANDS = {
 
 def inject(app, operation, stop):
     sys.path[:0] = [str(app), str(app / "lib")]
-    from lintel_windows import cli, session
+    from lintel_windows import cli, files, session
     from lintel_windows import transactions as tr
 
     def cut(name):
@@ -27,6 +28,17 @@ def inject(app, operation, stop):
 
     original = tr.WindowsSegment.__init__
     write = tr.WindowsSegment.write_frame
+    rename = tr.rename_new
+    verify = tr.verify_tree
+
+    def checked(*args):
+        verify(*args)
+        cut("members_closed")
+
+    def renamed(handle, path):
+        rename(handle, path)
+        if path.name in ("out", "b.txt"):
+            cut("renamed")
 
     def start(self, *args):
         original(self, *args)
@@ -42,10 +54,21 @@ def inject(app, operation, stop):
         cut(phase)
 
     def run(self):
+        if stop == "short_write":
+            def fail(stream, payload):
+                stream.write(payload[:1])
+                raise OSError(errno.ENOSPC, "simulated disk full")
+
+            files.write_all = fail
+            result = self.engine.run(COMMANDS[operation])
+            assert result["code"] == "publish_failed", result
+            return 0
         raise AssertionError(self.engine.run(COMMANDS[operation]))
 
     tr.WindowsSegment.__init__ = start
     tr.WindowsSegment.write_frame = append
+    tr.rename_new = renamed
+    tr.verify_tree = checked
     session.Session.run = run
     cli.execute(["--local", "--here", "session", "--jsonl"], os.getcwd())
 
@@ -66,7 +89,7 @@ def check(exe, operation, phase):
         child = subprocess.run(
             [sys.executable, "-I", "-B", Path(__file__).resolve(), "--child", app, operation, phase], **params
         )
-        if child.returncode != 83:
+        if child.returncode != (0 if phase == "short_write" else 83):
             raise AssertionError((operation, phase, child.returncode))
 
         def ask(text):
@@ -108,6 +131,11 @@ if __name__ == "__main__":
         inject(Path(args.child[0]), *args.child[1:])
     elif args.exe:
         for op in COMMANDS:
+            check(args.exe.resolve(), op, "short_write")
+            if op == "tree":
+                check(args.exe.resolve(), op, "members_closed")
+            if op in ("copy", "tree"):
+                check(args.exe.resolve(), op, "renamed")
             for stage in ("intent", "owned", "prepared", "published", "torn", "committed"):
                 if stage != "owned" or op == "tree":
                     check(args.exe.resolve(), op, stage)

@@ -4,12 +4,14 @@ import os
 import re
 import stat
 import time
+from nt import _getfinalpathname
 from pathlib import Path, PureWindowsPath
 
 from windows_brick import Context, Fault, inside
 
 from .drives import guid
 from .files import hold_parents, pinned
+from . import locks
 from .roots import APP, DATA, INTERNAL, MOUNTED, PROTECTED, checked_stat
 
 
@@ -31,6 +33,7 @@ class LintelContext(Context):
     # The Windows mounts and the private rubbish tier use different filesystems.
     # Both the destination copy and source removal go in one change journal.
     cross_drive_moves = True
+    writer_scope = locks.writer_scope
 
     def check_other_journals(self, volumes):
         # Called inside the common writer lock. Never race a different
@@ -38,9 +41,15 @@ class LintelContext(Context):
         import windows_brick as brick
 
         ids = {value[2] for value in volumes}
-        for marker in DATA.glob("*/.brick2-lintel/C*.active"):
-            if marker.parent == self.state:
-                continue
+        # The current journal is checked by Brick. Skip it before scanning
+        # its history, even when it contains many retained changes.
+        with os.scandir(DATA) as roots:
+            others = [
+                DATA / root.name / ".brick2-lintel"
+                for root in roots
+                if root.is_dir() and DATA / root.name != self.state.parent
+            ]
+        for marker in (m for folder in others for m in folder.glob("C*.active")):
             record = marker.with_suffix(".json")
             if record.is_file():
                 doc, _ = brick.load_segment(record.read_bytes(), record.stem, True)
@@ -148,6 +157,14 @@ class LintelContext(Context):
             actual = target
         except FileNotFoundError:
             actual = target.parent
+        # An exact final name already proves the canonical spelling. Use the
+        # normal resolver for missing parents, aliases and alternate casing.
+        name = str(actual)
+        try:
+            if _getfinalpathname(name) == "\\\\?\\" + name:
+                return
+        except OSError:
+            pass
         if actual.resolve(strict=False) != actual:
             raise Fault("link_target_required", status="denied")
 
@@ -254,7 +271,8 @@ class LintelContext(Context):
             raise Fault("protected_target", status="denied")
         if first in ("system volume information", "$recycle.bin"):
             raise Fault("protected_target", status="denied")
-        if not write:
+        if not write and not hasattr(self, "workspace"):
+            # Context._scope already checks workspace paths and writes.
             self.check_components(target)
         return number
 
@@ -383,7 +401,7 @@ class LintelContext(Context):
         self.tick(reply["bytes"], reply["entries"])
         for name, key in reply["observations"].items():
             self.record(self.lexical_path(name), ("win", *key))
-        for name, raw in reply["items"]:
+        for name, raw, mode in reply["items"]:
             self.tick()
             src = path / name
             if src not in self.versions or src.parent != path:
@@ -395,7 +413,7 @@ class LintelContext(Context):
                 dest,
                 raw,
                 source=src,
-                mode=stat.S_IMODE(checked_stat(src).st_mode) & 0o777,
+                mode=mode,
             )
         return True
 

@@ -25,11 +25,12 @@ from windows_brick import (
 KEY = re.compile(r"J[0-9a-f]{16}")
 import threading
 from .locks import exclusive
-import psutil
 from .programs import spawn
 
 
 def worker_identity(pid):
+    import psutil
+
     try:
         return psutil.Process(pid).create_time()
     except psutil.Error:

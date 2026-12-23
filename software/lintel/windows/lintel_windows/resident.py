@@ -145,16 +145,15 @@ def request(volumes=None, args=None):
             creationflags=subprocess.CREATE_NO_WINDOW,
             cwd=SYSTEM,
         )
-        for _ in range(150):
+        deadline = time.monotonic() + 3
+        while True:
             try:
                 conn = PipeClient(pipe)
                 break
             except FileNotFoundError:
-                if proc.poll() is not None:
+                if proc.poll() is not None or time.monotonic() >= deadline:
                     return None
-                time.sleep(0.02)
-        else:
-            return None
+                time.sleep(0.005)
     with conn:
         verify(conn)
         if args is None:
