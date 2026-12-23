@@ -2,22 +2,16 @@
 
 import contextlib
 import json
-import os
 import sys
 import time
 from pathlib import Path
 
 BOOT = time.monotonic()
 HERE = Path(__file__).parent
-sys.path[:0] = [str(HERE), str(HERE.parent), "/the one/catalogue/image"]
-sys.path.append(
-    f"/the one/software/python/lib/python{sys.version_info.major}.{sys.version_info.minor}/site-packages"
-)
-
-from brick import brick
-from brick.brick import Engine, Fault, Language, available, quote
-from host import Host
-from volumes import LintelContext, parse, translate
+import windows_brick as brick
+from windows_brick import Engine, Fault, Language, available, quote
+from .host import Host
+from .volumes import LintelContext, translate
 
 HELP = """Lintel    The One OS on Windows
 
@@ -30,7 +24,7 @@ HELP = """Lintel    The One OS on Windows
   lintel --status                          Show the system, mounted drives and providers
   lintel "list windows tools"              Show allowed Windows programs
   lintel --version                         Show versions of The One OS and Python
-  lintel --shutdown                        Stop just this Lintel distribution
+  lintel --shutdown                        Stop only Lintel workers
 
 Use --local first to ignore media containing The One OS, or --usb [D:] to require it.
 Use --here for the caller's current directory. --json is an alias for execute.
@@ -85,34 +79,16 @@ def status(engine):
         "windows": host.windows.features if host.windows else None,
         "one_os": host.OSVERSION,
         "python": release["python"],
-        "kernel": os.uname().release,
+        "runtime": "windows-native",
+        "kernel": "Windows " + str(sys.getwindowsversion().build),
         "cwd": ctx.display(),
         "drives": reply["items"],
+        "usb_conflicts": host.DRIVES[1].get("conflicts", []),
         "catalogue": ctx.language.digest,
         "directives": len(ctx.language.specs),
         "headless": len(ctx.language.specs) - len(unavailable),
         "unavailable": unavailable,
     }
-
-
-def main():
-    if os.getuid() != 1000:
-        raise Fault("invalid_session")
-    for stream in (sys.stdin, sys.stdout, sys.stderr):
-        stream.reconfigure(encoding="utf-8", errors="strict" if stream is sys.stdin else "replace")
-    drives, current, args = parse(sys.argv[1:])
-    channel = None
-    if current.startswith("@relay:"):
-        from bridge import relay
-        return relay(current[7:])
-    if current.startswith("@client:"):
-        from bridge import Channel
-        channel = Channel(current[8:72])
-        current = current[72:]
-    if current == "@worker":
-        from warm import worker
-        return worker(run, drives, Language(json.loads((HERE / "directives.json").read_bytes()), windows=True))
-    return run(drives, current, args, channel)
 
 
 def run(drives, current, args, channel, language=None):
@@ -131,6 +107,7 @@ def run(drives, current, args, channel, language=None):
     if lang.digest != release["catalogue"]:
         raise Fault("catalogue_mismatch")
     ctx = LintelContext(host=host, language=lang, gui=mode == "interactive")
+    channel.ctx = ctx
     cwd = ctx.resolve(start)
     if not cwd.is_dir():
         raise Fault("not_a_tier", "Starting tier unavailable. Choose --cd 1/ or --here.")
@@ -142,12 +119,14 @@ def run(drives, current, args, channel, language=None):
             print(json.dumps(status(engine), ensure_ascii=True, separators=(",", ":")))
             return 0
         if mode == "session":
-            from session import Session
+            from .session import Session
 
             return Session(engine).run()
         if mode == "json":
-            return brick.execute(engine, sentence(words), setup_ms=round(1000 * (time.monotonic() - started), 3))
-        from terminal import Console
+            return brick.execute(
+                engine, sentence(words), setup_ms=round(1000 * (time.monotonic() - started), 3)
+            )
+        from .terminal import Console
 
         host.console = Console(engine)
         host.guiprint = host.console.write
@@ -172,15 +151,3 @@ def run(drives, current, args, channel, language=None):
         host.services.message("closed " + mode)
         engine.shutdown()
         host.operations.close()
-
-
-if __name__ == "__main__":
-    try:
-        sys.exit(main())
-    except KeyboardInterrupt:
-        sys.exit(130)
-    except BrokenPipeError:
-        sys.exit(1)
-    except (Fault, ValueError, OSError) as error:
-        print("lintel:", str(error), file=sys.stderr)
-        sys.exit(125)

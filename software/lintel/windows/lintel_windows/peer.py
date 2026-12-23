@@ -1,7 +1,9 @@
 """Shared logon and build identity for Windows launcher and local worker."""
+
 import ctypes as c
 import os
 import sys
+
 try:
     from _sha2 import sha256
 except ImportError:
@@ -10,6 +12,7 @@ except ImportError:
 from . import DISTRO, ENGINE
 
 k = c.WinDLL("kernel32", use_last_error=True)
+
 
 def identity(pid):
     adv = c.WinDLL("advapi32", use_last_error=True)
@@ -47,20 +50,19 @@ def identity(pid):
 def verify(pipe, server=False):
     get = k.GetNamedPipeClientProcessId if server else k.GetNamedPipeServerProcessId
     pid = c.c_uint()
-    if not get(c.c_void_p(pipe.fileno()), c.byref(pid)) or identity(
-        pid.value
-    ) != identity(os.getpid()):
+    if not get(c.c_void_p(pipe.fileno()), c.byref(pid)) or identity(pid.value) != identity(os.getpid()):
         raise PermissionError("Windows broker identity mismatch")
 
 
 def address():
-    path = os.path.abspath(sys.argv[0])
+    path = os.path.abspath(__file__)
     key = (
         DISTRO,
-        ENGINE, sys.executable, path, os.stat(path).st_mtime_ns,
+        ENGINE,
+        sys.executable,
+        path,
+        os.stat(path).st_mtime_ns,
         identity(os.getpid()),
-        os.getenv("LINTEL_WINDOWS_TOOLS"),
+        os.getenv("LOCALAPPDATA"),
     )
     return r"\\.\pipe\Lintel-" + sha256(repr(key).encode()).hexdigest()[:32]
-
-

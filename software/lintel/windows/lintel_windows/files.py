@@ -1,10 +1,15 @@
-"""Read-only Windows backend using the same Brick implementation as the guest."""
+"""Read-only Windows backend using the shared Brick implementation."""
 
 import contextlib
 import ctypes as c
+import json
 import msvcrt
+import time
+from functools import lru_cache
 import os
 import threading
+import struct
+from types import SimpleNamespace
 from pathlib import Path
 
 import windows_brick as brick
@@ -20,6 +25,27 @@ FILES = (
     "hash",
     "read",
 )
+PIPELINE = FILES + (
+    "verify",
+    "list contents of",
+    "check json",
+    "show outline of",
+    "show dependencies of",
+    "find references to",
+    "find definition",
+)
+REDUCERS = sorted(brick.CONSUMERS - {"join with value", "combine with value", "show value"})
+
+
+@lru_cache(maxsize=1)
+def language():
+    from importlib.resources import files
+
+    return brick.Language(
+        json.loads(files(__package__).joinpath("directives.json").read_bytes()), windows=True
+    )
+
+
 BLOCKED = {"system volume information", "$recycle.bin"}
 HIDDEN = BLOCKED | {"pagefile.sys", "swapfile.sys", "hiberfil.sys", "dumpstack.log.tmp"}
 
@@ -36,16 +62,8 @@ def scope(path, root):
 
 def translate(volumes, name):
     number, sep, rest = name.partition("/")
-    if (
-        not sep
-        or not number.isdigit()
-        or int(number) not in volumes
-        or "\\" in rest
-        or ":" in rest
-    ):
-        raise brick.Fault(
-            "windows_tier_required", "Choose a Windows working tier such as 2/work."
-        )
+    if not sep or not number.isdigit() or int(number) not in volumes or "\\" in rest or ":" in rest:
+        raise brick.Fault("windows_tier_required", "Choose a Windows working tier such as 2/work.")
     number = int(number)
     root, uid = volumes[number]
     if guid(root) != uid:
@@ -65,18 +83,74 @@ def handle(path, access):
 
 
 @contextlib.contextmanager
-def pinned(path):
+def pinned(path, *, base=None):
     # Open one component at a time without following a reparse point. Keep
     # ancestors open without FILE_SHARE_DELETE through the operation.
     with contextlib.ExitStack() as stack:
         for parent in (*reversed(path.parents), path):
-            if parent == Path(parent.anchor):
+            if parent == Path(parent.anchor) or (base is not None and base.is_relative_to(parent)):
                 continue
             h = handle(parent, 0x80)
             stack.callback(k.CloseHandle, h)
-            if parent.lstat().st_file_attributes & 1024:
-                raise brick.Fault("link_target_required", status="denied")
+            check_handle(h)
         yield
+
+
+def check_handle(h):
+    info = (c.c_uint32 * 2)()
+    if not k.GetFileInformationByHandleEx(c.c_void_p(h), 9, info, 8):
+        raise c.WinError(c.get_last_error())
+    if info[0] & 1024:
+        raise brick.Fault("link_target_required", status="denied")
+
+
+def directory_info(folder, device):
+    """FILE_ID_EXTD_DIR_INFO on NTFS. The final check always uses live metadata."""
+    h = handle(folder, 0x81)
+    try:
+        check_handle(h)
+        buf = c.create_string_buffer(65536)
+        first = True
+        while k.GetFileInformationByHandleEx(c.c_void_p(h), 20 if first else 19, buf, len(buf)):
+            first = False
+            pos = 0
+            while True:
+                offset, _, _, _, write, _, size, _, attrs, length, _, tag = struct.unpack_from(
+                    "<II6q4I", buf, pos
+                )
+                end = pos + 88 + length
+                if (
+                    end > len(buf)
+                    or length % 2
+                    or not length
+                    or offset
+                    and (offset < 88 + length or offset % 8 or pos + offset + 88 > len(buf))
+                ):
+                    raise OSError("Invalid directory record")
+                name = buf[pos + 88 : end].decode("utf-16-le", "surrogatepass")
+                if name not in (".", ".."):
+                    if "/" in name or "\\" in name or "\0" in name:
+                        raise PermissionError()
+                    identity = int.from_bytes(buf[pos + 72 : pos + 88], "little")
+                    info = None
+                    if identity and not attrs & (16 | 1024):
+                        info = SimpleNamespace(
+                            st_mode=brick.stat.S_IFREG,
+                            st_dev=device,
+                            st_ino=identity,
+                            st_size=size,
+                            st_mtime_ns=(write - 116444736000000000) * 100,
+                            st_mtime=(write - 116444736000000000) / 10000000,
+                        )
+                    yield name, tag, info
+                if not offset:
+                    break
+                pos += offset
+        error = c.get_last_error()
+        if error != 18:
+            raise c.WinError(error)
+    finally:
+        k.CloseHandle(h)
 
 
 class Reader(brick.Context):
@@ -84,28 +158,59 @@ class Reader(brick.Context):
         self.root = self.cwd = self.state_parent = root
         self.drives = {number: root}
         self.drive_order = [number]
-        self.host = None
+        self.host = self.anchor = None
+        self.gui = False
+        self.scanned = {}
+        self.checked = set()
+        self.source = None
+        self.saved_source = None
+        self.offsets = brick.OrderedDict()
         self.cancel, self.stop = threading.Event(), threading.Event()
         self.begin()
+
+    def display(self, path=None):
+        path = self.cwd if path is None else path
+        if isinstance(path, Path) and path.anchor == self.root.anchor:
+            return str(self.drive_order[0]) + "/" + "/".join(path.parts[1:])
+        return super().display(path)
 
     def _scope(self, path, write=False):
         if write:
             raise PermissionError()
-        scope(path, self.root)
-        return self.drive(path)
+        if path not in self.checked:
+            if self.anchor is not None and self.anchor != self.root and path.parent == self.anchor:
+                if os.path.isreserved(path.name):
+                    raise brick.Fault("protected_target", status="denied")
+            else:
+                scope(path, self.root)
+            self.checked.add(path)
+        return self.drive_order[0]
 
     def omit_entry(self, root, entry):
+        from .roots import DATA, APP
+
         return (
-            (root == self.root and entry.name.casefold() in HIDDEN)
-            or entry.is_symlink()
-            or entry.is_junction()
+            (root / entry.name) in (DATA, APP)
+            or (root == self.root and entry.name.casefold() in HIDDEN)
+            or (
+                entry.tag in (0xA000000C, 0xA0000003)
+                if hasattr(entry, "tag")
+                else entry.is_symlink() or entry.is_junction()
+            )
         )
 
     def metadata(self, path):
         if self.metrics is not None:
             self.metrics["metadata"] = self.metrics.get("metadata", 0) + 1
         self._scope(path)
-        info = path.lstat()
+        cached = self.scanned.pop(path, None)
+        if cached is not None:
+            return cached
+        if self.anchor is not None and (path == self.anchor or path.parent == self.anchor):
+            info = path.lstat()
+        else:
+            with self.pin(path.parent):
+                info = path.lstat()
         if info.st_file_attributes & 1024:
             raise brick.Fault("link_target_required", status="denied")
         return info
@@ -115,29 +220,195 @@ class Reader(brick.Context):
         with self.pin(path.parent):
             h = handle(path, 0x80000000)
             try:
-                if path.lstat().st_file_attributes & 1024:
-                    raise brick.Fault("link_target_required", status="denied")
+                check_handle(h)
                 return msvcrt.open_osfhandle(h, os.O_RDONLY | os.O_BINARY)
             except BaseException:
                 k.CloseHandle(h)
                 raise
 
     def open(self, path, *, observed=None):
-        return super().open(
-            path, observed=self.metadata(path) if observed is None else observed
-        )
+        if self.saved_source is not None and path == self.source:
+            stream, key = self.saved_source
+            self.saved_source = None
+            self.record(path, key)
+            if self.metrics is not None:
+                self.metrics["content_opens"] = self.metrics.get("content_opens", 0) + 1
+            return stream
+        return super().open(path, observed=self.metadata(path) if observed is None else observed)
 
     @contextlib.contextmanager
     def pin(self, folder):
-        if folder == self.anchor or self.anchor.is_relative_to(folder):
+        if self.anchor is not None and (folder == self.anchor or self.anchor.is_relative_to(folder)):
             yield
             return
-        with pinned(folder):
+        if self.anchor is None:
+            with pinned(folder):
+                yield
+            return
+        if not folder.is_relative_to(self.anchor):
+            raise PermissionError()
+        # Pin only the suffix. The anchor is held for the entire read.
+        with contextlib.ExitStack() as stack:
+            path = self.anchor
+            for name in folder.relative_to(self.anchor).parts:
+                path /= name
+                h = handle(path, 0x80)
+                stack.callback(k.CloseHandle, h)
+                check_handle(h)
             yield
 
     def scan(self, folder):
-        with self.pin(folder), os.scandir(folder) as entries:
-            yield from entries
+        with self.pin(folder):
+            if folder in self.versions:
+                started = False
+                try:
+                    for name, tag, info in directory_info(folder, self.versions[folder][0]):
+                        started = True
+                        if info is not None:
+                            self.scanned[folder / name] = info
+                        yield SimpleNamespace(name=name, tag=tag)
+                    return
+                except OSError as exc:
+                    if started or getattr(exc, "winerror", None) not in (1, 50, 87):
+                        raise
+            with os.scandir(folder) as entries:
+                yield from entries
+
+    def recheck(self, versions, code="stale_revision"):
+        # Directory enumeration can contain delayed NTFS attributes. Validate
+        # every consumed file from storage under a pinned parent before return.
+        self.scanned.clear()
+        if self.metrics is not None:
+            self.metrics["rechecks"] = self.metrics.get("rechecks", 0) + len(versions)
+        groups = {}
+        for path, key in versions.items():
+            groups.setdefault(path.parent, []).append((path, key))
+        for parent, items in groups.items():
+            with self.pin(parent):
+                for path, key in items:
+                    try:
+                        live = path.lstat()
+                    except FileNotFoundError:
+                        raise brick.Fault(code, path=self.display(path)) from None
+                    if live.st_file_attributes & 1024 or brick.statkey(live) != key:
+                        raise brick.Fault(code, path=self.display(path))
+
+
+def edit_source(volumes, path):
+    """An immutable before-image. Publication must still recheck the live revision."""
+    import base64
+
+    number, root, target = translate(volumes, path)
+    reader = Reader(number, root)
+    reader.anchor = target
+    with pinned(target):
+        info = reader.metadata(target)
+        if not brick.stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or info.st_size > 1024**2:
+            return None
+        data = reader.read(target, observed=info)
+        if data.startswith(b"T1OS link\n"):
+            return None
+        reader.recheck(reader.versions)
+        return dict(data=base64.b64encode(data).decode(), key=reader.versions[target])
+
+
+def copy_files(volumes, path, pattern, wildcard):
+    import base64
+
+    number, root, folder = translate(volumes, path)
+    reader = Reader(number, root)
+    reader.anchor = reader.cwd = folder
+    with pinned(folder):
+        if not folder.is_dir() or not pattern or "/" in pattern or "\\" in pattern or pattern in (".", ".."):
+            return None
+        if not wildcard:
+            if os.path.isreserved(pattern) or (folder / pattern).lstat().st_file_attributes & 1024:
+                return None
+        selected = brick.selection(reader, pattern, wildcard, False)
+        items = []
+        for source in selected:
+            if source.parent != folder:
+                raise PermissionError()
+            data = reader.read(source)
+            if reader.bytes > brick.LIMITS["output"]:
+                raise brick.Fault("change_too_large")
+            items.append((source.name, base64.b64encode(data).decode()))
+        reader.recheck(reader.versions)
+        return dict(
+            bytes=reader.bytes,
+            entries=reader.entries,
+            items=items,
+            observations={reader.display(p): key for p, key in reader.versions.items()},
+        )
+
+
+def pack(volumes, path, target, options):
+    import base64
+
+    number, root, source = translate(volumes, path)
+    drive, _, destination = translate(volumes, target)
+    if number != drive:
+        raise PermissionError()
+    reader = Reader(number, root)
+    reader.anchor = source
+    with pinned(source):
+        if not source.is_dir():
+            raise brick.Fault("stale_revision")
+        payload = brick.pack(reader, source, destination, options)
+        reader.recheck(reader.versions)
+        return dict(
+            bytes=reader.bytes,
+            entries=reader.entries,
+            data=base64.b64encode(payload).decode(),
+            observations={reader.display(p): key for p, key in reader.versions.items()},
+        )
+
+
+def pipeline(volumes, path, steps, seconds, cancel=None):
+    """Execute a complete effect-free request under a single authorized anchor."""
+    name = steps[0][0]
+    if name not in PIPELINE or any(s[0] not in REDUCERS for s in steps[1:]):
+        raise PermissionError()
+    number, root, target = translate(volumes, path)
+    lang = language()
+    plan = []
+    for i, (op, args, span) in enumerate(steps):
+        spec = lang.by_name[op]
+        if spec.effect != "read" or "reference" in args or args.get("each"):
+            raise PermissionError()
+        if i == 0:
+            args = dict(args)
+            for field in ("source", "path"):
+                if field in args:
+                    args[field] = path
+        plan.append(brick.Step(spec, args, "then" if i else "start", tuple(span), op))
+    ctx = Reader(number, root)
+    ctx.language = lang
+    if cancel is not None:
+        ctx.cancel = cancel
+    ctx.metrics = {} if os.getenv("LINTEL_MEASURE_IO") == "1" else None
+    ctx.anchor = ctx.source = ctx.cwd = target
+    ctx.deadline = min(ctx.deadline, time.monotonic() + seconds)
+    with contextlib.ExitStack() as stack:
+        try:
+            stack.enter_context(pinned(target))
+        except (FileNotFoundError, NotADirectoryError):
+            return None
+        info = ctx.metadata(target)
+        if brick.stat.S_ISREG(info.st_mode) and 10 < info.st_size <= 16384:
+            stream = stack.enter_context(ctx.open(target, observed=info))
+            if stream.read(10) == b"T1OS link\n":
+                return None
+            stream.seek(0)
+            ctx.saved_source = stream, brick.statkey(info)
+            if ctx.metrics is not None:
+                ctx.metrics["content_opens"] -= 1
+        brick.validate(ctx, plan)
+        reply = brick.chain(ctx, plan)
+        if guid(root) != volumes[number][1]:
+            raise brick.Fault("drive_unavailable")
+        reply.update(counters=ctx.metrics, large_stream=ctx.large_stream)
+        return reply
 
 
 def run(volumes, request):
@@ -156,16 +427,16 @@ def run(volumes, request):
         reader.cwd = path
     reader.anchor = path
     with pinned(path):
-        # Array links are a Brick file format. Preserve guest link resolution
-        # and use the guest stream for sources too large to batch.
+        # Array links are a Brick file format. Preserve Brick link resolution
+        # and use the shared stream for sources too large to batch.
         if path.is_file():
             length = path.stat().st_size
             if name == "read" and length > 1024 * 1024:
-                return {"guest_required": True}
+                return {"shared_required": True}
             if 10 < length <= 16384:
                 with path.open("rb") as stream:
                     if stream.read(10) == b"T1OS link\n":
-                        return {"guest_required": True}
+                        return {"shared_required": True}
         result = brick.perform_files(reader, name, args, ())
         rows, size = [], 0
         for row in result.items:
@@ -195,6 +466,7 @@ def verify(volumes, records):
         first = next(group)
         number, root, path = translate(volumes, first)
         reader = Reader(number, root)
+        reader.anchor = path.parent
         with pinned(path.parent):
             for name in (first, *group):
                 child = path.parent / name.rpartition("/")[2]

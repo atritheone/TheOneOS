@@ -1,34 +1,28 @@
 """The Brick prompt on a VT terminal. Piped output never carries styling."""
 
 import base64
-import codecs
 import contextlib
-import fcntl
+from .locks import exclusive
 import io
 import os
 import re
-import select
 import shutil
-import signal
-import socket
-import subprocess
 import sys
-import termios
-import tty
+import ctypes
+import msvcrt
+from .drives import k
 from pathlib import Path
 
-from brick import brick
-from brick.brick import Change, Fault, quote, result, tokens
-from host import history
-from operations import invocation
-from screen import (
+import windows_brick as brick
+from windows_brick import Change, Fault, quote, result, tokens
+from .host import history
+from .screen import (
     ENTER,
     ERASE,
     ESC,
     LEAVE,
     RESET,
     SCROLL,
-    SGR,
     TEXT,
     Screen,
     safe,
@@ -72,38 +66,52 @@ def emit(text):
 
 
 @contextlib.contextmanager
-def resize_events():
-    # A resize can arrive while read() is waiting for a key. Defer terminal
-    # writes to the input loop so a signal cannot corrupt a partial redraw.
-    reader, writer = os.pipe2(os.O_NONBLOCK | os.O_CLOEXEC)
-
-    def wake(*_):
-        with contextlib.suppress(BlockingIOError):
-            os.write(writer, b"r")
-
-    prior = signal.signal(signal.SIGWINCH, wake)
+def raw():
+    handle = ctypes.c_void_p(msvcrt.get_osfhandle(0))
+    mode = ctypes.c_uint()
+    if not k.GetConsoleMode(handle, ctypes.byref(mode)) or not k.SetConsoleMode(handle, 0x280):
+        raise ctypes.WinError()
     try:
-        yield reader
+        yield
     finally:
-        signal.signal(signal.SIGWINCH, prior)
-        os.close(writer)
-        os.close(reader)
+        k.SetConsoleMode(handle, mode.value)
 
 
-def keys(resize=None):
-    decoder = codecs.getincrementaldecoder("utf8")("replace")
+def read_input(wait):
+    import time
+
+    until = time.monotonic() + wait
+    while not msvcrt.kbhit():
+        if time.monotonic() >= until:
+            return ""
+        time.sleep(0.008)
+    c = msvcrt.getwch()
+    if c in ("\0", "\xe0"):
+        return {
+            "H": "\x1b[A",
+            "P": "\x1b[B",
+            "K": "\x1b[D",
+            "M": "\x1b[C",
+            "I": "\x1b[5~",
+            "Q": "\x1b[6~",
+            "G": "\x1b[H",
+            "O": "\x1b[F",
+            "S": "\x1b[3~",
+        }.get(msvcrt.getwch(), "")
+    if 0xD800 <= ord(c) <= 0xDBFF:
+        return (c + msvcrt.getwch()).encode("utf-16-le", "surrogatepass").decode("utf-16-le", "replace")
+    return c
+
+
+def keys():
+    size = os.get_terminal_size()
     pending = ""
     while True:
+        if size != os.get_terminal_size():
+            size = os.get_terminal_size()
+            yield "resize"
         if not pending:
-            if resize is not None and resize in select.select([0, resize], [], [])[0]:
-                os.read(resize, 4096)
-                yield "resize"
-                continue
-            part = os.read(0, 4096)
-            if not part:
-                yield "eof"
-                return
-            pending = decoder.decode(part)
+            pending = read_input(0.07)
             if not pending:
                 continue
         c, pending = pending[0], pending[1:]
@@ -113,9 +121,7 @@ def keys(resize=None):
         sequence = ""
         while len(sequence) < 24:
             if not pending:
-                if not select.select([0], [], [], 0.05)[0]:
-                    break
-                pending = decoder.decode(os.read(0, 64))
+                pending = read_input(0.04)
                 if not pending:
                     break
             sequence, pending = sequence + pending[0], pending[1:]
@@ -131,14 +137,12 @@ def keys(resize=None):
 
 @contextlib.contextmanager
 def prompt():
-    old = termios.tcgetattr(0)
-    try:
-        tty.setraw(0, termios.TCSANOW)
-        emit("\x1b[?1006h\x1b[?1000h\x1b[?2004h")
-        yield
-    finally:
-        termios.tcsetattr(0, termios.TCSANOW, old)
-        emit(RESET + "\x1b[?2004l\x1b[?1000l\x1b[?1006l")
+    with raw():
+        try:
+            emit("\x1b[?1006h\x1b[?1000h\x1b[?2004h")
+            yield
+        finally:
+            emit(RESET + "\x1b[?2004l\x1b[?1000l\x1b[?1006l")
 
 
 class Console:
@@ -157,7 +161,7 @@ class Console:
         if not text or text.startswith(" ") or text in ("clear history", "exit", "log out"):
             return
         with (self.path.parent / "history.lock").open("ab") as guard:
-            fcntl.flock(guard, fcntl.LOCK_EX)
+            exclusive(guard)
             values = history(self.path)
             if not values or values[-1] != text:
                 values.append(text)
@@ -447,54 +451,6 @@ class Console:
                     pos += 1
                 self.draw(text, pos)
 
-    def foreground(self, arguments, options):
-        # Keep all three terminal handles intact. Only program writes go
-        # into the transcript, never keystrokes or terminal echo.
-        reader, writer = socket.socketpair()
-        with reader, writer:
-            fd = writer.fileno()
-            command = invocation(["--transcript", str(fd), *arguments])
-            with subprocess.Popen(command, pass_fds=(fd,), **options) as program:
-                writer.close()
-                try:
-                    self.record_program(program, reader)
-                    return program.wait()
-                except KeyboardInterrupt:
-                    program.kill()
-                    raise Fault("cancelled", status="cancelled") from None
-                except BaseException:
-                    program.kill()
-                    raise
-
-    def record_program(self, program, reader):
-        decoder = codecs.getincrementaldecoder("utf8")("replace")
-        tail = ""
-
-        def record(line):
-            self.screen.add(safe(SGR.sub("", line.removesuffix("\r").rsplit("\r", 1)[-1])))
-
-        try:
-            while True:
-                if not select.select([reader], [], [], 0.1)[0]:
-                    if program.poll() is not None:
-                        break
-                    continue
-                data = reader.recv(65536)
-                if not data:
-                    break
-                *lines, tail = (tail + decoder.decode(data)).split("\n")
-                for line in lines:
-                    record(line)
-                if len(tail) > 65536:
-                    record(tail)
-                    tail = ""
-        finally:
-            tail += decoder.decode(b"", final=True)
-            if tail:
-                record(tail)
-            self.screen.previous = None
-            self.redraw()
-
     def edit(self, ctx, name):
         path = ctx.resolve(name, write=True)
         old = ctx.read(path).decode("utf-8") if path.is_file() else ""
@@ -524,20 +480,8 @@ class Console:
         if not self.terminal or not sys.stdin.isatty():
             yield None
             return
-        # Raw input disables the terminal's Ctrl+S flow control while following.
-        old = termios.tcgetattr(0)
-        try:
-            tty.setraw(0, termios.TCSANOW)
-
-            def stopped():
-                if not select.select([0], [], [], 0)[0]:
-                    return False
-                data = os.read(0, 64)
-                return not data or b"\x13" in data or b"\x03" in data
-
-            yield stopped
-        finally:
-            termios.tcsetattr(0, termios.TCSANOW, old)
+        with raw():
+            yield lambda: read_input(0) in ("\x13", "\x03")
 
     def submit(self, text):
         reply = self.engine.run(text)
@@ -585,14 +529,19 @@ class Console:
     def interact(self):
         if not self.screen:
             return self.loop()
-        with resize_events() as resize:
-            self.keys = keys(resize)
+        handle = ctypes.c_void_p(msvcrt.get_osfhandle(1))
+        mode = ctypes.c_uint()
+        if not k.GetConsoleMode(handle, ctypes.byref(mode)) or not k.SetConsoleMode(handle, mode.value | 5):
+            raise ctypes.WinError()
+        try:
             try:
                 emit(ENTER)
                 self.redraw()
                 return self.loop()
             finally:
                 emit(LEAVE)
+        finally:
+            k.SetConsoleMode(handle, mode.value)
 
     def loop(self):
         self.host.services.start(self)

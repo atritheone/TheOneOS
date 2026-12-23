@@ -16,8 +16,14 @@ CLASSES = {
     "system": ("Win32_OperatingSystem", "Caption Version BuildNumber OSArchitecture LastBootUpTime"),
     "computer": ("Win32_ComputerSystem", "Manufacturer Model TotalPhysicalMemory NumberOfLogicalProcessors"),
     "processors": ("Win32_Processor", "DeviceID Name NumberOfCores NumberOfLogicalProcessors"),
-    "memory": ("Win32_OperatingSystem", "TotalVisibleMemorySize FreePhysicalMemory TotalVirtualMemorySize FreeVirtualMemory"),
-    "connections": ("MSFT_NetTCPConnection", "LocalAddress LocalPort RemoteAddress RemotePort State OwningProcess"),
+    "memory": (
+        "Win32_OperatingSystem",
+        "TotalVisibleMemorySize FreePhysicalMemory TotalVirtualMemorySize FreeVirtualMemory",
+    ),
+    "connections": (
+        "MSFT_NetTCPConnection",
+        "LocalAddress LocalPort RemoteAddress RemotePort State OwningProcess",
+    ),
 }
 PTR = c.c_void_p
 
@@ -51,18 +57,25 @@ def cim(kind):
             return value
 
         locator, services, rows = PTR(), PTR(), PTR()
-        ole.CoCreateInstance(guid("4590f811-1d3a-11d0-891f-00aa004b2e24"), None, 1,
-                             guid("dc12a687-737f-11cf-884d-00aa004b2e24"), c.byref(locator))
+        ole.CoCreateInstance(
+            guid("4590f811-1d3a-11d0-891f-00aa004b2e24"),
+            None,
+            1,
+            guid("dc12a687-737f-11cf-884d-00aa004b2e24"),
+            c.byref(locator),
+        )
         stack.callback(release, locator)
         namespace = r"ROOT\StandardCimv2" if kind == "connections" else r"ROOT\CIMV2"
         method(locator, 3, PTR, PTR, PTR, PTR, c.c_long, PTR, PTR, PTR)(
-            locator, string(namespace), None, None, None, 128, None, None, c.byref(services))
+            locator, string(namespace), None, None, None, 128, None, None, c.byref(services)
+        )
         stack.callback(release, services)
         ole.CoSetProxyBlanket(services, 10, 0, None, 3, 3, None, 0)
         name, fields = CLASSES[kind]
         query = "SELECT " + fields.replace(" ", ",") + " FROM " + name
         method(services, 20, PTR, PTR, c.c_long, PTR, PTR)(
-            services, string("WQL"), string(query), 0x30, None, c.byref(rows))
+            services, string("WQL"), string(query), 0x30, None, c.byref(rows)
+        )
         stack.callback(release, rows)
         advance = method(rows, 4, c.c_long, c.c_ulong, PTR, PTR, result=c.c_long)
         for _ in range(8193):
@@ -87,9 +100,13 @@ def cim(kind):
                             if dtype.value in (20, 21):
                                 v = int(v)
                         elif vt in (2, 3, 17, 18, 19):
-                            v = {2:c.c_short, 3:c.c_long, 17:c.c_ubyte, 18:c.c_ushort, 19:c.c_ulong}[vt].from_buffer(value, 8).value
+                            v = (
+                                {2: c.c_short, 3: c.c_long, 17: c.c_ubyte, 18: c.c_ushort, 19: c.c_ulong}[vt]
+                                .from_buffer(value, 8)
+                                .value
+                            )
                             if dtype.value == 19:
-                                v &= 0xffffffff
+                                v &= 0xFFFFFFFF
                         else:
                             raise brick.Fault("unsupported_cim_type")
                         record[field] = v
@@ -123,6 +140,7 @@ def creation(pid):
 
 def apply(host, name, args):
     from .providers import result
+
     preview = args.get("preview", False)
 
     def approve(target):
@@ -157,12 +175,17 @@ def apply(host, name, args):
             k.CloseHandle(handle)
 
     key, field, value = args["key"], args["field"], args["value"]
-    if (not re.fullmatch(r"HKCU/Software/(?:[\w .-]+/)*[\w .-]+", key)
-            or any(s.casefold() in {"microsoft", "policies", "classes", ".", ".."} for s in key.split("/"))
-            or not re.fullmatch(r"[\w .-]{1,128}", field) or len(value) > 4096 or "\0" in value):
+    if (
+        not re.fullmatch(r"HKCU/Software/(?:[\w .-]+/)*[\w .-]+", key)
+        or any(s.casefold() in {"microsoft", "policies", "classes", ".", ".."} for s in key.split("/"))
+        or not re.fullmatch(r"[\w .-]{1,128}", field)
+        or len(value) > 4096
+        or "\0" in value
+    ):
         raise PermissionError()
     access = winreg.KEY_QUERY_VALUE | (0 if preview else winreg.KEY_SET_VALUE)
     with winreg.OpenKey(winreg.HKEY_CURRENT_USER, key[5:].replace("/", "\\"), 0, access) as h:
+
         def state():
             try:
                 old, kind = winreg.QueryValueEx(h, field)
@@ -171,6 +194,7 @@ def apply(host, name, args):
             if kind != winreg.REG_SZ:
                 raise brick.Fault("type_mismatch")
             return brick.digest(old.encode())
+
         target = dict(key=key, field=field, before=state(), after=brick.digest(value.encode()))
         if preview:
             return result([target], "preview")
@@ -181,4 +205,3 @@ def apply(host, name, args):
         if state() != target["after"]:
             raise brick.Fault("outcome_unknown", status="partial")
         return result([target], "updated")
-

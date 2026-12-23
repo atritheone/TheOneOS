@@ -11,7 +11,6 @@ import threading
 import time
 from multiprocessing.connection import PipeClient, PipeListener
 
-from . import DISTRO
 from .drives import SYSTEM, k
 
 
@@ -24,8 +23,10 @@ class LocalPipe(PipeListener):
         # Restrict access to the current logon SID before making the pipe visible.
         adv = c.WinDLL("advapi32", use_last_error=True)
         token, text, descriptor = c.c_void_p(), c.c_wchar_p(), c.c_void_p()
+
         class Attributes(c.Structure):
             _fields_ = [("size", c.c_uint), ("security", c.c_void_p), ("inherit", c.c_int)]
+
         try:
             if not adv.OpenProcessToken(c.c_void_p(-1), 8, c.byref(token)):
                 raise c.WinError(c.get_last_error())
@@ -38,11 +39,15 @@ class LocalPipe(PipeListener):
             if not adv.ConvertSidToStringSidW(sid, c.byref(text)):
                 raise c.WinError(c.get_last_error())
             acl = c.c_wchar_p(f"D:P(A;;GA;;;{text.value})")
-            if not adv.ConvertStringSecurityDescriptorToSecurityDescriptorW(acl, 1, c.byref(descriptor), None):
+            if not adv.ConvertStringSecurityDescriptorToSecurityDescriptorW(
+                acl, 1, c.byref(descriptor), None
+            ):
                 raise c.WinError(c.get_last_error())
             attrs = Attributes(c.sizeof(Attributes), descriptor, 0)
             k.CreateNamedPipeW.restype = c.c_void_p
-            pipe = k.CreateNamedPipeW(c.c_wchar_p(self._address), flags, 0x0e, 8, 65536, 65536, 0, c.byref(attrs))
+            pipe = k.CreateNamedPipeW(
+                c.c_wchar_p(self._address), flags, 0x0E, 8, 65536, 65536, 0, c.byref(attrs)
+            )
             if pipe == c.c_void_p(-1).value:
                 raise c.WinError(c.get_last_error())
             return pipe
@@ -56,125 +61,65 @@ class LocalPipe(PipeListener):
 
 
 def background():
-    import windows_brick as brick
-    from .broker import mapping, serve
-    from .cli import launch
-    from .drives import WSL, discover
-    from .providers import Host
+    import contextlib
+    import io
+    from .cli import execute
+    from .files import language
+    from .quick import eligible
 
-    # Obtain the mount map from Windows, never from the pipe client.
-    volumes = discover(["--local"])
-    cmd = [
-        WSL,
-        "--distribution",
-        DISTRO,
-        "--user",
-        "root",
-        "--cd",
-        "/",
-        "--exec",
-        "/bin/lintel",
-        "--volumes",
-        *(item for row in volumes for item in row),
-        "--",
-        "@worker",
-    ]
-    pipe_name = address()
-    listener = LocalPipe(pipe_name)
-    host = Host(mapping(volumes))
-    idle = threading.Event()
-
-    def stop():
-        idle.set()
-        try:
-            PipeClient(pipe_name).close()
-        except OSError:
-            pass
-
+    if any(k.startswith("LINTEL_") for k in os.environ):
+        return 125
+    pipe = address()
     try:
-        with launch(
-            cmd,
-            stdin=subprocess.PIPE,
-            stdout=subprocess.PIPE,
-            creationflags=subprocess.CREATE_NO_WINDOW,
-        ) as worker:
-            def watch():
-                worker.wait()
-                if not idle.is_set():
-                    stop()
-
-            threading.Thread(target=watch, daemon=True).start()
+        listener = LocalPipe(pipe)
+    except PermissionError:
+        return 0
+    lang = language()
+    try:
+        while True:
+            timer = threading.Timer(300, stop)
+            timer.daemon = True
+            timer.start()
             try:
-                while worker.poll() is None:
-                    timer = threading.Timer(300, stop)
-                    timer.daemon = True
-                    timer.start()
-                    try:
-                        conn = listener.accept()
-                    finally:
-                        timer.cancel()
-                    with conn:
-                        if idle.is_set():
-                            break
-                        try:
-                            verify(conn, True)
-                            if not conn.poll(5):
-                                continue
-                            data = conn.recv_bytes(128 * 1024)
-                            if data == b"shutdown":
-                                conn.send_bytes(b"ok")
-                                break
-                            if data.startswith(b"tier:"):
-                                # Plain Windows location requires no guest session state.
-                                # Unsupported roots and links go through the full path.
-                                from pathlib import Path
-                                from .files import pinned, translate
-                                result = b"remap"
-                                here = Path(data[5:].decode())
-                                if worker.poll() is None and discover(["--local"]) == volumes:
-                                    for number, (base, _) in host.volumes.items():
-                                        if here.is_relative_to(base):
-                                            tier = f"{number}/" + "/".join(here.relative_to(base).parts)
-                                            try:
-                                                _, _, path = translate(host.volumes, tier)
-                                                with pinned(path):
-                                                    if path.is_dir():
-                                                        result = b"tier:" + tier.encode() + b"\n"
-                                            except (OSError, ValueError, RuntimeError, brick.Fault):
-                                                pass
-                                            break
-                                conn.send_bytes(result)
-                                continue
-                            fingerprint, cwd, args = json.loads(data)
-                            if (
-                                worker.poll() is not None
-                                or (fingerprint is not None and list(map(tuple, fingerprint)) != volumes)
-                                or discover(["--local"]) != volumes
-                            ):
-                                conn.send_bytes(b"remap")
-                                break
-                            if fingerprint is None and not (
-                                args == ["tier"] or args[:1] in (["execute"], ["--json"])
-                            ):
-                                conn.send_bytes(b"remap")
-                                continue
-                            data = json.dumps([cwd, args], ensure_ascii=False).encode()
-                            worker.stdin.write(len(data).to_bytes(4, "little") + data)
-                            worker.stdin.flush()
-                            reply = serve(worker, volumes, host)
-                            if reply is None:
-                                break
-                            conn.send_bytes(
-                                json.dumps(reply, ensure_ascii=False).encode()
-                            )
-                        except (EOFError, ValueError, OSError):
-                            continue
+                conn = listener.accept()
             finally:
-                idle.set()
-                worker.stdin.close()
+                timer.cancel()
+            with conn:
+                try:
+                    verify(conn, server=True)
+                    if not conn.poll(3):
+                        continue
+                    data = conn.recv_bytes(128 * 1024)
+                    if data == b"shutdown":
+                        conn.send_bytes(b"ok")
+                        break
+                    _, cwd, args = json.loads(data)
+                    if (
+                        not isinstance(args, list)
+                        or not all(type(s) is str for s in args)
+                        or not eligible(args)
+                    ):
+                        conn.send_bytes(b"remap")
+                        continue
+                    out, err = io.StringIO(), io.StringIO()
+                    with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+                        try:
+                            status = execute(["--local", *args], cwd, lang)
+                        except Exception as exc:
+                            print("lintel:", str(exc), file=err)
+                            status = 125
+                    conn.send_bytes(
+                        json.dumps([status, out.getvalue(), err.getvalue()], ensure_ascii=False).encode()
+                    )
+                except (ValueError, OSError, EOFError, TypeError):
+                    continue
     finally:
-        host.close()
         listener.close()
+    return 0
+
+
+def stop():
+    request()
     return 0
 
 
@@ -190,6 +135,7 @@ def request(volumes=None, args=None):
                 sys.executable,
                 "-I",
                 "-S",
+                "-B",
                 os.path.abspath(sys.argv[0]),
                 "--resident-worker",
             ],
@@ -222,9 +168,7 @@ def request(volumes=None, args=None):
         try:
             data = conn.recv_bytes(48 * 1024 * 1024)
         except EOFError:
-            raise OSError(
-                "Worker disconnected. Check the last receipt before retrying."
-            ) from None
+            raise OSError("Worker disconnected. Check the last receipt before retrying.") from None
     if data == b"remap":
         return None
     status, output, errors = json.loads(data)

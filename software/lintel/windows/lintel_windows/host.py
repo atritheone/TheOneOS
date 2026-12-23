@@ -11,18 +11,18 @@ import re
 import shutil
 import socket
 import stat
-import subprocess
 import time
 from pathlib import Path
 
-import modules
-from brick import brick
-from brick.brick import Fault, ident, inside, persist, result
-from operations import PROC, Operations, invocation
-from services import STARTUP, Services
-from volumes import DATA, checked_stat, prepare_user_tiers
+from . import modules
+import windows_brick as brick
+from windows_brick import Fault, ident, inside, persist, result
+from .operations import Operations
+from .programs import foreground
+from .services import STARTUP, Services
+from .volumes import DATA, checked_stat
 
-MODULES = Path("/the one/drivers/state/module")
+MODULES = DATA / "drivers"
 LEGACY = {
     "history",
     "clear history",
@@ -56,7 +56,6 @@ class Host:
         self.OSVERSION = release["version"]
         self.data = DATA / drives[1]["uuid"]
         self.data.mkdir(exist_ok=True, mode=0o700)
-        prepare_user_tiers(drives[1], self.data)
         (self.data / ".rubbish").mkdir(exist_ok=True, mode=0o700)
         self.HISTFILE = str(self.data / "history")
         self.rubbishapi = self.arch = self
@@ -137,17 +136,7 @@ class Host:
             if len(args) > 6 or any(len(v.encode()) > 256 or "\n" in v or "\r" in v for v in args):
                 raise Fault("invalid_arguments")
             ctx.verify()
-            options = {"cwd": ctx.cwd, "env": {**os.environ, **ctx.environment}}
-            arguments = [str(path), *args]
-            if ctx.gui and self.console and self.console.screen:
-                code = self.console.foreground(arguments, options)
-            else:
-                with subprocess.Popen(invocation(arguments), **options) as program:
-                    try:
-                        code = program.wait()
-                    except KeyboardInterrupt:
-                        program.kill()
-                        raise Fault("cancelled", status="cancelled") from None
+            code = foreground([str(path), *args], ctx.cwd, ctx.environment, self.console)
             return result(
                 code="exited" if not code else "nonzero_exit",
                 status="ok" if not code else "failed",
@@ -176,8 +165,8 @@ class Host:
         return usage.total, usage.free
 
     def bricklsmmutationallowed(self, path):
-        # Root-owned system files are never mutation targets. Check the closest
-        # existing parent for staged nested tier creation; DrvFs enforces ACLs.
+        # Check the closest
+        # existing parent for staged nested tier creation; Windows enforces ACLs.
         entry = Path(path).parent
         while True:
             try:
@@ -260,8 +249,9 @@ class Host:
 
     def resolvearraylink(self, path):
         current = Path(path)
-        root = next(
-            (d["root"] for d in self.DRIVES.values() if d["letter"] and inside(current, d["root"])), Path("/")
+        root = max(
+            (d["root"] for d in self.DRIVES.values() if inside(current, d["root"])),
+            key=lambda p: len(p.parts),
         )
         seen = set()
         for _ in range(17):
@@ -298,18 +288,17 @@ class Host:
             )
         stats = {}
         if resources:
-            memory = {
-                k: int(v.split()[0]) * 1024
-                for k, v in (line.split(":", 1) for line in (PROC / "meminfo").read_text().splitlines())
-            }
-            stats = {
-                "memory": memory["MemTotal"],
-                "available": memory["MemAvailable"],
-                "cpus": os.cpu_count(),
-                "load": float((PROC / "loadavg").read_text().split()[0]),
-                "uptime": float((PROC / "uptime").read_text().split()[0]),
-                "scope": "WSL",
-            }
+            import psutil
+
+            mem = psutil.virtual_memory()
+            stats = dict(
+                memory=mem.total,
+                available=mem.available,
+                cpus=os.cpu_count(),
+                load=psutil.cpu_percent(),
+                uptime=time.time() - psutil.boot_time(),
+                scope="Windows",
+            )
         return {"operations": live, "completed": completed, "system": stats, "sampled": time.time()}
 
     def startupoperations(self, timeout):
@@ -345,37 +334,57 @@ class Host:
         return apps
 
     def driverstate(self):
-        return {}
+        import ctypes as c
+
+        api = c.WinDLL("psapi")
+        addresses = (c.c_void_p * 4096)()
+        needed = c.c_ulong()
+        names = []
+        if api.EnumDeviceDrivers(addresses, c.sizeof(addresses), c.byref(needed)):
+            for address in addresses[: needed.value // c.sizeof(c.c_void_p)]:
+                name = c.create_unicode_buffer(260)
+                if address and api.GetDeviceDriverBaseNameW(c.c_void_p(address), name, len(name)):
+                    names.append(name.value)
+        if not names:
+            raise Fault("driver_state_unavailable")
+        return {"loaded": names}
 
     def driverversion(self, key):
-        path = MODULES / key / "version"
-        return path.read_text().strip() if path.is_file() else None
+        return None
 
     def driverdevices(self, key, state):
-        return [p.name for p in (MODULES / key / "drivers").glob("*")]
+        return []
 
     def network(self, name):
+        import psutil
+
         if name == "dns status":
-            servers = [
-                line.split()[1]
-                for line in Path("/etc/resolv.conf").read_text().splitlines()
-                if line.startswith("nameserver ") and len(line.split()) > 1
-            ]
-            return result([{"mode": "WSL", "servers": servers}], "network")
+            import ctypes as c
+
+            size = c.c_ulong()
+            api = c.WinDLL("dnsapi").DnsQueryConfig
+            api(6, 0, None, None, None, c.byref(size))
+            buf = c.create_string_buffer(size.value)
+            if api(6, 0, None, None, buf, c.byref(size)):
+                raise Fault("dns_unavailable")
+            servers = [socket.inet_ntoa(buf.raw[i : i + 4]) for i in range(4, size.value, 4)]
+            return result([{"mode": "Windows", "servers": servers}], "network")
+        stats = psutil.net_if_stats()
         rows = []
-        for index, interface in socket.if_nameindex():
-            node = Path("/the one/drivers/state/class/net") / interface
-            row = {
-                "interface": interface,
-                "index": index,
-                "state": (node / "operstate").read_text().strip(),
-                "mac": (node / "address").read_text().strip(),
-            }
-            rows.append(row)
+        for i, (interface, addresses) in enumerate(psutil.net_if_addrs().items(), 1):
+            mac = next((a.address for a in addresses if a.family == psutil.AF_LINK), "")
+            rows.append(
+                dict(
+                    interface=interface,
+                    index=i,
+                    mac=mac,
+                    state="up" if interface in stats and stats[interface].isup else "down",
+                )
+            )
         if name == "list network interfaces":
             return result(rows, "network")
         active = next((row for row in rows if row["state"] == "up" and row["interface"] != "lo"), None)
-        info = {"connected": bool(active), "interface": active and active["interface"], "type": "WSL"}
+        info = {"connected": bool(active), "interface": active and active["interface"], "type": "Windows"}
         if name == "network details" and active:
             info.update(active)
         return result([info], "network")
@@ -389,9 +398,7 @@ class Host:
     def opentls(self, connection, host):
         import ssl
 
-        return ssl.create_default_context(cafile=os.environ["SSL_CERT_FILE"]).wrap_socket(
-            connection, server_hostname=host
-        )
+        return ssl.create_default_context().wrap_socket(connection, server_hostname=host)
 
     pythoncall = staticmethod(modules.query)
 

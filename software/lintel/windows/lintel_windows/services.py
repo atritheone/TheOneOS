@@ -2,12 +2,12 @@
 
 import contextlib
 import datetime
-import fcntl
+from .locks import exclusive
 import hashlib
 import json
 import os
 
-from brick.brick import Fault, persist, quote, result
+from windows_brick import Fault, persist, quote, result
 
 STARTUP = {"add startup operation", "change startup operation", "remove startup operation"}
 
@@ -22,7 +22,7 @@ class Services:
         # Record only lifecycle events. Do not log directives or file data.
         now = datetime.datetime.now(datetime.UTC).isoformat(timespec="seconds")
         with contextlib.suppress(OSError), self.log.open("a+", encoding="utf-8") as out:
-            fcntl.flock(out, fcntl.LOCK_EX)
+            exclusive(out)
             if out.tell() >= 128 * 1024:
                 out.seek(0)
                 tail = out.readlines()[-256:]
@@ -56,7 +56,7 @@ class Services:
         if key == "brick":
             raise Fault("required_software", status="denied")
         with (self.host.data / "startup.lock").open("ab") as lock:
-            fcntl.flock(lock, fcntl.LOCK_EX)
+            exclusive(lock)
             items = self.registrations()
             existing = next((e for e in items if e["software"].casefold() == key), None)
             if directive.startswith("add"):

@@ -1,12 +1,12 @@
 """Use the package manager from The One OS with a per-user, independent package store."""
 
 import base64
-import fcntl
+from .locks import exclusive
 import hashlib
 import os
 
-from brick.brick import Change, Fault, result
-from volumes import DATA
+from windows_brick import Change, Fault, result
+from .volumes import DATA
 
 MUTATIONS = {
     "install python module": "install_module",
@@ -26,37 +26,17 @@ ROOT = DATA / "python"
 
 
 def configure():
-    # Point every mutable directory at Linux storage. User packages are
-    # visible to an explicitly run program, never on the shell's import path.
     ROOT.mkdir(exist_ok=True, mode=0o700)
-    targets = {
-        "SITE_PACKAGES": "site-packages",
-        "BIN": "bin",
-        "MANAGEMENT_ROOT": "manager",
-        "CATALOGUE": "catalogue",
-    }
-    for key, relative in targets.items():
-        folder = ROOT / relative
-        folder.mkdir(exist_ok=True, mode=0o700)
-        os.environ["T1OS_PYTHON_" + key] = str(folder)
-    os.environ["T1OS_PYTHON_IMAGE_CATALOGUE"] = "/the one/software/python/lib/python3.14/site-packages"
 
 
 def operate(operation, fields=None, fd=None):
-    from python import python as manager
+    from . import packages
 
     if operation not in QUERIES | set(MUTATIONS.values()):
         raise Fault("unsupported_operation")
-    method = getattr(manager, "op_" + operation)
     with (ROOT / "manager.lock").open("ab") as channel:
-        fcntl.flock(channel, fcntl.LOCK_EX)
-        try:
-            manager.ensure_store()
-            if operation in ("install_wheel", "apply_lock"):
-                return method(fields, fd)
-            return method(fields or {})
-        except manager.ManagerError as error:
-            raise Fault(error.code, str(error)) from None
+        exclusive(channel)
+        return packages.operate(operation, fields or {}, fd)
 
 
 def query(operation, fields=None, **kwargs):

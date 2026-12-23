@@ -1,4 +1,4 @@
-"""A dedicated Windows pseudoconsole. WSL keeps exclusive ownership of the real tty."""
+"""A dedicated Windows pseudoconsole. Brick retains exclusive ownership of the real tty."""
 
 import base64
 import ctypes as c
@@ -18,9 +18,18 @@ H = c.c_void_p
 
 class Startup(c.Structure):
     _fields_ = [
-        ("cb", w.DWORD), ("reserved", H), ("desktop", H), ("title", H),
-        ("display", w.DWORD * 8), ("show", w.WORD), ("bytes", w.WORD),
-        ("data", H), ("stdin", H), ("stdout", H), ("stderr", H), ("attributes", H),
+        ("cb", w.DWORD),
+        ("reserved", H),
+        ("desktop", H),
+        ("title", H),
+        ("display", w.DWORD * 8),
+        ("show", w.WORD),
+        ("bytes", w.WORD),
+        ("data", H),
+        ("stdin", H),
+        ("stdout", H),
+        ("stderr", H),
+        ("attributes", H),
     ]
 
 
@@ -38,7 +47,7 @@ def dimensions(cols, lines):
 
 
 class ConsoleJob:
-    def __init__(self, exe, args, cwd, timeout, size):
+    def __init__(self, exe, args, cwd, timeout, size, *, security=None, environment=None):
         self.id = "WIN" + uuid.uuid4().hex[:16]
         self.done = threading.Event()
         self.lock = threading.RLock()
@@ -49,6 +58,7 @@ class ConsoleJob:
         self.job = self.console = self.input = None
         self.end = time.monotonic() + timeout
         with ExitStack() as resources:
+
             def pipe():
                 a, b = H(), H()
                 checked(k.CreatePipe(c.byref(a), c.byref(b), None, 65536))
@@ -68,11 +78,16 @@ class ConsoleJob:
             rin.value = wout.value = None
             resources.callback(k.ClosePseudoConsole, console)
             length = c.c_size_t()
-            k.InitializeProcThreadAttributeList(None, 1, 0, c.byref(length))
+            count = 2 if security is not None else 1
+            k.InitializeProcThreadAttributeList(None, count, 0, c.byref(length))
             attrs = c.create_string_buffer(length.value)
-            checked(k.InitializeProcThreadAttributeList(attrs, 1, 0, c.byref(length)))
+            checked(k.InitializeProcThreadAttributeList(attrs, count, 0, c.byref(length)))
             resources.callback(k.DeleteProcThreadAttributeList, attrs)
             checked(k.UpdateProcThreadAttribute(attrs, 0, 0x20016, console, c.sizeof(H), None, None))
+            if security is not None:
+                checked(
+                    k.UpdateProcThreadAttribute(attrs, 0, 0x20009, security, c.sizeof(security), None, None)
+                )
             si = Startup()
             si.cb, si.attributes = c.sizeof(si), c.addressof(attrs)
             proc = Process()
@@ -84,8 +99,20 @@ class ConsoleJob:
             limits[4] = 0x2000
             checked(k.SetInformationJobObject(self.job, 9, limits, c.sizeof(limits)))
             cmd = c.create_unicode_buffer(subprocess.list2cmdline([str(exe), *args]))
-            checked(k.CreateProcessW(c.c_wchar_p(str(exe)), cmd, None, None, 0, 0x80004, None,
-                                     c.c_wchar_p(str(cwd)), c.byref(si), c.byref(proc)))
+            checked(
+                k.CreateProcessW(
+                    c.c_wchar_p(str(exe)),
+                    cmd,
+                    None,
+                    None,
+                    0,
+                    0x80404,
+                    environment,
+                    c.c_wchar_p(str(cwd)),
+                    c.byref(si),
+                    c.byref(proc),
+                )
+            )
             self.proc = H(proc.process)
             resources.callback(k.CloseHandle, self.proc)
             thread = H(proc.thread)
@@ -108,9 +135,9 @@ class ConsoleJob:
         while k.ReadFile(reader, buf, len(buf), c.byref(count), None) and count.value:
             with self.changed:
                 while len(self.blocks) >= 64 and time.monotonic() < self.end:
-                    self.changed.wait(.1)
+                    self.changed.wait(0.1)
                 if len(self.blocks) < 64:
-                    self.blocks.append(buf.raw[:count.value])
+                    self.blocks.append(buf.raw[: count.value])
                     self.changed.notify_all()
 
     def stop(self):
@@ -147,13 +174,16 @@ class ConsoleJob:
             k.WriteFile(handle, raw, len(raw), c.byref(count), None)
         with self.changed:
             if not self.blocks and not self.done.is_set():
-                self.changed.wait(.015)
+                self.changed.wait(0.015)
             out = b"".join(self.blocks)
             self.blocks.clear()
             self.changed.notify_all()
-            return dict(output=base64.b64encode(out).decode(), done=self.done.is_set(),
-                        exit=self.status.value, timedout=self.timedout)
+            return dict(
+                output=base64.b64encode(out).decode(),
+                done=self.done.is_set(),
+                exit=self.status.value,
+                timedout=self.timedout,
+            )
 
     def report(self):
         return result([dict(id=self.id, state="running")], "started")
-

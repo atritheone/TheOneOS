@@ -61,6 +61,49 @@ def inspect(exe, volumes, req):
             raise brick.Fault("limit_exceeded")
         return out.stdout.decode("utf-8", "replace")
 
+    def differences(requests):
+        # Batch only paths whose exact header can be checked. Quoted names,
+        # unusual Git configuration and ambiguous headers use single-file Git.
+        import re
+
+        options = ("diff", "--no-ext-diff", "--no-textconv", "--no-color")
+
+        def batch(chunk, cached):
+            paths = [path for path, _ in chunk]
+            args = (*options, *(["--cached"] if cached else []), "--")
+            if len(paths) > 1:
+                try:
+                    raw = git(*args, *paths)
+                except brick.Fault as error:
+                    if error.code != "limit_exceeded":
+                        raise
+                else:
+                    pieces = re.split(r"(?m)(?=^diff --git )", raw)
+                    mapped = {part.partition("\n")[0]: part for part in pieces if part}
+                    headers = [f"diff --git a/{p} b/{p}" for p in paths]
+                    if len(pieces) == len(paths) + 1 and set(headers) == mapped.keys():
+                        return [mapped[h] for h in headers]
+            return [git(*args, path) for path in paths]
+
+        for cached in (False, True):
+            pending = [(p, row) for p, row, index in requests if index == cached]
+            start = 0
+            while start < len(pending):
+                stop = start + 1
+                size = len(pending[start][0])
+                while stop < min(len(pending), start + 32) and size + len(pending[stop][0]) < 7000:
+                    size += len(pending[stop][0])
+                    stop += 1
+                chunk = pending[start:stop]
+                for (_, row), diff in zip(chunk, batch(chunk, cached), strict=True):
+                    if len(diff) > 262144:
+                        raise brick.Fault("diff_limit")
+                    if "Binary files " in diff:
+                        row["binary"] = True
+                    else:
+                        row["diff"] = diff[diff.index("--- ") :] if "--- " in diff else ""
+                start = stop
+
     def head():
         return git("rev-parse", "--verify", "--quiet", "HEAD", optional=True).strip()
 
@@ -116,6 +159,7 @@ def inspect(exe, volumes, req):
         else:
             rows = []
             staged = name == "show staged changes in"
+            requests = []
             changes = git(
                 "status",
                 "--porcelain=v1",
@@ -129,9 +173,7 @@ def inspect(exe, volumes, req):
                 if staged and x in (" ", "?"):
                     continue
                 flag = x if staged or y == " " else y
-                state = {"?": "untracked", "D": "deleted", "A": "added"}.get(
-                    flag, "modified"
-                )
+                state = {"?": "untracked", "D": "deleted", "A": "added"}.get(flag, "modified")
                 row = dict(
                     path=file,
                     state=state,
@@ -161,24 +203,9 @@ def inspect(exe, volumes, req):
                             except UnicodeError:
                                 row["binary"] = True
                     else:
-                        diff = git(
-                            "diff",
-                            "--no-ext-diff",
-                            "--no-textconv",
-                            "--no-color",
-                            *([] if y != " " else ["--cached"]),
-                            "--",
-                            file,
-                        )
-                        if len(diff) > 262144:
-                            raise brick.Fault("diff_limit")
-                        if "Binary files " in diff:
-                            row["binary"] = True
-                        else:
-                            row["diff"] = (
-                                diff[diff.index("--- ") :] if "--- " in diff else ""
-                            )
+                        requests.append((file, row, y == " "))
                 rows.append(row)
+            differences(requests)
             answer = result(sorted(rows, key=lambda row: row["path"]), "changes")
         if before != head():
             raise brick.Fault("stale_revision")
@@ -205,12 +232,20 @@ def transfer(exe, volumes, req, approval):
         raise brick.Fault("approval_required", status="denied")
     import contextlib
     import urllib.parse
+
     destination = approval.get("destination", "")
     network = destination.startswith("https://")
     if network:
         parsed = urllib.parse.urlsplit(destination)
-        if (not parsed.hostname or parsed.username or parsed.password or parsed.fragment or parsed.query
-                or "\\" in destination or any(c.isspace() or ord(c) < 32 for c in destination)):
+        if (
+            not parsed.hostname
+            or parsed.username
+            or parsed.password
+            or parsed.fragment
+            or parsed.query
+            or "\\" in destination
+            or any(c.isspace() or ord(c) < 32 for c in destination)
+        ):
             raise PermissionError()
     else:
         _, _, destination = translate(volumes, destination)
@@ -233,8 +268,20 @@ def transfer(exe, volumes, req, approval):
 
     def execute(*args):
         p = subprocess.run(
-            [exe, "-c", "core.hooksPath=NUL", "-c", "core.fsmonitor=false", "-c", "http.followRedirects=false",
-             "-c", "credential.interactive=false", "-c", "protocol.ext.allow=never", *args],
+            [
+                exe,
+                "-c",
+                "core.hooksPath=NUL",
+                "-c",
+                "core.fsmonitor=false",
+                "-c",
+                "http.followRedirects=false",
+                "-c",
+                "credential.interactive=false",
+                "-c",
+                "protocol.ext.allow=never",
+                *args,
+            ],
             cwd=root,
             env=env,
             capture_output=True,
@@ -247,7 +294,7 @@ def transfer(exe, volumes, req, approval):
             raise brick.Fault("git_failed", p.stderr.decode(errors="replace")[:512])
         return p.stdout.decode().strip()
 
-    with pinned(root / ".git"), (contextlib.nullcontext() if network else pinned(destination)):
+    with pinned(root / ".git"), contextlib.nullcontext() if network else pinned(destination):
         ref = "refs/heads/" + label
         run("check-ref-format", ref)
         if run("rev-parse", "--verify", ref) != oid:
@@ -291,24 +338,49 @@ def mutate(exe, volumes, req, grant):
     """One explicit, state-bound Git operation in a trusted local checkout."""
     import hashlib
     import re
-    import contextlib
 
     action, args = req["name"], req["args"]
-    if (action != grant.get("action") or req["path"] != grant.get("path")
-            or req["cwd"] != grant.get("workspace") or not grant.get("commit")):
+    if (
+        action != grant.get("action")
+        or req["path"] != grant.get("path")
+        or req["cwd"] != grant.get("workspace")
+        or not grant.get("commit")
+    ):
         raise brick.Fault("approval_required", status="denied")
     _, _, path = translate(volumes, req["path"])
     _, _, root = translate(volumes, req["cwd"])
     if not path.is_relative_to(root) or not (root / ".git").is_dir():
         raise PermissionError()
-    env = {k:v for k,v in os.environ.items() if not k.upper().startswith("GIT_")}
-    env.update(GIT_CONFIG_NOSYSTEM="1", GIT_CONFIG_GLOBAL=os.devnull, GIT_LITERAL_PATHSPECS="1",
-               GIT_TERMINAL_PROMPT="0", GIT_ALLOW_PROTOCOL="", GIT_NO_LAZY_FETCH="1")
+    env = {k: v for k, v in os.environ.items() if not k.upper().startswith("GIT_")}
+    env.update(
+        GIT_CONFIG_NOSYSTEM="1",
+        GIT_CONFIG_GLOBAL=os.devnull,
+        GIT_LITERAL_PATHSPECS="1",
+        GIT_TERMINAL_PROMPT="0",
+        GIT_ALLOW_PROTOCOL="",
+        GIT_NO_LAZY_FETCH="1",
+    )
 
     def run(*command):
-        proc = subprocess.run([exe, "-c", "core.hooksPath=NUL", "-c", "core.fsmonitor=false",
-                               "-c", "submodule.recurse=false", "-c", "commit.gpgSign=false", *command],
-                              env=env, cwd=root, stdin=subprocess.DEVNULL, capture_output=True, timeout=60)
+        proc = subprocess.run(
+            [
+                exe,
+                "-c",
+                "core.hooksPath=NUL",
+                "-c",
+                "core.fsmonitor=false",
+                "-c",
+                "submodule.recurse=false",
+                "-c",
+                "commit.gpgSign=false",
+                *command,
+            ],
+            env=env,
+            cwd=root,
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            timeout=60,
+        )
         if proc.returncode:
             raise brick.Fault("git_failed", proc.stderr.decode(errors="replace")[:512])
         return proc.stdout.decode().strip()
@@ -328,7 +400,7 @@ def mutate(exe, volumes, req, grant):
             file = path.relative_to(root).as_posix()
             if file == "." or ".git" in file.lower().split("/"):
                 raise PermissionError()
-            with (pinned(path) if path.exists() else pinned(path.parent)):
+            with pinned(path) if path.exists() else pinned(path.parent):
                 if action == "stage":
                     if not path.is_file():
                         raise PermissionError()
@@ -355,6 +427,17 @@ def mutate(exe, volumes, req, grant):
             run("commit", "--no-verify", "-m", args["message"])
         else:
             raise PermissionError()
-        return result([dict(path=req["path"], action=action, before=before,
-                            commit=run("rev-parse", "HEAD"), index=index())],
-                      "completed", external=True, reversible=False)
+        return result(
+            [
+                dict(
+                    path=req["path"],
+                    action=action,
+                    before=before,
+                    commit=run("rev-parse", "HEAD"),
+                    index=index(),
+                )
+            ],
+            "completed",
+            external=True,
+            reversible=False,
+        )

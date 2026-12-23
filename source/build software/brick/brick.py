@@ -25510,7 +25510,7 @@ def locked(ctx):
     with LOCK:
         folder = state_dir(ctx)
         fd = os.open(
-            folder / "writer.lock",
+            getattr(ctx, "writer_lock", folder / "writer.lock"),
             os.O_RDWR | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0),
             0o600,
         )
@@ -25881,7 +25881,7 @@ def space(ctx, required):
 
 
 def boot_id(ctx):
-    if ctx.host:
+    if ctx.host and os.name == "posix":
         try:
             with open("/the one/drivers/processes/sys/kernel/random/boot_id", encoding="ascii") as stream:
                 return str(uuid.UUID(stream.read(128).strip()))
@@ -25893,6 +25893,16 @@ def boot_id(ctx):
 def attributes(path):
     info = path.stat(follow_symlinks=False)
     return [info.st_uid, info.st_gid, stat.S_IMODE(info.st_mode), info.st_nlink]
+
+
+def staged_evidence(ctx, path, info=None):
+    if info is None:
+        info = path.stat(follow_symlinks=False)
+    key = statkey(info)
+    device = getattr(ctx, "journal_device", None)
+    if device:
+        key = (device(path), *key[1:])
+    return key, [info.st_uid, info.st_gid, stat.S_IMODE(info.st_mode), info.st_nlink]
 
 
 def journal_stamp(ctx, path):
@@ -25964,14 +25974,14 @@ def restore_one(ctx, path, entry, after_boot=False):
 
 def tree_candidate(tx):
     """Only publish an entire new tree on a mount with no-clobber rename support."""
-    if tx.name != "unpack" or not sys.platform.startswith("linux"):
+    if tx.name != "unpack":
         return False
     root = next(iter(tx.changes))
     if (getattr(tx.ctx, "can_stage", lambda p: False)(root) and len(tx.changes) > 1
             and tx.changes[root]["new"] is DIRECTORY and tx.size < 16 * 1024**2):
         return all(v["old"] is None and inside(p, root) for p, v in tx.changes.items())
-    # A DrvFs self-rename probe may succeed while publishing a populated
-    # Windows directory fails. Keep individual journal entries there.
+    if not sys.platform.startswith("linux"):
+        return False
     if tx.ctx.drive(root) != 1 or tx.changes[root]["new"] is not DIRECTORY:
         return False
     info = tx.ctx.host.DRIVES[1] if tx.ctx.host else {}
@@ -26071,6 +26081,25 @@ def rollback_tree(ctx, doc):
         return False
 
 
+def tree_evidence(ctx, paths, parallel):
+    """Collect independent metadata under the transaction lock, in manifest order."""
+    if not parallel:
+        for p in paths:
+            yield p.stat(follow_symlinks=False)
+        return
+    iterator = iter(paths)
+    while batch := list(islice(iterator, 8)):
+        ctx.tick()
+        jobs = []
+        try:
+            for path in batch:
+                jobs.append(io_workers().submit(path.stat, follow_symlinks=False))
+        finally:
+            join_workers(jobs)
+        for job in jobs:
+            yield job.result()
+
+
 def publish_tree(tx, doc, record, segment=None):
     ctx = tx.ctx
     root = next(iter(tx.changes))
@@ -26090,9 +26119,10 @@ def publish_tree(tx, doc, record, segment=None):
         ctx.prepare_windows_tree(root, temp, tx.changes)
     for (path, change), entry in zip(tx.changes.items(), doc["entries"]):
         ctx.tick()
-        ctx.authorize(path, write=True)
         p = temp / path.relative_to(root)
-        ctx.authorize(p, write=True)
+        if not native:
+            ctx.authorize(path, write=True)
+            ctx.authorize(p, write=True)
         if change["new"] is DIRECTORY:
             if not native and p != temp:
                 p.mkdir(mode=change["mode"])
@@ -26125,10 +26155,9 @@ def publish_tree(tx, doc, record, segment=None):
                     pending.append(io_workers().submit(syncdir, directory))
             finally:
                 join_workers(pending)
-    for path, entry in zip(tx.changes, doc["entries"]):
-        p = temp / path.relative_to(root)
-        entry["staged"] = journal_stamp(ctx, p)
-        entry["attributes"] = attributes(p)
+    staged_paths = [temp / path.relative_to(root) for path in tx.changes]
+    for p, entry, info in zip(staged_paths, doc["entries"], tree_evidence(ctx, staged_paths, native), strict=True):
+        entry["staged"], entry["attributes"] = staged_evidence(ctx, p, info)
     tree["ready"] = True
     if segment:
         segment.prepare(doc)
@@ -26138,7 +26167,12 @@ def publish_tree(tx, doc, record, segment=None):
     ctx.recheck(tx.guards)
     if list(journal_stamp(ctx, root.parent)[:2]) != tree["parent"] or drive_id(ctx, root) != tx.volumes[root]:
         raise Fault("stale_revision")
-    if len(tree_check(ctx, doc)) != len(tx.changes):
+    if native:
+        # The Windows publisher verifies the complete member set, identities
+        # and content under its rename handle. Keep the original root guard.
+        if list(journal_stamp(ctx, temp)[:2]) != tree["identity"]:
+            raise Fault("stale_revision")
+    elif len(tree_check(ctx, doc)) != len(tx.changes):
         raise Fault("stale_revision")
     ctx.recheck(tx.guards)
     if native:
@@ -26146,9 +26180,11 @@ def publish_tree(tx, doc, record, segment=None):
     else:
         publish_new(temp, root)
     syncdir(root.parent)
-    for path, entry in zip(tx.changes, doc["entries"]):
-        live = journal_stamp(ctx, path)
-        if not live or live[:4] != entry["staged"][:4]:
+    tx.published = {}
+    for path, entry, info in zip(tx.changes, doc["entries"], tree_evidence(ctx, tx.changes, native), strict=True):
+        live, _ = staged_evidence(ctx, path, info)
+        tx.published[path] = statkey(info)
+        if live[:4] != entry["staged"][:4]:
             raise Fault("stale_revision")
         entry["revision"] = live
         entry["state"] = "committed"
@@ -26268,7 +26304,13 @@ class Change:
         ctx = self.ctx
         ctx.tick()
         path = ctx.authorize(path, write=True)
-        if ctx.host and ctx.host.isarraylink(str(path)):
+        if observed is not None and (not isinstance(observed, bytes) or not ctx.versions.get(path)):
+            raise Fault("stale_revision")
+        try:
+            prior = path.stat(follow_symlinks=False)
+        except FileNotFoundError:
+            prior = None
+        if prior and ctx.host and ctx.host.isarraylink(str(path)):
             raise Fault("link_target_required", path=ctx.display(path))
         key = ctx.display(path).casefold()
         if key in self.keys:
@@ -26283,7 +26325,7 @@ class Change:
         if existing_parent:
             if not os.access(path.parent, os.W_OK):
                 raise PermissionError()
-            if not path.exists():
+            if prior is None:
                 if path.parent not in self.directory_names:
                     if len(self.directory_names) >= 8:
                         self.directory_names.clear()
@@ -26295,16 +26337,23 @@ class Change:
                     collision = path.name.casefold() in names
                 if collision:
                     raise Fault("name_collision", path=ctx.display(path))
-        # An editor can hand back the immutable bytes read under this
-        # request's version guard. Revalidate that guard before reusing them.
-        if observed is not None and (not isinstance(observed, bytes) or not ctx.versions.get(path)):
-            raise Fault("stale_revision")
-        before = ctx.record(path)
+        # Use one immutable metadata snapshot for the mode, kind and link
+        # count. It must still match at planning and publication boundaries.
+        guard = ctx.versions.get(path)
+        if observed is not None and guard and guard[0] == "win":
+            if prior is None or not stat.S_ISREG(prior.st_mode):
+                raise Fault("stale_revision", path=ctx.display(path))
+            ctx.recheck({path: guard})
+            before = guard
+        else:
+            before = ctx.record(path)
+            if before != (statkey(prior) if prior else None):
+                raise Fault("stale_revision", path=ctx.display(path))
         if before and not replace:
             raise Fault("already_exists", path=ctx.display(path))
-        if before and data is not None and path.is_dir() != (data is DIRECTORY):
+        if before and data is not None and stat.S_ISDIR(prior.st_mode) != (data is DIRECTORY):
             raise Fault("type_mismatch", path=ctx.display(path))
-        if before and not path.is_dir() and path.stat().st_nlink != 1:
+        if before and not stat.S_ISDIR(prior.st_mode) and prior.st_nlink != 1:
             raise Fault("multiple_links", path=ctx.display(path))
         original = observed if observed is not None else snapshot(ctx, path) if before else None
         if data == original:
@@ -26317,7 +26366,7 @@ class Change:
         self.size += sum(len(x) for x in (data, original) if isinstance(x, bytes))
         if self.size > LIMITS["output"]:
             raise Fault("change_too_large")
-        previous_mode = stat.S_IMODE(path.stat().st_mode) if before else 0o700 if data is DIRECTORY else 0o600
+        previous_mode = stat.S_IMODE(prior.st_mode) if before else 0o700 if data is DIRECTORY else 0o600
         self.changes[path] = {
             "new": data,
             "old": original,
@@ -26327,6 +26376,34 @@ class Change:
             "original_mode": previous_mode,
             "matches": matches,
         }
+        if source is not None:
+            self.sources[path] = ctx.display(source)
+
+    def put_tree_member(self, root, path, data, source=None):
+        # A no-overwrite directory rename guards all names below an absent
+        # root. Do not probe every nonexistent descendant over DrvFs.
+        if not getattr(self, "private_tree", False):
+            return self.put(path, data, source=source)
+        ctx = self.ctx
+        ctx.tick()
+        key = ctx.tree_child(path).casefold()
+        if key in self.keys:
+            raise Fault("duplicate_destination", path=ctx.display(path))
+        if not inside(path, root) or self.changes.get(path.parent, {}).get("new") is not DIRECTORY:
+            raise Fault("missing_parent")
+        if len(self.changes) >= LIMITS["changes"]:
+            raise Fault("selection_too_large")
+        if isinstance(data, bytes):
+            if len(data) > LIMITS["file"]:
+                raise Fault("file_too_large")
+            self.size += len(data)
+            if self.size > LIMITS["output"]:
+                raise Fault("change_too_large")
+        self.keys.add(key)
+        self.volumes[path] = self.volumes[root]
+        mode = 0o700 if data is DIRECTORY else 0o600
+        self.changes[path] = dict(new=data, old=None, before=None, after=fingerprint(data),
+                                  mode=mode, original_mode=mode, matches=None)
         if source is not None:
             self.sources[path] = ctx.display(source)
 
@@ -26364,6 +26441,9 @@ class Change:
     def finish(self, preview=False):
         ctx = self.ctx
         self.directory_names.clear()
+        if ctx.metrics is not None:
+            ctx.metrics.update(plan_ms=round((time.monotonic()-self.created)*1000, 3),
+                               change_paths=len(self.changes), change_bytes=self.size)
         self.guards = dict(ctx.versions)
         if not self.changes:
             return result(
@@ -26372,7 +26452,13 @@ class Change:
                 changed=0,
             )
         checked = set()
+        parents = set()
         for path in self.changes:
+            if path.parent in parents:
+                continue
+            parents.add(path.parent)
+            if checked and getattr(self, "private_tree", False):
+                break
             parent = path.parent
             while not parent.exists():
                 parent = parent.parent
@@ -26429,7 +26515,13 @@ class Change:
         self.before_images = [base64.b64encode(c["old"]).decode() if isinstance(c["old"], bytes) else None
                               for c in self.changes.values()]
         # Recheck the complete plan after scheduling and again at publication.
+        admitted = time.perf_counter()
         with publication(self):
+            check = getattr(ctx, "check_other_journals", None)
+            if check:
+                check(self.volumes.values())
+            if ctx.metrics is not None:
+                ctx.metrics["admission_ms"] = elapsed(admitted)
             if self.name in ("create", "create tier") and getattr(self, "missing", False):
                 target = next(reversed(self.changes))
                 if stamp(target) and (target.is_dir() if self.name == "create tier" else target.is_file()):
@@ -26453,7 +26545,8 @@ class Change:
 
         def log_intent(tmp):
             entry = doc["entries"][0]
-            entry.update(state="publishing", staged=journal_stamp(ctx, tmp), attributes=attributes(tmp))
+            entry["staged"], entry["attributes"] = staged_evidence(ctx, tmp)
+            entry["state"] = "publishing"
             progress(log, 0, entry)
 
         for index, (path, change) in enumerate(self.changes.items()):
@@ -26477,14 +26570,18 @@ class Change:
                     temps[path] = tmp
                 else:
                     temps[path] = stage(path, data, change["mode"], temporary=tmp)
-            if overlap and (not entry.get("staged") or entry["staged"] != journal_stamp(ctx, temps[path])):
-                raise Fault("stale_revision")
             if path in temps:
-                entry["staged"] = journal_stamp(ctx, temps[path])
-                entry["attributes"] = attributes(temps[path])
+                staged, attrs = staged_evidence(ctx, temps[path])
+                if overlap and (entry.get("staged") != staged or entry.get("attributes") != attrs):
+                    raise Fault("stale_revision")
+                entry.update(staged=staged, attributes=attrs)
             if path in self.sources:
-                source = ctx.resolve(self.sources[path], links=False)
-                if source.is_file() and source in self.guards:
+                source = ctx.lexical_path(self.sources[path])
+                if not (self.guards.get(source) and self.guards[source][0] == "win"):
+                    source = ctx.resolve(self.sources[path], links=False)
+                if self.name == "pack":
+                    ctx.recheck({p: key for p, key in self.guards.items() if inside(p, source)})
+                elif source in self.guards and (self.guards[source] and self.guards[source][0] == "win" or source.is_file()):
                     ctx.recheck({source: self.guards[source]})
             if change["old"] is DIRECTORY:
                 # Prior child removals legitimately change this timestamp.
@@ -26495,6 +26592,7 @@ class Change:
             if not overlap:
                 entry["state"] = "publishing"
                 progress(log, index, entry)
+            publishing_windows = False
             try:
                 if data is DIRECTORY:
                     path.mkdir(mode=change["mode"])
@@ -26502,6 +26600,7 @@ class Change:
                     path.rmdir() if change["old"] is DIRECTORY else path.unlink()
                 elif hasattr(ctx, "can_stage") and ctx.can_stage(path):
                     ctx.recheck({path: self.guards[path]})
+                    publishing_windows = True
                     ctx.windows_publish(path, temps[path])
                 elif change["old"] is None:
                     publish_new(temps[path], path)
@@ -26509,7 +26608,10 @@ class Change:
                     ctx.recheck({path: self.guards[path]})
                     os.replace(temps[path], path)
             except (FileExistsError, Fault):
-                entry["state"] = "unchanged"
+                # A lost acknowledgement or a failed post-publication check
+                # must be reconciled against the staged identity by recovery.
+                if not publishing_windows:
+                    entry["state"] = "unchanged"
                 raise
             entry["state"] = "committed"
             entry["revision"] = journal_stamp(ctx, path)
@@ -26607,6 +26709,7 @@ class Change:
 
     def _commit(self):
         ctx, cid = self.ctx, ident("C")
+        phase = time.perf_counter()
         record_path = ctx.state / (cid + ".json")
         doc = {
             "v": 1,
@@ -26632,7 +26735,10 @@ class Change:
                     "original": image,
                 }
             )
-        if tree_candidate(self):
+        candidate = tree_candidate(self)
+        if getattr(self, "private_tree", False) and not candidate:
+            raise Fault("stale_revision")
+        if candidate:
             root = next(iter(self.changes))
             doc.update(v=2, tree={"parent": list(journal_stamp(ctx, root.parent)[:2])})
         tree = "tree" in doc
@@ -26666,6 +26772,9 @@ class Change:
                         marker.unlink(missing_ok=True)
                 raise
             release_admission(ctx)
+            if ctx.metrics is not None:
+                ctx.metrics["intent_ms"] = elapsed(phase)
+                phase = time.perf_counter()
             try:
                 parent = None
                 if tree:
@@ -26674,6 +26783,9 @@ class Change:
                     self._publish_batch(doc, segment)
                 else:
                     parent = self._publish_files(doc, temps, cid, log)
+                if ctx.metrics is not None:
+                    ctx.metrics["stage_and_publish_ms"] = elapsed(phase)
+                    phase = time.perf_counter()
                 doc["state"] = "committed"
                 if segment:
                     segment.commit(doc)
@@ -26700,9 +26812,12 @@ class Change:
         with contextlib.suppress(OSError):
             # A leftover marker for a durable terminal record is ignored by pending().
             marker.unlink(missing_ok=True)
+        if ctx.metrics is not None:
+            ctx.metrics["commit_ms"] = elapsed(phase)
         rows = doc["paths"]
+        published = getattr(self, "published", {})
         for path, row in zip(self.changes, rows):
-            row["revision"] = revision(stamp(path))
+            row["revision"] = revision(published[path] if path in published else stamp(path))
         ctx.versions.clear()
         return result(rows, "committed", change=cid, changed=len(rows), reversible=True)
 
@@ -27241,6 +27356,9 @@ def literal_matches(ctx, path, expressions, context, source, counters, observed=
                 after.append(text[following:nxt].removesuffix("\r"))
                 following = nxt + 1
         counters["matches"] += 1
+        if source is None:
+            label = ctx.display(path)
+            source = dict(path=label, file=label, name=path.name, revision=revision(ctx.versions[path]))
         yield dict(
             source,
             line=number,
@@ -27284,12 +27402,9 @@ def search_files(ctx, a):
             key = ctx.record(path, statkey(info) if info is not None else None)
             if not key:
                 raise Fault("not_found", path=ctx.display(path))
-            source = {
-                "path": ctx.display(path),
-                "file": ctx.display(path),
-                "name": path.name,
-                "revision": revision(key),
-            }
+            # The display path is expensive on deep Windows tiers. A literal
+            # search can scan many files without producing a single match.
+            source = None
             if (
                 key[2] <= LIMITS["file"]
                 and not a.get("pattern")
@@ -27304,9 +27419,11 @@ def search_files(ctx, a):
                 except Fault as error:
                     if error.code not in ("invalid_encoding", "binary_file") or path == root:
                         raise
-                    out.data["skipped"].append({"path": source["path"], "reason": error.code})
+                    out.data["skipped"].append({"path": ctx.display(path), "reason": error.code})
                     out.status = "partial"
                 continue
+            label = ctx.display(path)
+            source = dict(path=label, file=label, name=path.name, revision=revision(key))
             before = deque(maxlen=context)
             lines = text_lines(ctx, path)
             try:
@@ -28360,6 +28477,10 @@ class Stream:
         self.answer, self.receipt = answer, receipt
         self.start, self.incoming = start, incoming
         self.source = iter(answer.items)
+        # keep() already bounded the serialized value. Even the "twice"
+        # variant fits the byte budget. Continue checking rows and deadlines.
+        self.bounded = (receipt.get("directive") == "show value" and answer.code == "value"
+                        and 2 * LIMITS["values"] <= LIMITS["total"])
         self.rows, self.size = 0, 0
         self.done = self.broken = False
         self.first = None
@@ -28378,7 +28499,8 @@ class Stream:
                 self.ctx.tick()
             if not self.rows:
                 self.first = round(1000 * (time.perf_counter() - self.start), 3)
-            self.size += len(encode(row))
+            if not self.bounded:
+                self.size += len(encode(row))
             self.rows += 1
             if self.rows > (20_000_000 if self.ctx.large_stream else LIMITS["rows"]) or self.size > (2**32 if self.ctx.large_stream else LIMITS["total"]):
                 raise Fault("limit_exceeded", limit="stream")
@@ -29171,12 +29293,16 @@ def contents(ctx, path):
 def perform_archives(ctx, name, a, incoming):
     try:
         source = ctx.resolve(a.get("source", a.get("path")))
-        tx = Change(ctx, name)
         if name == "pack":
+            tx = Change(ctx, name)
             dest = ctx.resolve(a["destination"], write=True)
-            tx.put(dest, pack(ctx, source, dest, a), source=source)
+            native = getattr(ctx, "pack_windows", None)
+            payload = native(source, dest, a) if native else NotImplemented
+            if payload is NotImplemented:
+                payload = pack(ctx, source, dest, a)
+            tx.put(dest, payload, source=source)
             return tx.finish(a.get("preview"))
-        entries = list(contents(ctx, source))
+        entries = contents(ctx, source)
         if name != "unpack":
             rows = [
                 {
@@ -29188,8 +29314,14 @@ def perform_archives(ctx, name, a, incoming):
                 for path, data in entries
             ]
             return result(rows, "verified", unpacked_bytes=sum(r["size"] for r in rows))
+        entries = list(entries)
+        tx = Change(ctx, name)
         dest = ctx.resolve(a["destination"], write=True)
         tx.put(dest, DIRECTORY)
+        tx.private_tree = bool(entries and dest in tx.changes and not a.get("preview")
+                               and getattr(ctx, "can_stage", lambda p: False)(dest)
+                               and hasattr(ctx, "tree_child") and not hasattr(ctx, "workspace")
+                               and sum(len(data) for _, data in entries if isinstance(data, bytes)) < 16 * 1024**2)
         directories = set()
         for key, data in entries:
             rel = Path(key)
@@ -29199,10 +29331,10 @@ def perform_archives(ctx, name, a, incoming):
             if data is DIRECTORY:
                 directories.add(rel)
         for folder in sorted(directories, key=lambda d: (len(d.parts), str(d))):
-            tx.put(dest / folder, DIRECTORY)
+            tx.put_tree_member(dest, dest / folder, DIRECTORY)
         for key, data in entries:
             if data is not DIRECTORY:
-                tx.put(dest / key, data, source=source)
+                tx.put_tree_member(dest, dest / key, data, source=source)
         return tx.finish(a.get("preview"))
     except (
         tarfile.TarError,
@@ -29310,6 +29442,9 @@ def copy_move(ctx, tx, name, a):
         joined = source_name + " " + destination
         if ctx.resolve(joined, links=False).is_file():
             source_name, destination = joined, None
+    if (name == "copy" and destination and not a.get("unchanged")
+            and hasattr(ctx, "copy_files") and ctx.copy_files(tx, source_name, destination, a.get("wildcard"))):
+        return
     selected = selection(ctx, source_name, a.get("wildcard"), is_tier)
     dest = ctx.resolve(destination, write=True) if destination is not None else None
     if len(selected) > 1 and (not dest or not dest.is_dir()):
@@ -29351,7 +29486,8 @@ def replace_text(ctx, tx, a):
         raise Fault("no_matches")
     invalid, totals = [], []
     for file in paths:
-        raw = ctx.read(file)
+        read = getattr(ctx, "read_for_edit", ctx.read) if len(paths) == 1 and not a.get("preview") else ctx.read
+        raw = read(file)
         bom, text = decode(raw)
         hits = text.count(a["old"])
         totals.append({"path": ctx.display(file), "matches": hits})
@@ -29376,7 +29512,8 @@ def replace_text(ctx, tx, a):
 
 def edit(ctx, tx, name, a):
     target = ctx.resolve(a["path"], write=True)
-    raw = ctx.read(target)
+    read = getattr(ctx, "read_for_edit", ctx.read) if not a.get("preview") else ctx.read
+    raw = read(target)
     bom, text = decode(raw)
     eol = "\r\n" if "\r\n" in text else "\n"
     # Match text_lines() exactly. Unicode separators and a bare CR are data.
@@ -31159,6 +31296,11 @@ def sequence(ctx, steps, *, validated=False):
         validate(ctx, steps)
     if any(step.link == "also" for step in steps):
         return together(ctx, steps)
+    provider = getattr(ctx, "read_pipeline", None)
+    if provider is not None and not getattr(ctx, "row_event", None) and not hasattr(ctx, "workspace"):
+        response = provider(steps)
+        if response is not NotImplemented:
+            return response
     return chain(ctx, steps)
 
 
@@ -31251,6 +31393,7 @@ def together(ctx, steps):
 
 def chain(ctx, steps):
     ctx.pure_read = all(step.spec.effect == "read" for step in steps)
+    ctx.read_to_value = all(step.spec.effect == "read" or step.name == "remember as" for step in steps)
     ctx.large_stream = bool(ctx.pure_read and steps[0].name == "read" and steps[0].args.get("streaming")
                             and not hasattr(ctx, "workspace") and len(steps) >= 2
                             and all(s.name in ("sum", "count", "average", "minimum", "maximum", "keep",
@@ -32055,6 +32198,7 @@ class Engine:
         self.control_lock = threading.Lock()
         self.controls = {}
         self.recovery = []
+        self.query_plans = OrderedDict()
         self.inspect_journal()
 
     def inspect_journal(self):
@@ -32222,6 +32366,24 @@ class Engine:
             ]
         return response
 
+    def parse_request(self, text):
+        # Reuse syntax only within this session. Every call still validates,
+        # resolves the live value by name, checks quotas and emits receipts.
+        language = self.ctx.language
+        if (not isinstance(text, str) or len(text) > 512 or not text.startswith("from ")
+                or language.services):
+            return language.parse(text)
+        cached = self.query_plans.get(text)
+        if cached is not None and cached[0] is language:
+            self.query_plans.move_to_end(text)
+            return cached[1]
+        steps = language.parse(text)
+        if steps and all(s.spec.family == "records" and s.spec.effect == "read" for s in steps):
+            self.query_plans[text] = language, steps
+            if len(self.query_plans) > 128:
+                self.query_plans.popitem(last=False)
+        return steps
+
     def _handle(self, frame, on_log=None):
         ctx = self.ctx
         op = frame.get("op")
@@ -32278,7 +32440,7 @@ class Engine:
                 raise Fault("invalid_input")
         start = time.perf_counter()
         steps = (
-            ctx.language.parse(frame.get("text")) if op == "submit" else ctx.language.call(frame.get("call"))
+            self.parse_request(frame.get("text")) if op == "submit" else ctx.language.call(frame.get("call"))
         )
         parse_ms = elapsed(start)
         if len(steps) == 1 and steps[0].name == "read next page of":

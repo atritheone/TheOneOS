@@ -5,16 +5,12 @@ import contextlib
 import json
 import os
 import re
-import selectors
-import signal
 import subprocess
 import sys
 import time
 from pathlib import Path
 
-BUILD = Path("/the one/build")
-sys.path.insert(0, str(BUILD))
-from brick.brick import (
+from windows_brick import (
     ENVIRONMENT,
     MAX_INPUT,
     MAX_JOBS,
@@ -26,29 +22,42 @@ from brick.brick import (
     persist,
 )
 
-PROC = Path("/the one/drivers/processes")
 KEY = re.compile(r"J[0-9a-f]{16}")
-PYTHON = "/the one/software/python/bin/python"
-
-
-def invocation(arguments):
-    # Put the program's tier (never the caller's arbitrary current directory)
-    # on sys.path *after* initialising the trusted interpreter and libraries.
-    return [PYTHON, "-I", "-B", "-u", str(BUILD / "lintel/program.py"), *arguments]
+import threading
+from .locks import exclusive
+import psutil
+from .programs import spawn
 
 
 def worker_identity(pid):
-    # WSL can reuse the worker's PID after a restart. The process name can
-    # contain spaces and parentheses. Field 22 follows the final ')'.
     try:
-        fields = (PROC / str(pid) / "stat").read_text().rsplit(")", 1)[1].split()
-        boot = (PROC / "sys/kernel/random/boot_id").read_text().strip()
-        return boot + "/" + fields[19]
-    except (OSError, IndexError, UnicodeError):
+        return psutil.Process(pid).create_time()
+    except psutil.Error:
         return None
 
 
+def checkpoint(folder, status):
+    for attempt in range(10):
+        try:
+            persist(folder / "status", status)
+            return
+        except PermissionError:
+            if attempt == 9:
+                raise
+            time.sleep(0.01)
+
+
 def read(folder):
+    for attempt in range(10):
+        try:
+            return read_once(folder)
+        except PermissionError:
+            if attempt == 9:
+                raise
+            time.sleep(0.01)
+
+
+def read_once(folder):
     try:
         record = json.loads((folder / "status").read_bytes())
     except (ValueError, FileNotFoundError):
@@ -64,21 +73,11 @@ def worker(folder):
     """This process owns the pipe ends, timeout and process group until exit."""
     spec = json.load(sys.stdin)
     payload = base64.b64decode(spec["input"], validate=True)
-    env = {**os.environ, **spec["environment"]}
     with (
         (folder / "stdout").open("xb", buffering=0) as out,
         (folder / "stderr").open("xb", buffering=0) as err,
     ):
-        child = subprocess.Popen(
-            invocation(spec["arguments"]),
-            stdin=subprocess.PIPE,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            cwd=spec["cwd"],
-            env=env,
-            start_new_session=True,
-            bufsize=0,
-        )
+        child = spawn(spec["arguments"], spec["cwd"], spec["environment"], pipes=True)
         status = {
             "id": folder.name,
             "worker": os.getpid(),
@@ -96,54 +95,49 @@ def worker(folder):
         outputs = {"stdout": out, "stderr": err}
         end = time.monotonic() + spec["duration"]
         reason = None
+        readers = []
         try:
-            persist(folder / "status", status)
-            with selectors.DefaultSelector() as poll:
-                for key in ("stdout", "stderr", "stdin"):
-                    stream = getattr(child, key)
-                    os.set_blocking(stream.fileno(), False)
-                    poll.register(
-                        stream, selectors.EVENT_WRITE if key == "stdin" else selectors.EVENT_READ, key
-                    )
-                last = time.monotonic()
-                while poll.get_map() or child.poll() is None:
-                    now = time.monotonic()
-                    if not reason and (now >= end or (folder / "cancel").exists()):
-                        reason = "timed_out" if now >= end else "cancelled"
-                        break
-                    if not poll.get_map():
-                        time.sleep(0.02)
-                    for key, _ in poll.select(0.03):
-                        pipe, name = key.fileobj, key.data
-                        if name == "stdin":
-                            try:
-                                if payload:
-                                    payload = payload[pipe.write(payload[:4096]) or 0 :]
-                                if payload:
-                                    continue
-                            except BrokenPipeError:
-                                pass
-                        else:
-                            block = pipe.read(65536)
-                            if block is None:
+            checkpoint(folder, status)
+
+            def pump(name):
+                stream = getattr(child, name)
+                with stream:
+                    first = name == "stderr"
+                    while block := (stream.readline(4096) if first else stream.read(32768)):
+                        if first:
+                            first = False
+                            if block.rstrip() == child.warning:
                                 continue
-                            if block:
-                                free = MAX_LOG - status[name + "_bytes"]
-                                written = outputs[name].write(block[:free])
-                                status[name + "_bytes"] += written
-                                status["dropped"][name] += len(block) - written
-                                continue
-                        poll.unregister(pipe)
-                        pipe.close()
-                    if time.monotonic() - last > 0.25:
-                        persist(folder / "status", status)
-                        last = time.monotonic()
+                        free = MAX_LOG - status[name + "_bytes"]
+                        written = outputs[name].write(block[:free])
+                        status[name + "_bytes"] += written
+                        status["dropped"][name] += len(block) - written
+
+            def send():
+                with child.stdin, contextlib.suppress(BrokenPipeError, OSError):
+                    child.stdin.write(payload)
+
+            readers = [threading.Thread(target=pump, args=(key,)) for key in outputs]
+            for thread in readers:
+                thread.start()
+            threading.Thread(target=send, daemon=True).start()
+            while child.poll() is None:
+                if time.monotonic() >= end or (folder / "cancel").exists():
+                    reason = "timed_out" if time.monotonic() >= end else "cancelled"
+                    break
+                time.sleep(0.015)
         finally:
-            if child.poll() is None or reason:
-                with contextlib.suppress(ProcessLookupError):
-                    os.killpg(child.pid, signal.SIGKILL)
-            status.update(state=reason or "exited", exit=child.wait(), finished=time.time())
-            persist(folder / "status", status)
+            child.close_job()
+            for thread in readers:
+                thread.join()
+            code = child.wait()
+            try:
+                child.finish(root_id=folder.parent.parent.name, publish=not reason and code == 0)
+            except Exception:
+                reason = "failed"
+                code = 1
+            status.update(state=reason or "exited", exit=code, finished=time.time())
+            checkpoint(folder, status)
 
 
 def public(record):
@@ -168,13 +162,12 @@ class Operations:
         return sorted(found, key=lambda job: job["started"])
 
     def start(self, frame):
-        import fcntl
 
         data = base64.b64decode(frame["input"], validate=True)
         if len(data) > MAX_INPUT or not frame["environment"].keys() <= set(ENVIRONMENT):
             raise Fault("invalid_arguments")
         with (self.folder / "lock").open("ab") as lock:
-            fcntl.flock(lock, fcntl.LOCK_EX)
+            exclusive(lock)
             jobs = self.records(all_sessions=True)
             if sum(j["state"] == "running" for j in jobs) >= MAX_LIVE:
                 raise Fault("operation_limit")
@@ -194,16 +187,16 @@ class Operations:
             folder = self.folder / ident("J")
             folder.mkdir(mode=0o700)
             process = subprocess.Popen(
-                [PYTHON, "-I", "-B", "-S", __file__, str(folder)],
+                [sys.executable, "-I", "-B", "-S", sys.argv[0], "--job-worker", str(folder)],
                 stdin=subprocess.PIPE,
                 stdout=subprocess.DEVNULL,
                 stderr=subprocess.DEVNULL,
-                start_new_session=True,
+                creationflags=subprocess.CREATE_NO_WINDOW,
             )
             self.workers[folder.name] = process
             with process.stdin:
                 process.stdin.write(json.dumps({**frame, "owner": self.owner}).encode())
-            deadline = time.monotonic() + 4
+            deadline = time.monotonic() + 30
             while not (record := read(folder)):
                 if process.poll() is not None:
                     raise Fault("launch_failed")
@@ -260,7 +253,3 @@ class Operations:
                     proc.wait(timeout=0.4)
             else:
                 proc.poll()
-
-
-if __name__ == "__main__":
-    worker(Path(sys.argv[1]))

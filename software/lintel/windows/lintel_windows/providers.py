@@ -61,7 +61,9 @@ def inventory(name, a):
         finally:
             k.CloseHandle(h)
     elif name in ("list windows connections", "read windows system"):
-        yield from administration.cim("connections" if name == "list windows connections" else a.get("kind", "system"))
+        yield from administration.cim(
+            "connections" if name == "list windows connections" else a.get("kind", "system")
+        )
     elif name == "list windows services":
         adv = c.WinDLL("advapi32", use_last_error=True)
         adv.OpenSCManagerW.restype = c.c_void_p
@@ -105,9 +107,7 @@ def inventory(name, a):
                         "pausing",
                         "paused",
                     )[row.status[1]]
-                    yield dict(
-                        name=row.name, display=row.label, state=state, pid=row.status[7]
-                    )
+                    yield dict(name=row.name, display=row.label, state=state, pid=row.status[7])
                 if ok:
                     break
         finally:
@@ -135,9 +135,7 @@ def inventory(name, a):
                 raise brick.Fault("limit_exceeded")
             for i in range(count):
                 field, value, kind = winreg.EnumValue(h, i)
-                if re.search(
-                    "pass|secret|token|credential|private|key|auth|cookie", field, re.I
-                ):
+                if re.search("pass|secret|token|credential|private|key|auth|cookie", field, re.I):
                     value = "[redacted]"
                 if isinstance(value, bytes):
                     value = f"[{len(value)} bytes]"
@@ -203,10 +201,11 @@ class Job:
             # Kill any descendants if the launcher disappears before watch() can drain them.
             limits = (c.c_uint * 36)()
             limits[4] = 0x2000
-            if (not self.job or not k.SetInformationJobObject(self.job, 9, c.byref(limits), c.sizeof(limits))
-                    or not k.AssignProcessToJobObject(
-                self.job, c.c_void_p(int(self.proc._handle))
-            )):
+            if (
+                not self.job
+                or not k.SetInformationJobObject(self.job, 9, c.byref(limits), c.sizeof(limits))
+                or not k.AssignProcessToJobObject(self.job, c.c_void_p(int(self.proc._handle)))
+            ):
                 raise c.WinError(c.get_last_error())
         except Exception:
             self.proc.kill()
@@ -232,10 +231,7 @@ class Job:
                 k.TerminateJobObject(self.job, 1)
 
     def watch(self, timeout):
-        threads = [
-            threading.Thread(target=self.drain, args=(key,), daemon=True)
-            for key in self.log
-        ]
+        threads = [threading.Thread(target=self.drain, args=(key,), daemon=True) for key in self.log]
         try:
             for thread in threads:
                 thread.start()
@@ -258,13 +254,7 @@ class Job:
         if wait:
             self.done.wait()
         code = self.proc.returncode
-        state = (
-            "running"
-            if not self.done.is_set()
-            else "timed_out"
-            if self.timedout
-            else "exited"
-        )
+        state = "running" if not self.done.is_set() else "timed_out" if self.timedout else "exited"
         row = dict(
             id=self.id,
             state=state,
@@ -273,6 +263,7 @@ class Job:
             **{k: bytes(v).decode("utf-8", "replace") for k, v in self.log.items()},
         )
         import base64
+
         for key, raw in self.log.items():
             if b"\0" in raw or row[key].encode("utf8") != raw:
                 row[key + "_base64"] = base64.b64encode(raw).decode()
@@ -309,15 +300,11 @@ class Host:
             else ()
         )
         # Only explicitly granted executables can run. Never search the
-        # working directory, take grants from a guest or interpret a shell line.
+        # working directory, take grants from a program or interpret a shell line.
         for name in os.environ.get("LINTEL_WINDOWS_TOOLS", "").split(";"):
             if name:
                 path = Path(name)
-                if (
-                    path.is_absolute()
-                    and path.suffix.lower() == ".exe"
-                    and path.is_file()
-                ):
+                if path.is_absolute() and path.suffix.lower() == ".exe" and path.is_file():
                     self.tools[path.stem.casefold()] = path.resolve(strict=True)
 
     def close(self):
@@ -329,9 +316,7 @@ class Host:
         if name in ("stop windows process", "set windows registry"):
             return administration.apply(self, name, a)
         if name == "list windows tools":
-            return result(
-                [dict(name=tool, path=str(path)) for tool, path in self.tools.items()]
-            )
+            return result([dict(name=tool, path=str(path)) for tool, path in self.tools.items()])
         if name == "launch windows":
             exe = self.tools.get(a["tool"].casefold())
             if not exe:
@@ -353,6 +338,7 @@ class Host:
                     raise brick.Fault("not_a_tier")
                 if front:
                     from .console import ConsoleJob
+
                     job = ConsoleJob(exe, a.get("arguments", []), path, brick.seconds(a, 60), a["size"])
                     self.jobs[job.id] = job
                     return job.report()
@@ -390,11 +376,7 @@ class Host:
             ):
                 raise brick.Fault("invalid_arguments")
             state = next(
-                (
-                    r
-                    for r in inventory("list windows services", {})
-                    if r["name"] == service
-                ),
+                (r for r in inventory("list windows services", {}) if r["name"] == service),
                 None,
             )
             if not state:
@@ -413,11 +395,7 @@ class Host:
                     check=True,
                 )
                 for _ in range(100):
-                    state = next(
-                        r
-                        for r in inventory("list windows services", {})
-                        if r["name"] == service
-                    )
+                    state = next(r for r in inventory("list windows services", {}) if r["name"] == service)
                     if state["state"] == ("running" if op == "start" else "stopped"):
                         break
                     time.sleep(0.2)
@@ -429,8 +407,15 @@ class Host:
     def repository(self, request):
         from .repositories import inspect
 
-        if request["name"] in ("stage", "unstage", "create branch", "switch to branch", "commit staged changes in"):
+        if request["name"] in (
+            "stage",
+            "unstage",
+            "create branch",
+            "switch to branch",
+            "commit staged changes in",
+        ):
             from .repositories import mutate
+
             approval, self.approval = self.approval, {}
             return mutate(GIT, self.volumes, request, approval)
         if request["name"] in ("fetch updates for", "publish branch"):

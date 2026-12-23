@@ -1,4 +1,4 @@
-"""Brick's v2 wire format over plain WSL stdin/stdout, including live cancellation."""
+"""Brick's v2 wire format over native stdin/stdout, including live cancellation."""
 
 import json
 import os
@@ -6,8 +6,8 @@ import queue
 import sys
 import threading
 
-from brick import brick
-from brick.brick import ID, LIMITS
+import windows_brick as brick
+from windows_brick import ID, LIMITS
 
 
 def unique(pairs):

@@ -1,4 +1,4 @@
-"""Discover Windows volumes, pin identities, and select the guest overlay."""
+"""Discover Windows volumes, pin identities, and select the local overlay."""
 
 import ctypes as c
 import re
@@ -23,7 +23,6 @@ buf = c.create_unicode_buffer(32768)
 if not 0 < k.GetSystemDirectoryW(buf, len(buf)) < len(buf):
     raise c.WinError(c.get_last_error())
 SYSTEM = Path(buf.value)
-WSL = str(SYSTEM / "wsl.exe")
 
 
 def guid(root):
@@ -46,9 +45,7 @@ def usb(root, label):
             "the one/settings/hardware-root.marker",
         ):
             p = root / sub
-            if p.lstat().st_file_attributes & 1024 or p.is_dir() == sub.endswith(
-                ".marker"
-            ):
+            if p.lstat().st_file_attributes & 1024 or p.is_dir() == sub.endswith(".marker"):
                 return False
         with p.open("rb") as f:
             return f.read(65).rstrip(b"\r\n") == b"T1OS hardware root filesystem"
@@ -72,9 +69,7 @@ def discover(args):
     system = SYSTEM.drive[0].upper()
     seen, volumes = set(), []
     mask = k.GetLogicalDrives()
-    for letter in [system] + [
-        chr(65 + i) for i in range(26) if mask & (1 << i) and chr(65 + i) != system
-    ]:
+    for letter in [system] + [chr(65 + i) for i in range(26) if mask & (1 << i) and chr(65 + i) != system]:
         root = Path(letter + ":\\")
         kind = k.GetDriveTypeW(str(root))
         if kind not in (2, 3, 5):
@@ -102,22 +97,13 @@ def discover(args):
                 continue
             role = "T"
             overlay = readonly or not writable(root / "master")
-        entry = (
-            letter
-            + role
-            + ("R" if kind == 2 else "F")
-            + ("O" if overlay else "R" if readonly else "W")
-        )
+        entry = letter + role + ("R" if kind == 2 else "F") + ("O" if overlay else "R" if readonly else "W")
         volumes.append((entry + uid, label.value, fs.value))
     if not volumes or volumes[0][0][1] != "W":
         raise ValueError("The Windows system volume is unavailable.")
     count = sum(v[0][1] == "T" for v in volumes)
     if count > 1:
-        raise ValueError(
-            "Multiple drives contain The One OS. Choose --usb D: or --local."
-        )
+        raise ValueError("Multiple drives contain The One OS. Choose --usb D: or --local.")
     if mode == "--usb" and not count:
-        raise ValueError(
-            "No matching USB drive containing The One OS. Reconnect it or choose --local."
-        )
+        raise ValueError("No matching USB drive containing The One OS. Reconnect it or choose --local.")
     return volumes

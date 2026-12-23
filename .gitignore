@@ -198,3 +198,8 @@ test *
 !/scripts/roothealth-repair/journal-integration-v2/ntfscp-source-sha256.tsv
 !/scripts/roothealth-repair/journal-integration-v2/ntfscp-linked-objects.tsv
 !/scripts/roothealth-repair/journal-integration-v2/ntfscp-runtime.json
+
+# Generated Lintel release and its redistributable font notice
+/software/lintel/LintelSetup.pyz
+/software/lintel/LintelSetup.pyz.sha256
+!/software/lintel/assets/FiraCode-OFL.txt

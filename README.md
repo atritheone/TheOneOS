@@ -29,14 +29,19 @@ The One OS is designed as a self-contained operating system rather than a conven
 
 ## Brick on Windows
 
-To install Brick from this checkout, enable WSL 2 and install Ubuntu with GCC, PowerShell 7.2 or newer on Windows and 64-bit Windows CPython 3.13 or newer with pip. From the repository root, run the following as your normal Windows user.
+Lintel runs Brick in Windows x64 CPython 3.13 or 3.14. It requires no WSL, virtualization, distribution, compiler, PowerShell runtime or USB. For a fresh installation from a checkout, use your regular Windows account.
 
-```powershell
-./software/lintel/install.ps1 -Build
+```text
+python -I software/lintel/build.py
+python -I software/lintel/release.py
+python -I software/lintel/verify.py
+python -I software/lintel/LintelSetup.pyz
 lintel --local --status
 ```
 
-The build uses the current Brick and Lintel sources. On a fresh checkout it verifies a pinned package before extracting runtime dependencies. To make a standalone installer for another Windows x64 computer, run `./software/lintel/build.ps1 -Publish` and distribute `software/lintel/LintelSetup.exe` with its SHA-256 file. The installer is unsigned. The destination needs WSL 2 and 64-bit Windows CPython 3.13 or newer. It can run without a VM for The One OS, VirtualBox, Ubuntu or a USB drive.
+The build downloads hash-locked Windows packages from PyPI. Use `--offline` with a populated `--cache` directory. Distribute `LintelSetup.pyz` and its SHA-256 file. A second wrapper, `LintelSetup.exe`, uses the same installer and requires a trusted `python.exe` on PATH. Verify the checksum from a trusted source. The installer is unsigned and works offline. Setup selects the interpreter running it unless `LINTEL_PYTHON` names a trusted absolute `python.exe`. Re-run setup to update or repair. Use `python -I LintelSetup.pyz --uninstall` to remove the managed application while keeping user data.
+
+For an upgrade from the old distribution, close old sessions and save a trusted uncompressed export before the first native install. On the old machine `wsl --export Lintel Lintel.tar` creates this optional transfer file. Protect it like your original data. Obtain its SHA-256 using `Get-FileHash Lintel.tar`. On the destination use `python -I LintelSetup.pyz --import-data Lintel.tar --sha256 DIGEST`. Native setup reads the file offline and requires an empty native store. Import keeps history, rubbish, change records, receipts and local edits. Revalidate startup registrations and reinstall compatible Windows wheels. Imported changes retain revision evidence and may refuse undo when file identity changed. Resolve incomplete legacy transactions first. The old distribution stays untouched.
 
 Reopen Windows Terminal and select **The One OS**, or type `lintel` in a new console. Brick opens at `1/` on a USB drive containing The One OS when present, or in persistent local storage. Windows is `2/`. Other local drives start at `3/`. Use `lintel execute "list drives"` for JSON or `lintel session --jsonl` for a persistent agent session.
 
@@ -55,9 +60,11 @@ In a JSON Lines session, use `"reply":"brief"` on a submit, call or page request
 
 ### Windows integration
 
-Lintel uses your installed Windows Python for its console command and Windows providers. Setup binds the command to the interpreter it finds. Set `LINTEL_PYTHON` to the full path to a trusted `python.exe` before setup to choose another installation. Rerun setup after moving or removing it. The guest interpreter remains part of The One OS. Lintel installs no packages into your Windows Python.
+Windows Terminal opens `lintel.exe --cd 1/`. The native runtime keeps data under `%LOCALAPPDATA%/Lintel/native`. Protected USBs get a local mirror of user files on first use. System tiers remain on the device. This uses local space and requires the USB when accessing that view. `--local` ignores media containing The One OS. Use `--usb D:` to choose a device explicitly.
 
-`lintel --local --status` shows the active Windows Python, eligible NTFS drive numbers, tools and Git support. Interactive sessions and JSONL keep the terminal and protocol separate from provider traffic. Local `execute` calls and `tier` reuse a per-logon worker for up to five idle minutes. Each command gets a fresh guest context. Use `lintel --shutdown` to stop Lintel. For diagnostics set `LINTEL_NO_BROKER=1` to disable worker reuse or `LINTEL_GUEST_ONLY=1` to use only guest providers.
+`lintel --local --status` reports `windows-native`, the active interpreter, Windows drives, tools and Git support. Unconfigured `--local execute` and `--local tier` requests can reuse a per-logon worker for five idle minutes. They receive fresh Brick contexts. Use `lintel --shutdown` to stop the worker or `LINTEL_NO_BROKER=1` to disable reuse.
+
+`run` executes Windows-compatible Python scripts in a Windows AppContainer with a bounded working copy. Relative imports, the private wheel environment and the working tier are available. Workspace staging skips reparse points, Git internals and bytecode caches. The limit per copied tree is 512 MiB and 20,000 files. When a script succeeds, new, updated and removed ordinary files in a working tier are published through Brick’s change journal with conflict checks. Physical drive roots, concurrent live views, Linux absolute paths, Linux binary extensions and unrestricted host access have different semantics. Use the separately approved `launch windows` path only for trusted tools requiring actual Windows access.
 
 Try these in Brick from a Windows project directory.
 
@@ -81,7 +88,13 @@ Then use `list windows tools` or `launch windows git with "status"`. Arguments s
 
 A tool grant allows any arguments to that program with the caller’s Windows rights. Grant tools only to trusted sessions. External changes have no Brick undo. Service actions need an exact `LINTEL_SERVICE_GRANT` such as `Spooler/restart`. Preview with `control windows service Spooler restart as a preview`. Registry reads support `HKCU` and `HKLM`. Review results before sharing, as registry and event data can be private.
 
-File changes retain Brick’s journal. Windows publication is experimental. `LINTEL_NATIVE_STAGE=1` opts in to native staging, replacement and publication of new archive directories. The guest records the intent and checks the result. Leave it unset for the established write path. `LINTEL_WRITERS=parallel` allows independent single-file replacements to share the writer lock across processes. Recovery and operations that change directory entries keep exclusive access. `LINTEL_READERS` accepts 1, 2 or 4. Choosing 2 or 4 explicitly enables Windows read batches for independent `also` branches. `LINTEL_MEASURE_IO=1` adds operation counters and timings to JSON receipts. `LINTEL_GUEST_READS=1` disables native file reads for comparison. `LINTEL_WINDOWS_ROOT` limits paths passed to native file providers. It does not sandbox the guest, Windows programs or Git.
+On fixed NTFS drives Lintel can run an entire read and its reductions in Windows Python. For example, `lintel --local --here execute "list files recursively then count"` uses the current Windows directory. For multiple commands, start `lintel --local --here session --jsonl` to keep one session and its saved values. The same native host coordinates session state, recovery discovery and mixed drives. `lintel --local execute tier` continues to begin on `1/`.
+
+Use `read orders.csv as csv then remember as orders then count` once, then `from orders summarize count and total price and maximum price` to get several figures in one submission. Saved values are snapshots. Read the file again to see later edits.
+
+Brick keeps per-root journals and uses one Windows writer lock across roots. It stages changes, checks revisions and flushes file contents before publication. Existing receipts, `undo change` and `recover changes` remain available. Check a receipt before retrying an interrupted change.
+
+`LINTEL_READERS` accepts 1, 2 or 4. `LINTEL_MEASURE_IO=1` adds timing counters to JSON receipts. `LINTEL_WINDOWS_ROOT` limits paths passed to native file providers. It does not sandbox Windows tools or Git.
 
 ### Windows workflows
 
@@ -159,7 +172,7 @@ The One OS is under active development. Interfaces, APIs, filesystem structures,
 
 The repository includes OS source, build tools, configuration and application assets. Builds use Windows, PowerShell 7 and Ubuntu on WSL. A complete USB image also requires the platform toolchains, generated runtimes, firmware and a prepared storage image.
 
-- **Lintel** — Run `./software/lintel/build.ps1` with Windows Python, pip and GCC in Ubuntu on WSL. A fresh checkout downloads a pinned installer, verifies its SHA-256 and extracts the runtime and fonts. Use `-FromWorkspace` to supply those dependencies locally.
+- **Lintel** — Use the independent Windows Python build in [Brick on Windows](#brick-on-windows).
 - **RootHealth** — Run `& './scripts/build/build roothealth.ps1'` to compile the engine and package its source. The build uses Ubuntu's system copy of the GPL.
 - **Chromium** — The build verifies the production overlay against pinned Chromium and Skia sources. Local unit tests do not affect the build marker.
 - **Hardware USB** — Run `& './scripts/build/build hardware usb.ps1' -PlanOnly` to inspect the workflow. The build prepares the pinned NTFS utility and validates the Python payload, hardware compatibility, image and bundle. Add `-WithTests` for the separate local development suites.

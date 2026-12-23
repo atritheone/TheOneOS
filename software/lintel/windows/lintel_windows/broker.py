@@ -1,8 +1,9 @@
-"""Length-framed, bounded private calls. No Python object deserialization."""
+"""Direct provider dispatch within the calling Brick process."""
 
-import json
+import time
+import windows_brick as brick
+from . import files, providers, transactions
 import os
-import struct
 import sys
 from pathlib import Path
 
@@ -25,141 +26,241 @@ def mapping(descriptors):
     return volumes
 
 
-def serve(relay, descriptors, resident=None, console=False):
-    import windows_brick as brick
-
-    from . import files, providers
-
-    volumes = mapping(descriptors)
-    host = resident or providers.Host(volumes)
-    host.console = console
-    import secrets
-    from . import ENGINE
-    from . import transactions
-    seq = 0
-    key = None
-    reservations = {}
+class Native:
+    transferred = 0
+    metrics = None
     reserved = None
-    stage_enabled = os.getenv("LINTEL_NATIVE_STAGE") == "1"
-    limit = os.getenv("LINTEL_WINDOWS_ROOT")
-    if limit:
-        limit = Path(limit).resolve(strict=True)
-        if not limit.is_dir():
-            raise PermissionError("Expected a Windows directory")
-    try:
-        while header := relay.stdout.read(4):
-            length = int.from_bytes(header, "little")
-            if len(header) != 4 or not 0 < length <= MAX:
-                break
-            version, index, op, args = json.loads(relay.stdout.read(length))
-            if resident and version == 1 and index == 0 and op == "complete":
-                return args
-            if version != 1 or index != seq + 1 or not isinstance(args, dict):
-                break
-            seq = index
-            try:
-                if op == "hello":
-                    if seq != 1 or args.get("engine") != ENGINE:
-                        raise brick.Fault("windows_version_mismatch")
-                    key = secrets.token_hex(32)
-                elif not key or not secrets.compare_digest(args.pop("key", ""), key):
-                    raise PermissionError()
-                if limit:
-                    paths = [args[f] for f in ("path", "target", "scratch") if f in args]
-                    paths.extend(args.get("records", {}))
-                    if op == "files_batch":
-                        paths.extend(r["path"] for r in args["requests"])
-                    if op == "windows" and args.get("name") == "launch windows":
-                        paths.append(args["args"]["path"])
-                    for name in paths:
-                        if not files.translate(volumes, name)[2].is_relative_to(limit):
-                            raise PermissionError()
-                if op == "hello":
-                    value = dict(
-                        protocol=1,
-                        key=key,
-                        readers=max(1, min(4, int(os.environ.get("LINTEL_READERS","4")))),
-                        writers=os.getenv("LINTEL_WRITERS") == "parallel",
-                        batch_reads=os.getenv("LINTEL_READERS") in ("2","4"),
-                        routes={1: "guest storage", **{n: "native fixed NTFS" for n in volumes}},
-                        worker_idle_seconds=300, worker_limit=1,
-                        journal_versions=[1, 2, 3],
-                        limited=bool(limit),
-                        measure=os.getenv("LINTEL_MEASURE_IO") == "1",
-                        guest_reads=os.getenv("LINTEL_GUEST_READS") == "1",
-                        python=sys.version.split()[0],
-                        drives=list(volumes),
-                        staging=os.getenv("LINTEL_NATIVE_STAGE") == "1",
-                        files=files.FILES,
-                        remote=host.approval.get("action"),
-                        git=host.git_reads,
-                        tools=sorted(host.tools),
-                    )
-                elif op == "console_io" and console:
-                    job = host.jobs[args["target"]]
-                    value = job.exchange(args["data"], args["size"])
-                    if value["done"]:
-                        del host.jobs[job.id]
-                elif op == "poll_job":
-                    job = host.jobs[args["target"]]
-                    value = job.report(True) if job.done.wait(0.04) else None
-                elif op == "files_batch":
-                    from concurrent.futures import ThreadPoolExecutor
-                    requests = args["requests"]
-                    if not 1 <= len(requests) <= 4:
-                        raise brick.Fault("limit_exceeded")
-                    def read(request):
-                        try:
-                            return None, files.run(volumes, request)
-                        except Exception as exc:
-                            error = brick.failure(exc)
-                            return error.code, {"status": error.status, "message": str(exc)[:512]}
-                    with ThreadPoolExecutor(max_workers=min(len(requests), 4)) as pool:
-                        value = list(pool.map(read, requests))
-                elif op == "files":
-                    value = files.run(volumes, args)
-                elif op == "prepare_tree" and stage_enabled:
-                    reserved = transactions.prepare(volumes, **args)
-                    value = True
-                elif op == "publish_tree" and stage_enabled:
-                    if not reserved or reserved[:2] != (args["target"], args["scratch"]):
-                        raise PermissionError()
-                    owned, reserved = reserved, None
-                    value = transactions.publish(volumes, owned)
-                elif op == "stage" and stage_enabled:
-                    value = transactions.stage_file(volumes, reservations, **args)
-                elif op == "commit_file" and stage_enabled:
-                    value = transactions.commit_file(volumes, reservations, **args)
-                elif op == "verify":
-                    value = files.verify(volumes, args["records"])
-                elif op == "windows":
-                    value = host.invoke(args["name"], args["args"])
-                elif op == "git":
-                    value = host.repository(args)
-                else:
-                    raise ValueError("unsupported operation")
-                data = brick.encode([1, seq, None, value])
-                if len(data) > MAX:
-                    raise brick.Fault("limit_exceeded")
-            except Exception as exc:  # noqa: BLE001 - isolate provider faults
-                outcome = brick.failure(exc)
-                if os.environ.get("LINTEL_TRACE") == "1":
-                    import traceback
 
-                    traceback.print_exc()
-                data = brick.encode(
-                    [
-                        1,
-                        seq,
-                        outcome.code,
-                        {"status": outcome.status, "message": str(exc)[:512]},
-                    ]
+    def __init__(self, descriptors):
+        self.host = providers.Host(mapping(descriptors))
+        self.host.console = sys.stdout.isatty()
+        self.reservations = {}
+        self.features = self.call("hello")
+
+    def call(self, op, **args):
+        before = time.perf_counter()
+        try:
+            return self.invoke(op, args)
+        finally:
+            if self.metrics is not None:
+                cost = self.metrics.setdefault(op, dict(calls=0, ms=0, bytes=0))
+                cost["calls"] += 1
+                cost["ms"] += (time.perf_counter() - before) * 1000
+
+    def invoke(self, op, args):
+        host = self.host
+        volumes = host.volumes
+        limit = os.getenv("LINTEL_WINDOWS_ROOT")
+        if limit:
+            limit = Path(limit).resolve(strict=True)
+        if limit:
+            paths = [args[f] for f in ("path", "target", "scratch") if f in args]
+            paths.extend(args.get("records", {}))
+            if op == "windows" and args.get("name") == "launch windows":
+                paths.append(args["args"]["path"])
+            for name in paths:
+                if not files.translate(volumes, name)[2].is_relative_to(limit):
+                    raise PermissionError()
+        if op == "hello":
+            value = dict(
+                protocol=1,
+                readers=max(1, min(4, int(os.environ.get("LINTEL_READERS", "4")))),
+                writers=False,
+                batch_reads=os.getenv("LINTEL_READERS") in ("2", "4"),
+                routes={1: "native root", **{n: "native fixed NTFS" for n in volumes}},
+                worker_idle_seconds=300,
+                worker_limit=1,
+                journal_versions=[1, 2, 3],
+                limited=bool(limit),
+                measure=os.getenv("LINTEL_MEASURE_IO") == "1",
+                python=sys.version.split()[0],
+                drives=list(volumes),
+                staging=True,
+                files=files.FILES,
+                pipeline=files.PIPELINE,
+                pack=True,
+                copy_files=True,
+                edit_source=True,
+                reducers=files.REDUCERS,
+                remote=host.approval.get("action"),
+                git=host.git_reads,
+                tools=sorted(host.tools),
+            )
+        elif op == "console_io" and host.console:
+            job = host.jobs[args["target"]]
+            value = job.exchange(args["data"], args["size"])
+            if value["done"]:
+                del host.jobs[job.id]
+        elif op == "poll_job":
+            job = host.jobs[args["target"]]
+            value = job.report(True) if job.done.wait(0.04) else None
+        elif op == "edit_source":
+            value = files.edit_source(volumes, **args)
+        elif op == "copy_files":
+            value = files.copy_files(volumes, **args)
+        elif op == "pack":
+            value = files.pack(volumes, **args)
+        elif op == "pipeline":
+            value = files.pipeline(volumes, cancel=self.ctx.cancel, **args)
+        elif op == "files":
+            value = files.run(volumes, args)
+        elif op == "prepare_tree":
+            self.reserved = transactions.prepare(volumes, **args)
+            value = True
+        elif op == "publish_tree":
+            if not self.reserved or self.reserved[:2] != (args["target"], args["scratch"]):
+                raise PermissionError()
+            owned, self.reserved = self.reserved, None
+            value = transactions.publish(volumes, owned)
+        elif op == "stage":
+            value = transactions.stage_file(volumes, self.reservations, **args)
+        elif op == "commit_file":
+            value = transactions.commit_file(volumes, self.reservations, **args)
+        elif op == "verify":
+            value = files.verify(volumes, args["records"])
+        elif op == "windows":
+            value = host.invoke(args["name"], args["args"])
+        elif op == "git":
+            value = host.repository(args)
+        else:
+            raise ValueError("unsupported operation")
+        return value
+
+    def console_job(self, ctx, request):
+        import base64
+        from .terminal import ENTER, LEAVE, emit, raw, read_input
+
+        target = None
+        old = raw()
+        old.__enter__()
+        try:
+            emit(LEAVE)
+            request["size"] = list(os.get_terminal_size())
+            job = self.call("windows", name="launch windows", args=request)
+            target = job["items"][0]["id"]
+            while True:
+                ctx.tick()
+                chunk = read_input(0).encode("utf8")
+                reply = self.call(
+                    "console_io",
+                    target=target,
+                    size=list(os.get_terminal_size()),
+                    data=base64.b64encode(chunk).decode(),
                 )
-            relay.stdin.write(struct.pack("<I", len(data)) + data)
-            relay.stdin.flush()
-    except (OSError, ValueError, EOFError):
-        pass
-    finally:
-        if not resident:
-            host.close()
-            relay.stdin.close()
+                view = memoryview(base64.b64decode(reply["output"], validate=True))
+                while view:
+                    view = view[os.write(1, view) :]
+                if reply["done"]:
+                    target = None
+                    if reply["timedout"]:
+                        raise brick.Fault("timed_out", status="timed_out")
+                    code = reply["exit"]
+                    return brick.result(
+                        [], "nonzero_exit" if code else "exited", status="failed" if code else "ok", exit=code
+                    )
+        finally:
+            old.__exit__(None, None, None)
+            emit(ENTER)
+            if ctx.host.console and ctx.host.console.screen:
+                ctx.host.console.screen.previous = None
+                ctx.host.console.redraw()
+            if target:
+                self.call("windows", name="stop operation", args={"target": target})
+
+    def provide(self, ctx, step, args, incoming):
+        name = step.name
+        if step.spec.family == "windows":
+            request = dict(args)
+            if name == "launch windows":
+                if args.get("front") and (not ctx.gui or args.get("behind")):
+                    raise brick.Fault("interactive_console_required")
+                request["path"] = ctx.display(ctx.resolve(args.get("path", ".")))
+                if args.get("front"):
+                    return self.console_job(ctx, request)
+                if not args.get("behind"):
+                    launched = self.call("windows", name=name, args={**request, "behind": True})
+                    target = launched["items"][0]["id"]
+                    try:
+                        while True:
+                            ctx.tick()
+                            job = self.call("poll_job", target=target)
+                            if job is not None:
+                                return brick.Result(**job)
+                    except brick.Fault:
+                        self.call("windows", name="stop operation", args={"target": target})
+                        raise
+            return brick.Result(**self.call("windows", name=name, args=request))
+        if name in (
+            "wait for",
+            "read log",
+            "follow log",
+            "operation details",
+            "stop operation",
+        ):
+            if str(args.get("target", "")).startswith("WIN"):
+                return brick.Result(**self.call("windows", name=name, args=args))
+        if step.spec.family == "repositories" and self.features.get("remote") == name:
+            path = ctx.resolve(args["path"], links=False)
+            if not brick.inside(path, ctx.cwd):
+                raise brick.Fault("outside_workspace", status="denied")
+            return brick.Result(
+                **self.call(
+                    "git",
+                    name=name,
+                    args=args,
+                    path=ctx.display(path),
+                    cwd=ctx.display(),
+                )
+            )
+        if (
+            not getattr(ctx, "read_to_value", False)
+            or hasattr(ctx, "workspace")
+            or incoming
+            or ctx.versions
+            or ctx.demand
+        ):
+            return NotImplemented
+        repo = step.spec.family == "repositories" and name in self.features["git"]
+        if not repo and (
+            name not in self.features["files"]
+            or args.get("each")
+            or args.get("streaming")
+            or name == "read"
+            and (args.get("format") in ("json", "jsonl", "toml", "records") or args.get("rows"))
+        ):
+            return NotImplemented
+        path = ctx.lexical_path(args.get("path", "."))
+        number = ctx.drive(path)
+        if number not in self.features["drives"]:
+            return NotImplemented
+        ctx._scope(path, metadata=True)
+        if repo and not brick.inside(path, ctx.cwd):
+            raise brick.Fault("outside_workspace", status="denied")
+        started = time.monotonic()
+        before = self.transferred
+        data = self.call(
+            "git" if repo else "files",
+            name=name,
+            args=args,
+            path=ctx.display(path),
+            fields=None if ctx.path_fields is None else sorted(ctx.path_fields),
+            hidden=getattr(ctx, "revealed", False),
+            cwd=ctx.display(),
+        )
+        counters = data.pop("counters", None)
+        if ctx.metrics is not None:
+            ctx.metrics.update(counters or {})
+            ctx.metrics.update(
+                route="windows",
+                provider_ms=round((time.monotonic() - started) * 1000, 3),
+                provider_bytes=self.transferred - before,
+                provider_batches=1,
+            )
+        if data.pop("shared_required", False):
+            return NotImplemented
+        for key, stamp in data.pop("observations", {}).items():
+            drive, _, rel = key.partition("/")
+            ctx.record(ctx.drives[int(drive)] / rel, ("win", *stamp))
+        ctx.tick(data.pop("bytes", 0), data.pop("entries", 0))
+        ctx.tick()
+        return brick.Result(**data)
