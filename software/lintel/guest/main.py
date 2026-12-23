@@ -28,6 +28,7 @@ HELP = """Lintel    The One OS on Windows
   lintel execute "list drives"              Return a Brick JSON receipt
   lintel session --jsonl                    Keep a Brick session open over stdin/stdout
   lintel --status                          Show the system, mounted drives and providers
+  lintel "list windows tools"              Show allowed Windows programs
   lintel --version                         Show versions of The One OS and Python
   lintel --shutdown                        Stop just this Lintel distribution
 
@@ -81,6 +82,7 @@ def status(engine):
     return {
         "distribution": release["name"],
         "shell": "Brick",
+        "windows": host.windows.features if host.windows else None,
         "one_os": host.OSVERSION,
         "python": release["python"],
         "kernel": os.uname().release,
@@ -99,6 +101,22 @@ def main():
     for stream in (sys.stdin, sys.stdout, sys.stderr):
         stream.reconfigure(encoding="utf-8", errors="strict" if stream is sys.stdin else "replace")
     drives, current, args = parse(sys.argv[1:])
+    channel = None
+    if current.startswith("@relay:"):
+        from bridge import relay
+        return relay(current[7:])
+    if current.startswith("@client:"):
+        from bridge import Channel
+        channel = Channel(current[8:72])
+        current = current[72:]
+    if current == "@worker":
+        from warm import worker
+        return worker(run, drives, Language(json.loads((HERE / "directives.json").read_bytes()), windows=True))
+    return run(drives, current, args, channel)
+
+
+def run(drives, current, args, channel, language=None):
+    started = BOOT if language is None else time.monotonic()
     if args in (["--help"], ["-h"]):
         print(HELP)
         return 0
@@ -108,7 +126,8 @@ def main():
         return 0
     mode, start, words = ("status", "1/", []) if args == ["--status"] else configure(args, current, drives)
     host = Host(drives, release, shared=mode == "json" or bool(words))
-    lang = Language(json.loads((HERE / "directives.json").read_bytes()))
+    host.windows = channel
+    lang = language or Language(json.loads((HERE / "directives.json").read_bytes()), windows=True)
     if lang.digest != release["catalogue"]:
         raise Fault("catalogue_mismatch")
     ctx = LintelContext(host=host, language=lang, gui=mode == "interactive")
@@ -127,7 +146,7 @@ def main():
 
             return Session(engine).run()
         if mode == "json":
-            return brick.execute(engine, sentence(words), setup_ms=round(1000 * (time.monotonic() - BOOT), 3))
+            return brick.execute(engine, sentence(words), setup_ms=round(1000 * (time.monotonic() - started), 3))
         from terminal import Console
 
         host.console = Console(engine)

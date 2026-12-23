@@ -29,6 +29,6 @@ def original():
     return small
 
 
-@lru_cache(maxsize=1)
-def shipped():
-    return Language(original())
+@lru_cache(maxsize=2)
+def shipped(*, windows=False):
+    return Language(original(), windows=windows)

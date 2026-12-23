@@ -14,7 +14,11 @@ SOURCE = ROOT / "source"
 sys.path.insert(0, str(ROOT / "scripts/brick"))
 sys.path.insert(0, str(HERE))
 import runtime
-from catalogue import original, shipped
+from catalogue import original, shipped as catalogue
+
+
+def shipped():
+    return catalogue(windows=True)
 
 
 def normalized(path):
@@ -150,6 +154,7 @@ enabled=false
                     "version": version,
                     "python": release,
                     "catalogue": shipped().digest,
+                    "engine": hashlib.sha256(normalized(SOURCE / "build software/brick/brick.py")).hexdigest(),
                     "files": self.hashes,
                 },
                 sort_keys=True,

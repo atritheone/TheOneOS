@@ -218,6 +218,9 @@ internal static class Setup {
             if (File.Exists(Path.Combine(clean, "lintel.exe")))
                 throw new InvalidOperationException("Another lintel.exe is on PATH in " + clean);
         }
+        // Bind the verified Python console package to the destination PC before changing WSL.
+        string python = Environment.GetEnvironmentVariable("LINTEL_PYTHON") ?? "python.exe";
+        Run(python, null, "-I", "-S", FileInPackage("lintel.exe"), "--bind-installed-python");
         string executableHash = Hash(FileInPackage("lintel.exe"));
         CheckFile(Exe, Field(prior, "executable"), executableHash);
         CheckFile(command, Field(prior, "executable"), executableHash);

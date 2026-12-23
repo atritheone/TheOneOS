@@ -74,8 +74,15 @@ class Host:
         except FileNotFoundError:
             self.config = {}
 
+    def remote_available(self, spec):
+        return bool(getattr(self, "windows", None) and self.windows.features.get("remote") == spec.name)
+
     def supports(self, spec, ctx):
-        if spec.effect == "remote" or spec.name in UNSUPPORTED:
+        if spec.family == "windows":
+            return bool(getattr(self, "windows", None))
+        if spec.effect == "remote":
+            return self.remote_available(spec)
+        if spec.name in UNSUPPORTED:
             return False
         if spec.family == "legacy":
             return spec.name in LEGACY or spec.name in modules.MUTATIONS or spec.name in STARTUP
@@ -89,6 +96,10 @@ class Host:
         return f"“{spec.name}” requires a desktop or system service running on The One OS outside Lintel."
 
     def provide(self, ctx, step, a, incoming):
+        if getattr(self, "windows", None):
+            value = self.windows.provide(ctx, step, a, incoming)
+            if value is not NotImplemented:
+                return value
         name = step.name
         if name == "read service log":
             return self.services.read(a)
@@ -168,9 +179,14 @@ class Host:
         # Root-owned system files are never mutation targets. Check the closest
         # existing parent for staged nested tier creation; DrvFs enforces ACLs.
         entry = Path(path).parent
-        while entry.parent != entry and not entry.exists():
-            entry = entry.parent
-        return entry.is_dir() and os.access(entry, os.W_OK | os.X_OK)
+        while True:
+            try:
+                info = checked_stat(entry)
+                return stat.S_ISDIR(info.st_mode) and os.access(entry, os.W_OK | os.X_OK)
+            except FileNotFoundError:
+                if entry == entry.parent:
+                    return False
+                entry = entry.parent
 
     def check(self, path):
         target = Path(path)

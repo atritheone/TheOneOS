@@ -164,6 +164,7 @@ class LintelContext(Context):
 
     def __init__(self, *, host, language, root=None, gui=False):
         self.rubbish_root = Path(host.data) / ".rubbish"
+        self.measure_io = bool(getattr(host, "windows", None) and host.windows.features.get("measure"))
         self.adapter = host
         self.network = host
         super().__init__(root=host.data, host=host, language=language, gui=gui)
@@ -194,9 +195,27 @@ class LintelContext(Context):
         except FileNotFoundError:
             pass
 
+    def recheck(self, versions, code="stale_revision"):
+        native = {self.display(p): key[1:] for p, key in versions.items() if key and key[0] == "win"}
+        if native:
+            try:
+                self.host.windows.call("verify", records=native)
+            except (Fault, OSError) as exc:
+                raise Fault(code) from exc
+            versions = {p: key for p, key in versions.items() if not key or key[0] != "win"}
+        return super().recheck(versions, code)
+
     def open_observed(self, path):
         # The caller compares the open file's stat with the traversal stamp.
         self._scope(path, metadata=True)
+        return self.open_checked_file(path)
+
+    def manifest_reader(self, root):
+        # The mounted Windows volumes pay for each read across the WSL boundary.
+        return self.open_checked_file if self.drive(root) != 1 else None
+
+    @staticmethod
+    def open_checked_file(path):
         fd = LIBC.syscall(
             SYS_OPENAT2, AT_FDCWD, os.fsencode(path), ctypes.byref(READ_HOW), ctypes.sizeof(READ_HOW)
         )
@@ -296,7 +315,65 @@ class LintelContext(Context):
                 pass
         return number
 
+    def authorize(self, target, write=False):
+        target = Path(target)
+        if self.drive(target) == 1:
+            return super().authorize(target, write)
+        # _scope already performs a no-symlink openat2 lookup for every
+        # component on Windows. Avoid repeating lstat and arch.check on it.
+        number = self._scope(target, write)
+        if write:
+            self.verify()
+            if target == self.drives[number]:
+                raise Fault("protected_target", status="denied")
+            if self.host.DRIVES[number]["read_only"]:
+                raise Fault("read_only_drive", status="denied")
+            if not self.host.bricklsmmutationallowed(str(target)):
+                raise Fault("permission_denied", status="denied")
+        return target
+
+    def can_stage(self, path):
+        channel = getattr(self.host, "windows", None)
+        return bool(channel and channel.features["staging"] and self.drive(path) in channel.features["drives"])
+
+    def prepare_windows_tree(self, root, temp, changes):
+        import base64
+        rows = []
+        for path, change in changes.items():
+            self.authorize(path, write=True)
+            if path == root:
+                continue
+            scratch = temp / path.relative_to(root)
+            self.authorize(scratch, write=True)
+            data = change["new"]
+            rows.append([self.display(scratch), base64.b64encode(data).decode()
+                         if isinstance(data, bytes) else None, change["after"]])
+        self.host.windows.call("prepare_tree", target=self.display(root), scratch=self.display(temp), entries=rows)
+
+    def publish_windows_tree(self, root, temp):
+        self.host.windows.call("publish_tree", target=self.display(root), scratch=self.display(temp))
+
+    def windows_publish(self, path, temp):
+        self.host.windows.call("commit_file", target=self.display(path), scratch=self.display(temp))
+
+    def windows_stage(self, path, temp, change):
+        data = change["new"]
+        import base64
+        import hashlib
+        channel = getattr(self.host, "windows", None)
+        if not self.can_stage(temp):
+            return False
+        self.authorize(temp, write=True)
+        expected = hashlib.sha256(data).hexdigest()
+        actual = channel.call("stage", target=self.display(path), scratch=self.display(temp),
+                              before=change["before"], payload=base64.b64encode(data).decode())
+        if actual != expected or self.metadata(temp).st_size != len(data):
+            raise Fault("stale_revision")
+        return True
+
     def metadata(self, path):
+        if self.metrics is not None:
+            self.metrics["metadata"] = self.metrics.get("metadata", 0) + 1
         self._scope(path, metadata=True)
         info = checked_stat(path)
         if stat.S_ISLNK(info.st_mode):

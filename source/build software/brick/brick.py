@@ -23046,6 +23046,9 @@ BRIEF = {
     "reverse order": "reverse the order of the rows",
     "remove duplicates": "keep one copy of each matching row",
     "take": "keep the first rows",
+    "take last": "keep the last rows",
+    "summarize": "calculate several measures together",
+    "edit files": "replace text in named files as a single change",
     "skip": "skip the first rows",
     "count": "count the rows",
     "sum": "add the values in a field",
@@ -23291,6 +23294,35 @@ NOTES.update(
 )
 
 # Short, copyable patterns for interactive help and small-context agents.
+AGENT_GUIDE = {
+    "name": "agents",
+    "aliases": [],
+    "available": True,
+    "description": (
+        "Use Brick English. Substitute the real names. "
+        "read file gives lines. Chain with then. Examples: read file then take 5, "
+        "read file then take last 5, search word in file then count, read file then sort by text, hash file. "
+        "For data use read file as rows then where field exceeds 8 then get field. "
+        "Other steps: count, sum field, maximum field, total price times units, "
+        "add field amount as price times units, sort numerically by price descending. "
+        "Changes: create file, create tier folder, copy a to b, move a to b, "
+        "write \"text\" to file as lines, replace all old with new in file."
+    ),
+    "usages": [
+        "Use help queries for fields and help followed by a directive for its grammar.",
+        "Quote names containing connectors such as then or and.",
+        "Use also to collect independent reads and otherwise for a fallback.",
+        "Use as a preview on supported changes. Inspect the plan before applying it.",
+    ],
+    "clauses": [],
+    "examples": [
+        "read sales.csv then summarize count and total price and maximum price",
+        "read a.txt then count also read b.txt then count",
+        "edit files a.txt and b.txt replacing old with new as a preview",
+    ],
+}
+
+
 QUERY_GUIDE = {
     "name": "record queries",
     "aliases": [],
@@ -23298,6 +23330,9 @@ QUERY_GUIDE = {
     "description": "Start with read <file> as csv then, read <file> then for lines, or from <name> for saved rows. Change only the filenames, field names, values and counts in these examples.",
     "usages": [
         "Use then between operations. The source from orders already supplies the rows.",
+        "Use read log.txt for individual lines. Use read log.txt as text for one complete string.",
+        "Use as rows for CSV, TSV, JSON or JSON Lines. A field calculation can infer the format.",
+        "Use take 3 for the first three rows and take last 3 for the last three.",
         "Use sum for one column, total for arithmetic, grouping or filtering.",
         "Use plus, minus, times or divided by. Write number 2 for a constant.",
         "Use treat to convert a field to a number, an integer, a boolean or text.",
@@ -23305,6 +23340,7 @@ QUERY_GUIDE = {
     ],
     "clauses": [],
     "examples": [
+        "read invoices.csv then summarize count and total amount and maximum amount",
         "read invoices.csv as csv then remember as orders",
         "from orders count where state is paid",
         "from orders total amount by country",
@@ -23337,6 +23373,7 @@ EXCLUSIVE = (
     ("table", "first", "from", "last", "byte", "kilobytes"),
     ("numbers", "byte", "kilobytes", "table", "format"),
     ("format", "first", "from", "last", "byte", "kilobytes"),
+    *(("rows", key) for key in ("first", "from", "last", "byte", "kilobytes", "lines", "format", "table", "numbers")),
     ("preview", "behind"),
 )
 
@@ -23502,7 +23539,7 @@ PAIR = ("{source:glob} to {destination:path}", "{source:glob} {destination:word}
 SCOPE = (RECURSE, DEPTH, MATCH, EXCEPT, HIDDEN)
 
 
-def entries(original=()):
+def entries(original=(), *, windows=False):
     old = {spec["name"]: spec for spec in original}
     new = {}
 
@@ -23579,6 +23616,9 @@ def entries(original=()):
             "from {from:int} to {to:int}",
             "with numbers @numbers",
             "giving lines @lines",
+            "as rows @rows",
+            "as {format:word} streaming @streaming",
+            "as lines @lines",
             "as a table @table",
             "as {format:word}",
         ),
@@ -23589,6 +23629,9 @@ def entries(original=()):
             "read last 2 from app.log",
             "read app.log from byte 1 to 12",
             "read costs.csv as a table",
+            "read invoices.jsonl as rows",
+            "read orders.csv as lines",
+            "read orders.csv as csv streaming",
         ),
     )
     for name in ("search files", "search tiers", "search names"):
@@ -23662,6 +23705,15 @@ def entries(original=()):
             "once per file @once",
             "checking syntax @syntax",
         ),
+    )
+    add(
+        "edit files",
+        "{paths:paths} replacing {old:word} with {new:word}",
+        ("checking syntax @syntax", PREVIEW),
+        "change",
+        effect="write",
+        description="Replace one match in each named file as one reversible change. All files must match.",
+        examples=("edit files a.txt and b.txt replacing red with blue as a preview",),
     )
     change("apply patch", "{patch:path} to " + PATH)
     change("format", PATH + " as json")
@@ -23780,6 +23832,18 @@ def entries(original=()):
         "Name delimited columns by position, preserving empty cells.",
     )
     query(
+        "summarize",
+        "{metrics:fields}",
+        "read data.csv then summarize count and total score and maximum score",
+        "Calculate counts, totals, averages and extrema in one pass over the rows.",
+    )
+    query(
+        "take last",
+        "{count:natural}",
+        "read app.log then take last 3",
+        "Keep the last rows in their original order.",
+    )
+    query(
         "summarize by",
         "{group:column} giving {metrics:fields}",
         "read data.csv as csv then summarize by team giving count and total score",
@@ -23840,6 +23904,30 @@ def entries(original=()):
     add("show environment", DIRECTIVE_NAME)
     add("forget environment", DIRECTIVE_NAME, effect="session")
 
+    if windows:
+        family = "windows"
+        add("launch windows", ("{tool:word} with {arguments:words}", "{tool:word}"),
+            ("in front @front", "in {path:word}", *TIME, "behind @behind"), "operation", effect="launch",
+            description="Run an approved Windows program.",
+            examples=('launch windows git with "status" in 2/work behind',))
+        for noun in ("tools", "services", "processes", "disks", "interfaces"):
+            add("list windows " + noun, description="List Windows " + noun + ".")
+        add("read windows events from", "{channel:word}", ("last {last:int}",),
+            description="Read recent Windows event records.", examples=("read windows events from System last 10",))
+        add("read windows registry", "{key:word}", description="Read values from a Windows registry key.",
+            examples=('read windows registry "HKCU/Environment"',))
+        add("list windows connections", description="List current TCP endpoints and owning process IDs.")
+        add("read windows system", ("", "{kind:word}"), description="Read system, computer, processors or memory information.",
+            examples=("read windows system memory",))
+        add("stop windows process", "{pid:int} started {started:word}", (PREVIEW,), effect="external",
+            description="Stop a granted Windows process identified by ID and creation time.",
+            examples=("stop windows process 1234 started 133555555555555555 as a preview",))
+        add("set windows registry", "{key:word} field {field:word} to {value:word}", (PREVIEW,), effect="external",
+            description="Set one approved text value in an existing user application key.",
+            examples=('set windows registry "HKCU/Software/Example" field Theme to dark as a preview',))
+        add("control windows service", "{service:word} {action:word}", (PREVIEW,), effect="external",
+            description="Preview or perform an allowed service action.",
+            examples=("control windows service Spooler restart as a preview",))
     family = "projects"
     for name in (
         "show project",
@@ -24006,7 +24094,7 @@ class Step:
         return {"id": self.spec.id, "args": self.args, "link": self.link}
 
 
-def tokens(text, partial=False):
+def tokens(text, partial=False, *, comparisons=False):
     if not isinstance(text, str) or "\0" in text or len(text) > 8192:
         raise Fault("invalid_text")
     i, n = 0, len(text)
@@ -24039,7 +24127,9 @@ def tokens(text, partial=False):
             while i < n and not text[i].isspace() and text[i] != ";":
                 i += 1
             word = text[start:i]
-            if any(op in word for op in ("&&", "|", '"', "\x60")) or word in ("&", ">", ">>", "<"):
+            if any(op in word for op in ("&&", "|", '"', "\x60")) or word in ("&", ">>") or (
+                not comparisons and word in (">", "<")
+            ):
                 raise Fault(
                     "unsupported_operator", "Use then to chain steps or quote a literal.", span=[start, i]
                 )
@@ -24305,7 +24395,7 @@ def bind(spec, args):
         "seconds" in args or "minutes" in args
     ):
         raise Fault("duration_required")
-    if spec.name in ("run", "replace", "copy", "move", "rename") and any(
+    if spec.name in ("run", "replace", "edit files", "copy", "move", "rename") and any(
         args.get(k) == "" for k in ("old", "path", "source", "destination")
     ):
         raise Fault("invalid_arguments")
@@ -24321,6 +24411,7 @@ def bind(spec, args):
         "extract words",
         "extract columns",
         "summarize by",
+        "summarize",
         "treat",
         "highest",
         "lowest",
@@ -24387,11 +24478,68 @@ def parse_args(spec, rest):
 LINKS = ("then", "also", "otherwise", ";")
 
 
+def row_format(path):
+    suffix = Path(path).suffix.lower().lstrip(".")
+    return suffix if suffix in ("csv", "tsv", "json", "jsonl") else None
+
+
+def infer_rows(source, consumer):
+    # Plain reads, line counts and projections of line metadata stay line-oriented.
+    if source.name != "read" or set(source.args) != {"path"} or consumer.link != "then":
+        return
+    fmt = row_format(source.args["path"])
+    if not fmt or consumer.spec.family != "records":
+        return
+    a = consumer.args
+    fields = [a[key] for key in ("left", "source_field", "primary", "field", "lhs") if key in a]
+    if consumer.name in ("summarize", "summarize by"):
+        fields += [name for _, name, _ in measures(a) if name]
+        if "group" in a:
+            fields.append(a["group"])
+    if fields and all(f not in ("line", "text", "name", "first word") for f in fields):
+        source.args["format"] = fmt
+
+
+def query_words(words):
+    """Accept unambiguous shorthand only in the record position of a pipeline."""
+    keys = [w.key for w in words]
+    head = keys[0]
+    def phrase(s, at=0):
+        return [Token(word, words[at].start, words[at].end) for word in s.split()]
+    if head == "add" and len(keys) >= 6 and keys[1] != "field" and keys[2] == "as":
+        words = phrase("add field") + words[1:]
+        head = "add field"
+    elif head == "treat" and len(keys) == 4 and keys[2] == "as":
+        article = {"integer": "an", "boolean": "a", "number": "a"}.get(keys[3])
+        if article:
+            return words[:3] + phrase(article, 3) + words[3:]
+    elif head in ("first", "head", "last", "tail") and len(keys) == 2:
+        return phrase("take last" if head in ("last", "tail") else "take") + words[1:]
+    elif head in ("highest", "lowest", "total") and len(keys) == 2 and not words[1].text.isdigit():
+        return phrase({"highest": "maximum", "lowest": "minimum", "total": "sum"}[head]) + words[1:]
+    elif head == "sort" and (len(keys) == 1 or keys[1:] == ["descending"]):
+        return phrase("sort by text") + words[1:]
+    elif head == "where" and len(keys) == 3 and keys[1] == "contains":
+        return phrase("where text") + words[1:]
+    elif head == "where" and len(keys) >= 4:
+        if len(keys) >= 5 and keys[2] in ("greater", "less") and keys[3] == "than":
+            return words[:2] + phrase("exceeds" if keys[2] == "greater" else "is below", 2) + words[4:]
+        op = {">": "exceeds", "<": "is below", "=": "is", "equals": "is"}.get(keys[2])
+        if op and keys[2:4] != ["equals", "field"]:
+            return words[:2] + phrase(op, 2) + words[3:]
+    index = 2 if head == "total" else 5 if head == "add field" or keys[:2] == ["add", "field"] else None
+    if index is not None and len(words) > index:
+        op = {"*": "times", "/": "divided by", "+": "plus", "-": "minus"}.get(words[index].key)
+        if op:
+            return words[:index] + phrase(op, index) + words[index + 1:]
+    return words
+
+
 class Language:
     links = LINKS
 
-    def __init__(self, original=(), services=()):
-        self.specs = entries(original)
+    def __init__(self, original=(), services=(), *, windows=False):
+        self.specs = entries(original, windows=windows)
         self.services = {}
         if services:
 
@@ -24442,7 +24590,7 @@ class Language:
         if prefix.startswith(("help ", "show requirements for ")):
             head = "help " if prefix.startswith("help ") else "show requirements for "
             names=list(self.by_name)
-            if head=="help ":names.extend(("queries","from"))
+            if head=="help ":names.extend(("queries","from","agents"))
             return [head + k for k in names if k.startswith(prefix[len(head) :])]
         if prefix.startswith("from ") and len(prefix.split(" ", 2)) == 3:
             begin, name, suffix = prefix.split(" ", 2)
@@ -24482,8 +24630,13 @@ class Language:
 
     def parse(self, text, *, parameters=None):
         result, words, link = [], [], "start"
-        for token in [*tokens(text), Token(";", len(text), len(text))]:
+        for token in [*tokens(text, comparisons=True), Token(";", len(text), len(text))]:
             if token.key not in LINKS:
+                if token.key in ("<", ">") and not (
+                    link == "then" and len(words) == 2 and words[0].key == "where"
+                ):
+                    raise Fault("unsupported_operator", "Use then to chain steps or quote a literal.",
+                                span=[token.start, token.end])
                 words.append(token)
                 if len(words) > 256:
                     raise Fault("limit_exceeded")
@@ -24510,10 +24663,22 @@ class Language:
                 if not spec or "records" not in spec.accepts or spec.effect != "read":
                     raise Fault("incompatible_input")
                 link = "then"
-            spec, n = self.head(words)
             span = (words[0].start, words[-1].end)
+            if link == "then":
+                words = query_words(words)
+            spec, n = self.head(words)
             if not spec:
-                raise Fault("unknown_directive", span=span)
+                import difflib
+                candidates = (name for name, item in self.specs.items()
+                              if item.effect == "read" and (link != "then" or item.accepts))
+                phrase = " ".join(w.key or "" for w in words[:2])[:64]
+                choices = list(candidates)
+                close = difflib.get_close_matches(phrase, choices, n=1, cutoff=0.75)
+                if not close:
+                    close = difflib.get_close_matches((words[0].key or "")[:64], choices, n=1, cutoff=0.7)
+                hint = close[0] if close else "queries" if link == "then" else ""
+                message = "Unknown directive. Try help" + (" " + hint if hint else "") + "."
+                raise Fault("unknown_directive", message, span=span, suggestions=close)
             try:
                 rest = words[n:]
                 if parameters:
@@ -24575,6 +24740,9 @@ class Language:
                 if not (kind in need or "records" in need and kind not in ("change", "legacy")):
                     raise Fault("incompatible_input", span=step.span)
             previous = step
+        if all(step.spec.effect == "read" for step in steps):
+            for source, consumer in pairwise(steps):
+                infer_rows(source, consumer)
         return steps
 
 
@@ -24780,6 +24948,8 @@ class Context:
         self.drive_order = sorted(self.drives, key=lambda i: len(self.drives[i].parts), reverse=True)
 
     def begin(self):
+        self.large_stream = False
+        self.metrics = {} if getattr(self, "measure_io", False) else None
         self.bytes = self.entries = 0
         self.versions = {}
         self.links = {}
@@ -24793,7 +24963,7 @@ class Context:
             raise Fault("timed_out", status="timed_out")
         self.bytes += size
         self.entries += count
-        if self.bytes > LIMITS["total"] or self.entries > LIMITS["rows"]:
+        if self.bytes > (2**31 if self.large_stream else LIMITS["total"]) or self.entries > LIMITS["rows"]:
             raise Fault("limit_exceeded")
 
     def pause(self, delay):
@@ -24812,7 +24982,8 @@ class Context:
         relative = target.relative_to(self.drives[number]).as_posix()
         return str(number) + "/" + (relative if relative != "." else "")
 
-    def resolve(self, name, *, write=False, links=True):
+    def lexical_path(self, name):
+        """Build a path without touching storage. The selected backend must authorize it."""
         if not isinstance(name, str) or not name or "\0" in name:
             raise Fault("invalid_path")
         number = self.drive(self.cwd)
@@ -24835,6 +25006,10 @@ class Context:
             if os.name == "nt" and ("\\" in part or ":" in part or os.path.isreserved(part)):
                 raise Fault("invalid_path")
             target /= part
+        return target
+
+    def resolve(self, name, *, write=False, links=True):
+        target = self.lexical_path(name)
         self.authorize(target, write)
         if links and self.host and "\\" not in str(target) and str(target) == str(target).strip():
             effective, error = self.host.resolvearraylink(str(target))
@@ -24907,12 +25082,16 @@ class Context:
     def record(self, path, key=None):
         if not isinstance(path, Path):
             path = Path(path)
+        if self.metrics is not None and key is None:
+            self.metrics["observations"] = self.metrics.get("observations", 0) + 1
         key = stamp(path) if key is None else key
         if self.versions.setdefault(path, key) != key:
             raise Fault("stale_revision", path=self.display(path))
         return key
 
     def recheck(self, versions, code="stale_revision"):
+        if self.metrics is not None:
+            self.metrics["rechecks"] = self.metrics.get("rechecks", 0) + len(versions)
         for path, key in versions.items():
             try:
                 current = statkey(self.metadata(path))
@@ -24929,6 +25108,8 @@ class Context:
         if not stat.S_ISREG(info.st_mode):
             raise Fault("not_a_file", path=self.display(path))
         key = self.record(path, statkey(info))
+        if self.metrics is not None:
+            self.metrics["content_opens"] = self.metrics.get("content_opens", 0) + 1
         if observed is not None and hasattr(self, "open_observed"):
             fd = self.open_observed(path)
         else:
@@ -24938,9 +25119,9 @@ class Context:
             raise Fault("stale_revision", path=self.display(path))
         return os.fdopen(fd, "rb")
 
-    def read(self, path, maximum=LIMITS["file"]):
+    def read(self, path, maximum=LIMITS["file"], *, observed=None):
         data = bytearray()
-        with self.open(path) as f:
+        with self.open(path, observed=observed) as f:
             while chunk := f.read(65536):
                 if len(data) + len(chunk) > maximum:
                     raise Fault("file_too_large", path=self.display(path))
@@ -25276,6 +25457,54 @@ def state_dir(ctx):
     return ctx.state
 
 
+# At most one abandoned wait per process, even if another process hangs
+# indefinitely while a series of short requests is cancelled.
+_LOCK_WAITER = threading.BoundedSemaphore(1)
+
+
+def wait_for_writer(ctx, fd, shared=False):
+    import fcntl
+    mode = fcntl.LOCK_SH if shared else fcntl.LOCK_EX
+
+    while True:
+        ctx.tick()
+        try:
+            fcntl.flock(fd, mode | fcntl.LOCK_NB)
+            return
+        except BlockingIOError:
+            if _LOCK_WAITER.acquire(False):
+                break
+            ctx.pause(0.01)
+
+    # flock belongs to the open file description. The worker owns a duplicate
+    # until the kernel wakes it. Cancelling never closes a reused descriptor.
+    ready, errors = threading.Event(), []
+    duplicate = None
+    def acquire():
+        try:
+            fcntl.flock(duplicate, mode)
+        except OSError as exc:
+            errors.append(exc)
+        finally:
+            os.close(duplicate)
+            _LOCK_WAITER.release()
+            ready.set()
+
+    try:
+        duplicate = os.dup(fd)
+        threading.Thread(target=acquire, daemon=True, name="Brick writer wait").start()
+    except BaseException:
+        if duplicate is not None:
+            os.close(duplicate)
+        _LOCK_WAITER.release()
+        raise
+    while not ready.wait(0.02):
+        ctx.tick()
+    if errors:
+        raise errors[0]
+    ctx.tick()
+
+
 @contextlib.contextmanager
 def locked(ctx):
     with LOCK:
@@ -25285,16 +25514,28 @@ def locked(ctx):
             os.O_RDWR | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0),
             0o600,
         )
+        stripe_fd = None
         try:
             if os.name == "posix":
-                import fcntl
-
-                while True:
-                    try:
-                        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-                        break
-                    except BlockingIOError:
-                        ctx.pause(0.025)
+                # A waiting writer holds the entrance while the current one
+                # finishes. A busy writer cannot immediately jump back in.
+                turn = os.open(
+                    folder / "writer.turn",
+                    os.O_RDWR | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0),
+                    0o600,
+                )
+                try:
+                    wait_for_writer(ctx, turn)
+                    stripe = getattr(ctx, "writer_slot", None)
+                    wait_for_writer(ctx, fd, shared=stripe is not None)
+                    if stripe is not None:
+                        stripe_fd = os.open(folder / f"writer.{stripe}", os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600)
+                        wait_for_writer(ctx, stripe_fd)
+                        # Keep journal admission exclusive through the durable intent.
+                        ctx.writer_admission, turn = turn, None
+                finally:
+                    if turn is not None:
+                        os.close(turn)
             elif os.name == "nt":
                 import msvcrt
 
@@ -25308,7 +25549,37 @@ def locked(ctx):
                         ctx.pause(0.025)
             yield
         finally:
+            release_admission(ctx)
+            if stripe_fd is not None:
+                os.close(stripe_fd)
             os.close(fd)
+
+
+def release_admission(ctx):
+    fd = getattr(ctx, "writer_admission", None)
+    if fd is not None:
+        ctx.writer_admission = None
+        os.close(fd)
+
+
+@contextlib.contextmanager
+def publication(change):
+    ctx = change.ctx
+    channel = getattr(ctx.host, "windows", None)
+    enabled = channel.features.get("writers") if channel else (
+        ctx.host is None and os.getenv("BRICK_PARALLEL_WRITES") == "1")
+    # Only independent replacements of an existing ordinary file are admitted.
+    # Changes to a namespace, inputs from other files and recovery stay exclusive.
+    if (enabled and sys.platform.startswith("linux") and len(change.changes) == 1
+            and not change.sources and set(change.guards) == set(change.changes)):
+        path, item = next(iter(change.changes.items()))
+        if isinstance(item["old"], bytes) and isinstance(item["new"], bytes):
+            ctx.writer_slot = int(digest(ctx.display(path).casefold().encode())[:4], 16) % 64
+    try:
+        with locked(ctx):
+            yield
+    finally:
+        ctx.writer_slot = None
 
 
 def stage(path, data, mode, *, temporary=None, during_sync=None):
@@ -25467,7 +25738,8 @@ def read_record(ctx, change):
         not isinstance(doc, dict)
         or doc.get("user") != ctx.principal[0]
         or doc.get("id") != change
-        or doc.get("v") not in (1, 2)
+        or doc.get("v") not in (1, 2, 3)
+        or doc.get("v") == 3 and "provider" not in doc
         or doc.get("state") not in ("pending", "recovery_required", "committed", "rolled_back")
         or not isinstance(doc.get("entries"), list)
         or len(doc["entries"]) > LIMITS["changes"]
@@ -25475,6 +25747,10 @@ def read_record(ctx, change):
         or len(doc["paths"]) != len(doc["entries"])
     ):
         raise Fault("invalid_journal")
+    if "provider" in doc and doc["provider"] != {
+        "name": "windows", "version": 1, "publication": "tree" if "tree" in doc else "files"
+    }:
+        raise Fault("incompatible_journal")
     for entry, row in zip(doc["entries"], doc["paths"]):
         if (
             not isinstance(entry, dict)
@@ -25497,7 +25773,7 @@ def read_record(ctx, change):
     if "tree" in doc or doc["v"] == 2:
         tree = doc.get("tree")
         if (
-            doc["v"] != 2
+            doc["v"] not in (2, 3)
             or doc.get("directive") != "unpack"
             or not doc["entries"]
             or not isinstance(tree, dict)
@@ -25575,13 +25851,16 @@ def checkpoint(ctx):
 
 
 def space(ctx, required):
+    # Active single-file writers have reserved their intent and may still append
+    # prepared/committed frames. Never evict a live record or consume its reserve.
+    active = {p.stem for p in ctx.state.glob("C*.active")} if getattr(ctx, "writer_slot", None) is not None else set()
     with os.scandir(ctx.state) as scan:
         records = [
             (e.stat(follow_symlinks=False).st_mtime_ns, e.name, e.stat(follow_symlinks=False).st_size)
             for e in scan
             if e.name.startswith("C") and e.name.endswith(".json")
         ]
-    total = sum(v[2] for v in records)
+    total = sum(v[2] for v in records) + 8192 * len(active)
     count = len(records)
     if total + required <= QUOTA and count < CHANGES:
         return
@@ -25589,6 +25868,8 @@ def space(ctx, required):
         path = ctx.state / name
         if total + required <= QUOTA and count < CHANGES:
             return
+        if path.stem in active:
+            continue
         doc = read_record(ctx, path.stem)
         if doc["state"] in ("pending", "recovery_required"):
             continue
@@ -25682,10 +25963,15 @@ def restore_one(ctx, path, entry, after_boot=False):
 
 
 def tree_candidate(tx):
-    """Only publish an entire new local tree. A directory has no link fallback."""
+    """Only publish an entire new tree on a mount with no-clobber rename support."""
     if tx.name != "unpack" or not sys.platform.startswith("linux"):
         return False
     root = next(iter(tx.changes))
+    if (getattr(tx.ctx, "can_stage", lambda p: False)(root) and len(tx.changes) > 1
+            and tx.changes[root]["new"] is DIRECTORY and tx.size < 16 * 1024**2):
+        return all(v["old"] is None and inside(p, root) for p, v in tx.changes.items())
+    # A DrvFs self-rename probe may succeed while publishing a populated
+    # Windows directory fails. Keep individual journal entries there.
     if tx.ctx.drive(root) != 1 or tx.changes[root]["new"] is not DIRECTORY:
         return False
     info = tx.ctx.host.DRIVES[1] if tx.ctx.host else {}
@@ -25799,16 +26085,19 @@ def publish_tree(tx, doc, record, segment=None):
         persist(record, doc)
     dirs = []
     files = []
+    native = ctx.drive(root) != 1
+    if native:
+        ctx.prepare_windows_tree(root, temp, tx.changes)
     for (path, change), entry in zip(tx.changes.items(), doc["entries"]):
         ctx.tick()
         ctx.authorize(path, write=True)
         p = temp / path.relative_to(root)
         ctx.authorize(p, write=True)
         if change["new"] is DIRECTORY:
-            if p != temp:
+            if not native and p != temp:
                 p.mkdir(mode=change["mode"])
             dirs.append(p)
-        else:
+        elif not native:
             files.append((p, change))
         entry["state"] = "publishing"
     # Only independent, private file syncs overlap. No worker touches the session.
@@ -25852,7 +26141,10 @@ def publish_tree(tx, doc, record, segment=None):
     if len(tree_check(ctx, doc)) != len(tx.changes):
         raise Fault("stale_revision")
     ctx.recheck(tx.guards)
-    publish_new(temp, root)
+    if native:
+        ctx.publish_windows_tree(root, temp)
+    else:
+        publish_new(temp, root)
     syncdir(root.parent)
     for path, entry in zip(tx.changes, doc["entries"]):
         live = journal_stamp(ctx, path)
@@ -26132,9 +26424,12 @@ class Change:
         parent = ctx.state.parent
         before = journal_siblings(ctx) if parent in self.guards and not ctx.state.exists() else None
         ctx.recheck(self.guards)
-        # The global lock serialises Brick writers. Unrelated editors are checked
-        # once more at each publish boundary.
-        with locked(ctx):
+        # Encode immutable before-images concurrently with unrelated writers.
+        # No target, marker or staging file is touched before the final lock.
+        self.before_images = [base64.b64encode(c["old"]).decode() if isinstance(c["old"], bytes) else None
+                              for c in self.changes.values()]
+        # Recheck the complete plan after scheduling and again at publication.
+        with publication(self):
             if self.name in ("create", "create tier") and getattr(self, "missing", False):
                 target = next(reversed(self.changes))
                 if stamp(target) and (target.is_dir() if self.name == "create tier" else target.is_file()):
@@ -26163,25 +26458,25 @@ class Change:
 
         for index, (path, change) in enumerate(self.changes.items()):
             if isinstance(change["new"], bytes) and path.parent.is_dir():
-                temps[path] = stage(
-                    path,
-                    change["new"],
-                    change["mode"],
-                    temporary=prepared_path(path, cid, index),
-                    during_sync=log_intent if overlap else None,
-                )
+                tmp = prepared_path(path, cid, index)
+                if hasattr(ctx, "windows_stage") and ctx.windows_stage(path, tmp, change):
+                    temps[path] = tmp
+                    if overlap:
+                        log_intent(tmp)
+                else:
+                    temps[path] = stage(path, change["new"], change["mode"], temporary=tmp,
+                                        during_sync=log_intent if overlap else None)
         for index, (path, change) in enumerate(self.changes.items()):
             ctx.tick()
             ctx.authorize(path, write=True)
             entry = doc["entries"][index]
             data = change["new"]
             if isinstance(data, bytes) and path not in temps:
-                temps[path] = stage(
-                    path,
-                    data,
-                    change["mode"],
-                    temporary=prepared_path(path, cid, index),
-                )
+                tmp = prepared_path(path, cid, index)
+                if hasattr(ctx, "windows_stage") and ctx.windows_stage(path, tmp, change):
+                    temps[path] = tmp
+                else:
+                    temps[path] = stage(path, data, change["mode"], temporary=tmp)
             if overlap and (not entry.get("staged") or entry["staged"] != journal_stamp(ctx, temps[path])):
                 raise Fault("stale_revision")
             if path in temps:
@@ -26205,6 +26500,9 @@ class Change:
                     path.mkdir(mode=change["mode"])
                 elif data is None:
                     path.rmdir() if change["old"] is DIRECTORY else path.unlink()
+                elif hasattr(ctx, "can_stage") and ctx.can_stage(path):
+                    ctx.recheck({path: self.guards[path]})
+                    ctx.windows_publish(path, temps[path])
                 elif change["old"] is None:
                     publish_new(temps[path], path)
                 else:
@@ -26322,8 +26620,7 @@ class Change:
             "boot": boot_id(ctx),
         }
         temps = {}
-        for path, change in self.changes.items():
-            old = change["old"]
+        for (path, change), image in zip(self.changes.items(), self.before_images, strict=True):
             doc["entries"].append(
                 {
                     "path": ctx.display(path),
@@ -26332,13 +26629,16 @@ class Change:
                     "after": change["after"],
                     "drive": self.volumes[path],
                     "mode": change["original_mode"],
-                    "original": base64.b64encode(old).decode() if isinstance(old, bytes) else None,
+                    "original": image,
                 }
             )
         if tree_candidate(self):
             root = next(iter(self.changes))
             doc.update(v=2, tree={"parent": list(journal_stamp(ctx, root.parent)[:2])})
         tree = "tree" in doc
+        if any(getattr(ctx, "can_stage", lambda p: False)(p) for p in self.changes):
+            doc["v"] = 3
+            doc["provider"] = {"name": "windows", "version": 1, "publication": "tree" if tree else "files"}
         parents = {next(iter(self.changes)).parent} if tree else {p.parent for p in self.changes}
         eligible = (
             tree or all(isinstance(c["new"], bytes) for c in self.changes.values())
@@ -26365,6 +26665,7 @@ class Change:
                     except FileNotFoundError:
                         marker.unlink(missing_ok=True)
                 raise
+            release_admission(ctx)
             try:
                 parent = None
                 if tree:
@@ -26486,9 +26787,11 @@ def control(ctx, name, a):
 def sorted_entries(ctx, root):
     ctx.authorize(root)
     ctx.record(root)
+    if ctx.metrics is not None:
+        ctx.metrics["enumerations"] = ctx.metrics.get("enumerations", 0) + 1
     children = []
     omit = getattr(ctx, "omit_entry", None)
-    with os.scandir(root) as scan:
+    with (contextlib.closing(ctx.scan(root)) if hasattr(ctx, "scan") else os.scandir(root)) as scan:
         for entry in scan:
             ctx.tick(count=1)
             if omit and omit(root, entry):
@@ -26578,11 +26881,61 @@ def filehash(ctx, path, observed=None):
     return h.hexdigest()
 
 
+def checked_digest(reader, path, expected, cancel, stop, deadline):
+    # Workers share only cancellation signals. A growing file cannot outrun
+    # the byte budget reserved on the session thread.
+    digest = hashlib.sha256()
+    with os.fdopen(reader(path), "rb", buffering=0) as stream:
+        if statkey(os.fstat(stream.fileno())) != expected:
+            raise Fault("stale_revision")
+        left = expected[2]
+        while left:
+            if cancel.is_set() or stop.is_set():
+                raise Fault("cancelled", status="cancelled")
+            if time.monotonic() > deadline:
+                raise Fault("timed_out", status="timed_out")
+            block = stream.read(min(left, 131072))
+            if not block:
+                raise Fault("stale_revision")
+            left -= len(block)
+            digest.update(block)
+        if statkey(os.fstat(stream.fileno())) != expected or stamp(path) != expected:
+            raise Fault("stale_revision")
+    return digest.hexdigest()
+
+
 def file_manifest(ctx, root, hidden):
-    return {
-        p.relative_to(root).as_posix(): filehash(ctx, p, info) if k == "file" else k
-        for p, k, _, info in walk(ctx, root, {"hidden": hidden}, recursive=True)
-    }
+    entries = walk(ctx, root, {"hidden": hidden}, recursive=True)
+    reader = ctx.manifest_reader(root) if hasattr(ctx, "manifest_reader") else None
+    if reader is None:
+        return {
+            p.relative_to(root).as_posix(): filehash(ctx, p, info) if k == "file" else k
+            for p, k, _, info in entries
+        }
+
+    manifest, pending = {}, deque()
+    def collect():
+        key, job = pending.popleft()
+        manifest[key] = job.result()
+        ctx.tick()
+
+    with ThreadPoolExecutor(max_workers=4, thread_name_prefix="Brick digest") as pool:
+        for path, kind, _, info in entries:
+            key = path.relative_to(root).as_posix()
+            manifest[key] = kind
+            if kind == "file":
+                # walk() calls metadata(), including the drive scope check.
+                expected = ctx.record(path, statkey(info))
+                ctx.tick(info.st_size)
+                if ctx.metrics is not None:
+                    ctx.metrics["content_opens"] = ctx.metrics.get("content_opens", 0) + 1
+                pending.append((key, pool.submit(checked_digest, reader, path, expected,
+                                                 ctx.cancel, ctx.stop, ctx.deadline)))
+                if len(pending) >= 8:
+                    collect()
+        while pending:
+            collect()
+    return manifest
 
 
 def compare_files(ctx, a):
@@ -26765,6 +27118,10 @@ def text_lines(ctx, path, start=1, end=None, tail=None):
 def read_file(ctx, a, incoming):
 
     fmt = a.get("format", "table" if a.get("table") else "").casefold()
+    if a.get("rows") and not a.get("each"):
+        fmt = row_format(a["path"])
+        if not fmt:
+            raise Fault("invalid_format", "Specify as csv, as tsv, as json or as jsonl.")
     byte_window = "byte" in a or "kilobytes" in a or fmt == "bytes"
     if a.get("each"):
 
@@ -26797,6 +27154,12 @@ def read_file(ctx, a, incoming):
             schema="bytes",
             **meta,
         )
+    if fmt == "json" and a.get("streaming"):
+        return result(stream_array(ctx, path), "read", schema=fmt, encoding="utf8", **meta)
+    if fmt in ("csv", "tsv", "table", "jsonl", "records"):
+        if not a.get("streaming") and version[2] > LIMITS["file"]:
+            raise Fault("file_too_large", path=ctx.display(path))
+        return result(stream_records(ctx, path, fmt), "read", schema=fmt, encoding="utf8", **meta)
     if fmt:
         data = ctx.read(path)
         return result(parse_data(data, fmt, path), "read", schema=fmt, encoding="utf8", **meta)
@@ -26831,9 +27194,9 @@ def pattern(text, case=False):
         raise Fault("invalid_pattern", str(error), column=(error.pos or 0) + 1) from None
 
 
-def literal_matches(ctx, path, expressions, context, source, counters):
+def literal_matches(ctx, path, expressions, context, source, counters, observed=None):
     """Search the entire bounded text in C. Touch individual lines only for hits."""
-    raw = ctx.read(path)
+    raw = ctx.read(path, observed=observed)
     if b"\0" in raw:
         raise Fault("binary_file")
     try:
@@ -26915,10 +27278,10 @@ def search_files(ctx, a):
     out = result(code="searched", schema="match", scanned=0, lines=0, matches=0, skipped=[])
 
     def matches():
-        paths = (p for p, *_ in walk(ctx, root, a, recursive=True, kind="file")) if root.is_dir() else (root,)
-        for path in paths:
+        paths = walk(ctx, root, a, recursive=True, kind="file") if root.is_dir() else ((root, "file", 0, None),)
+        for path, _, _, info in paths:
             out.data["scanned"] += 1
-            key = ctx.record(path)
+            key = ctx.record(path, statkey(info) if info is not None else None)
             if not key:
                 raise Fault("not_found", path=ctx.display(path))
             source = {
@@ -26933,7 +27296,7 @@ def search_files(ctx, a):
                 and all("\n" not in s and "\r" not in s for s in terms)
             ):
                 try:
-                    for row in literal_matches(ctx, path, expressions, context, source, out.data):
+                    for row in literal_matches(ctx, path, expressions, context, source, out.data, info):
                         yield row
                         if out.data["matches"] == a.get("limit"):
                             out.data["limited"] = True
@@ -27181,13 +27544,89 @@ def json_text(value, pretty=False):
     return json.dumps(value, ensure_ascii=False, allow_nan=False, default=str)
 
 
+def stream_array(ctx, path):
+    """Split a top-level JSON array at unquoted separators, then use Brick's decoder."""
+    state = "start"
+    depth = 0
+    quoted = escaped = False
+    item = bytearray()
+    with ctx.open(path) as source:
+        first = True
+        while block := source.read(65536):
+            ctx.tick(len(block))
+            if first:
+                first = False
+                block = block.removeprefix(codecs.BOM_UTF8)
+            for token in block:
+                if state in ("start", "done"):
+                    if token in b" \r\n\t":
+                        continue
+                    if state == "done" or token != 91:
+                        raise Fault("invalid_json")
+                    state = "empty"
+                    continue
+                if not quoted and depth == 0 and token in (44, 93):
+                    if item.strip():
+                        row = parse_json(item.decode("utf8"))
+                        yield row if isinstance(row, dict) else {"value": row}
+                    elif token != 93 or state != "empty":
+                        raise Fault("invalid_json")
+                    state = "done" if token == 93 else "next"
+                    item.clear()
+                    continue
+                item.append(token)
+                if len(item) > LIMITS["file"]:
+                    raise Fault("limit_exceeded", limit="record")
+                if escaped:
+                    escaped = False
+                elif token == 92 and quoted:
+                    escaped = True
+                elif token == 34:
+                    quoted = not quoted
+                elif not quoted:
+                    depth += (token in (91, 123)) - (token in (93, 125))
+        if state != "done":
+            raise Fault("invalid_json")
+    ctx.record(path)
+
+
+def stream_records(ctx, path, fmt):
+    """Use the same row parser for attachments and bounded incremental file reads."""
+    with ctx.open(path) as source:
+        def lines():
+            first = True
+            while raw := source.readline(LIMITS["file"] + 1):
+                ctx.tick(size=len(raw))
+                if len(raw) > LIMITS["file"]:
+                    raise Fault("limit_exceeded", limit="record")
+                yield raw.decode("utf-8-sig" if first else "utf-8")
+                first = False
+        yield from parse_rows(lines(), fmt, path)
+    ctx.record(path)
+
+
 def parse_data(data, fmt, path):
     text = data.decode("utf-8" if fmt == "text" else "utf-8-sig")
     if fmt == "text":
         yield {"text": text}
-    elif fmt in ("csv", "tsv", "table"):
+    elif fmt in ("csv", "tsv", "table", "jsonl", "records"):
+        yield from parse_rows(io.StringIO(text, newline="" if fmt not in ("jsonl", "records") else "\n"), fmt, path)
+    elif fmt in ("json", "toml"):
+        if fmt == "toml":
+            import tomllib
+            value = tomllib.loads(text, parse_float=Decimal)
+        else:
+            value = parse_json(text)
+        for entry in value if isinstance(value, list) else (value,):
+            yield entry if isinstance(entry, dict) else {"value": entry}
+    else:
+        raise Fault("invalid_format")
+
+
+def parse_rows(lines, fmt, path):
+    if fmt in ("csv", "tsv", "table"):
         delimiter = "\t" if fmt == "tsv" or fmt == "table" and path and path.suffix.lower() == ".tsv" else ","
-        reader = csv.reader(io.StringIO(text, newline=""), delimiter=delimiter, strict=True)
+        reader = csv.reader(lines, delimiter=delimiter, strict=True)
         try:
             header = next(reader, [])
             if not header or "" in header or len(header) != len(set(header)):
@@ -27199,7 +27638,7 @@ def parse_data(data, fmt, path):
         except csv.Error as error:
             raise Fault("invalid_csv", str(error), line=reader.line_num) from None
     elif fmt in ("records", "jsonl"):
-        for line, raw in enumerate(io.StringIO(text), 1):
+        for line, raw in enumerate(lines, 1):
             try:
                 row = parse_json(raw)
             except Fault as error:
@@ -27208,17 +27647,6 @@ def parse_data(data, fmt, path):
             if not isinstance(row, dict):
                 raise Fault("record_required", line=line)
             yield row
-    elif fmt in ("json", "toml"):
-        if fmt == "toml":
-            import tomllib
-
-            value = tomllib.loads(text, parse_float=Decimal)
-        else:
-            value = parse_json(text)
-        for entry in value if isinstance(value, list) else (value,):
-            yield entry if isinstance(entry, dict) else {"value": entry}
-    else:
-        raise Fault("invalid_format")
 
 
 def single(row):
@@ -27293,7 +27721,9 @@ def field_value(row, field, literal=False):
         elif isinstance(value, list) and key.isdecimal() and int(key) < len(value):
             value = value[int(key)]
         else:
-            raise Fault("missing_field", field=field)
+            available = [str(k)[:64] for k in islice(value, 12)] if isinstance(value, dict) else []
+            message = "Missing field." + (" Available fields include " + ", ".join(available) + "." if available else "")
+            raise Fault("missing_field", message, field=field, available=available)
     return value
 
 
@@ -27472,11 +27902,15 @@ def perform_records(ctx, name, a, incoming):
                 return result(
                     rank(ctx.demand, (row for row in incoming), key=value), "sorted", top=ctx.demand
                 )
+            if getattr(ctx, "large_stream", False):
+                return result(external_order(ctx, incoming, value, a.get("descending", False)), "sorted")
             return result(sorted(incoming, key=value, reverse=a.get("descending", False)), "sorted")
         except TypeError:
             raise Fault("incompatible_fields", field=field) from None
     if name == "reverse order":
         return result(reversed(incoming))
+    if name == "take last":
+        return result(deque(incoming, maxlen=min(a["count"], LIMITS["rows"])))
     if name == "take":
         return result(islice(incoming, a["count"]))
     if name == "skip":
@@ -27536,6 +27970,7 @@ def perform_records(ctx, name, a, incoming):
 
 QUERY_NAMES = frozenset(
     (
+        "summarize",
         "total",
         "add field",
         "extract words",
@@ -27553,7 +27988,7 @@ QUERY_NAMES = frozenset(
 def measures(a):
     if "metrics" not in a:
         return [("sum", None, "sum")]
-    seen = {a["group"]}
+    seen = {a.get("group")}
     out = []
     for entry in a["metrics"]:
         op, _, field = entry.partition(" ")
@@ -27581,7 +28016,7 @@ def check(name, a):
         numeric(a["constant"])
     if name == "total" and a.get("group") == "sum":
         raise Fault("duplicate_field", field="sum")
-    if name == "summarize by":
+    if name in ("summarize", "summarize by"):
         measures(a)
     if "positions" in a and (
         len(a["names"]) != len(a["positions"])
@@ -27772,6 +28207,40 @@ class Descending:
         return self.x == other.x
 
 
+def external_order(ctx, rows, key, descending=False):
+    """Sort stable runs in private scratch files and merge without collecting the input."""
+    import tempfile
+
+    def readback(file):
+        file.seek(0)
+        for line in file:
+            ctx.tick()
+            yield parse_json(line)
+
+    with contextlib.ExitStack() as stack:
+        runs, batch = [], []
+        total = used = 0
+        for row in rows:
+            raw = encode(row)
+            if len(raw) > LIMITS["file"]:
+                raise Fault("limit_exceeded", limit="record")
+            batch.append((row, raw))
+            used += len(raw) + 1
+            if used < 8 * 1024 * 1024 and len(batch) < 50000:
+                continue
+            total += used
+            if total > 2**31 or len(runs) >= 256:
+                raise Fault("limit_exceeded", limit="scratch")
+            file = stack.enter_context(tempfile.TemporaryFile())
+            batch.sort(key=lambda pair: key(pair[0]), reverse=descending)
+            for _, data in batch:
+                file.write(data + b"\n")
+            runs.append(readback(file))
+            batch, used = [], 0
+        tail = sorted((pair[0] for pair in batch), key=key, reverse=descending)
+        yield from heapq.merge(*runs, tail, key=key, reverse=descending)
+
+
 def ranked(ctx, name, a, incoming):
     sorting = name == "sort numerically by"
     limit = ctx.demand if sorting else a["count"]
@@ -27791,7 +28260,9 @@ def ranked(ctx, name, a, incoming):
 
     try:
         rows = enumerate(incoming, 1)
-        if limit is None:
+        if limit is None and getattr(ctx, "large_stream", False):
+            best = external_order(ctx, rows, sort_key)
+        elif limit is None:
             best = sorted(rows, key=sort_key)
         else:
             best = heapq.nsmallest(limit, rows, key=sort_key)
@@ -27809,7 +28280,7 @@ def perform_queries(ctx, name, a, incoming):
         return result([{"count": sum(satisfies(row, a) for row in incoming)}], "counted")
     if name in ("highest", "lowest", "sort numerically by"):
         return result(ranked(ctx, name, a, incoming), "sorted")
-    if name in ("total", "summarize by"):
+    if name in ("total", "summarize", "summarize by"):
         return result(grouped(ctx, a, incoming), "aggregated")
 
     def generate():
@@ -27838,6 +28309,7 @@ CONSUMERS = QUERY_NAMES | frozenset(
         "trim spaces",
         "split text at",
         "take",
+        "take last",
         "skip",
         "count",
         "sum",
@@ -27908,7 +28380,7 @@ class Stream:
                 self.first = round(1000 * (time.perf_counter() - self.start), 3)
             self.size += len(encode(row))
             self.rows += 1
-            if self.rows > LIMITS["rows"] or self.size > LIMITS["total"]:
+            if self.rows > (20_000_000 if self.ctx.large_stream else LIMITS["rows"]) or self.size > (2**32 if self.ctx.large_stream else LIMITS["total"]):
                 raise Fault("limit_exceeded", limit="stream")
             return row
         except StopIteration:
@@ -28865,8 +29337,11 @@ def decode(raw):
 
 
 def replace_text(ctx, tx, a):
-    path = ctx.resolve(a["path"], write=True)
-    if path.is_dir():
+    if "paths" in a:
+        paths = [ctx.resolve(p, write=True) for p in a["paths"]]
+        if len(set(paths)) != len(paths):
+            raise Fault("duplicate_target")
+    elif (path := ctx.resolve(a["path"], write=True)).is_dir():
         if not a.get("matching"):
             raise Fault("selection_required", "Choose files with matching.")
         paths = [p for p, *_ in walk(ctx, path, a, recursive=True, kind="file")]
@@ -29149,7 +29624,7 @@ def change(ctx, name, a, incoming):
         "sync",
     ):
         copy_move(ctx, tx, name, a)
-    elif name == "replace":
+    elif name in ("replace", "edit files"):
         return replace_text(ctx, tx, a)
     elif name == "apply patch":
         patch(ctx, tx, a)
@@ -30304,6 +30779,17 @@ class Service:
     available: Callable
     authorize: Callable
     invoke: Callable
+    schemas: tuple = ()
+    effects: tuple = ()
+
+
+def typed_rows(rows, schema):
+    checks = {"text": lambda x: isinstance(x, str), "number": lambda x: type(x) in (int, float),
+              "integer": lambda x: type(x) is int, "boolean": lambda x: type(x) is bool}
+    for row in rows:
+        if not isinstance(row, dict) or any(k not in row or not checks[t](row[k]) for k, t in schema.items()):
+            raise Fault("result_schema_mismatch")
+        yield row
 
 
 def register(language, services):
@@ -30317,10 +30803,20 @@ def register(language, services):
             or service.name in reserved
             or service.name in installed
             or type(service.version) is not int
-            or service.version < 1
+            or service.version not in (1, 2)
+            or not all(callable(method) for method in (service.available, service.authorize, service.invoke))
             or (not service.directives) != (service.name == "remote")
         ):
             raise ValueError("invalid provider")
+        if service.version == 2:
+            schemas = dict(service.schemas)
+            if (not service.effects or set(service.effects) - {"read", "external", "remote"}
+                    or set(schemas) != {s.returns for s in service.directives}
+                    or any(s.effect not in service.effects for s in service.directives)
+                    or any(not isinstance(fields, dict) or not fields or any(
+                        not isinstance(k, str) or t not in ("text", "number", "integer", "boolean")
+                        for k, t in fields.items()) for fields in schemas.values())):
+                raise ValueError("invalid provider contract")
         for spec in service.directives:
             if (
                 not isinstance(spec, Spec)
@@ -30376,6 +30872,8 @@ def call(ctx, service, step, incoming):
     """Use a typed request and opaque, one-use service grant. Never keep the grant in a receipt."""
     ctx.verify()
     ctx.tick()
+    if service.version == 2 and step.spec.effect not in service.effects:
+        raise Fault("undeclared_effect", status="denied")
     frame = {
         "provider": service.name,
         "version": service.version,
@@ -30415,6 +30913,11 @@ def call(ctx, service, step, incoming):
         "needs_approval",
     ):
         raise Fault("invalid_provider_result")
+    if service.version == 2:
+        if step.spec.effect not in service.effects:
+            raise Fault("undeclared_effect", status="denied")
+        if receipt.status == "ok" and service.name != "remote":
+            receipt.items = typed_rows(receipt.items, dict(service.schemas)[step.spec.returns])
     return receipt
 
 
@@ -30461,6 +30964,8 @@ def explain(ctx, name, a):
         return result([{"category": k, "directives": v} for k, v in groups.items()], "categories")
     if name in ("help", "show requirements for"):
         topic = a["topic"].casefold()
+        if name == "help" and topic == "agents":
+            return result([dict(AGENT_GUIDE)], "help")
         if name=="help" and topic in ("queries","record queries","from"):
             return result([dict(QUERY_GUIDE)],"help")
         spec = language.by_name.get(topic)
@@ -30501,6 +31006,8 @@ def explain(ctx, name, a):
 
 
 def available(ctx, spec):
+    if spec.family == "windows" and not getattr(ctx.host, "windows", None):
+        return False
     if getattr(ctx, "adapter", None) and not ctx.adapter.supports(spec, ctx):
         return False
     if not ctx.gui and (not spec.headless or spec.effect == "gui"):
@@ -30508,6 +31015,9 @@ def available(ctx, spec):
     key = "remote" if spec.effect == "remote" else spec.family
     if key in ctx.language.services:
         return bool(ctx.language.services[key].available(spec.id))
+    adapter = getattr(ctx, "adapter", None)
+    if key == "remote" and hasattr(adapter, "remote_available"):
+        return adapter.remote_available(spec)
     if (
         spec.effect == "remote"
         or not ctx.gui
@@ -30612,7 +31122,7 @@ def validate(ctx, steps):
                 pattern(term)
 
 
-def collect(ctx, outcome, started, maximum=None):
+def collect(ctx, outcome, started, maximum=None, emit=None):
     items, size, first = [], 0, None
     stream = iter(outcome.items)
     try:
@@ -30630,6 +31140,8 @@ def collect(ctx, outcome, started, maximum=None):
             if not len(items) % 128:
                 ctx.tick()
             items.append(item)
+            if emit:
+                emit(item)
     finally:
         if hasattr(stream, "close"):
             stream.close()
@@ -30650,14 +31162,52 @@ def sequence(ctx, steps, *, validated=False):
     return chain(ctx, steps)
 
 
+def independent_reads(ctx, steps, bounds):
+    """Overlap independent file I/O. Preserve branch order, budgets and errors."""
+    eligible = {"hash", "search", "list files", "list tiers", "read", "search files", "search tiers"}
+    spans = list(pairwise(bounds))
+    if (hasattr(ctx, "workspace") or len(spans) > 4 or any(
+            s.spec.family != "records" and s.name not in eligible or s.args.get("streaming")
+            or s.args.get("recursive") and s.name == "hash" for s in steps)):
+        for start, end in spans:
+            yield start, end, chain(ctx, steps[start:end]), ctx.versions
+        return
+    import copy
+    lock = threading.Lock()
+
+    def run(span):
+        start, end = span
+        local = copy.copy(ctx)
+        local.independent = True
+        local.versions, local.links = {}, {}
+        local.bytes = local.entries = 0
+
+        def tick(size=0, count=0):
+            with lock:
+                ctx.tick(size, count)
+            local.bytes += size
+            local.entries += count
+
+        local.tick = tick
+        return start, end, chain(local, steps[start:end]), local.versions
+
+    channel = getattr(ctx.host, "windows", None)
+    readers = channel.features.get("readers", 4) if channel else 4
+    if readers <= 1:
+        for span in spans:
+            yield run(span)
+        return
+    with ThreadPoolExecutor(max_workers=min(4, readers, len(spans)), thread_name_prefix="Brick read") as pool:
+        yield from pool.map(run, spans)
+
+
 def together(ctx, steps):
     """Return each independent read with its own row range and typed outcome."""
     bounds = [0, *(i for i, step in enumerate(steps) if step.link == "also"), len(steps)]
     items, groups, receipts, versions = [], [], [], {}
     size = 0
     status, code = "ok", "collected"
-    for start, end in pairwise(bounds):
-        response = chain(ctx, steps[start:end])
+    for start, end, response, observed in independent_reads(ctx, steps, bounds):
         if status == "ok" and response["status"] != "ok":
             status, code = response["status"], response["code"]
         for step in response["steps"]:
@@ -30679,7 +31229,7 @@ def together(ctx, steps):
             }
         )
         items.extend(rows)
-        for path, key in ctx.versions.items():
+        for path, key in observed.items():
             if versions.setdefault(path, key) != key:
                 raise Fault("stale_revision", path=ctx.display(path))
     ctx.versions = versions
@@ -30700,6 +31250,12 @@ def together(ctx, steps):
 
 
 def chain(ctx, steps):
+    ctx.pure_read = all(step.spec.effect == "read" for step in steps)
+    ctx.large_stream = bool(ctx.pure_read and steps[0].name == "read" and steps[0].args.get("streaming")
+                            and not hasattr(ctx, "workspace") and len(steps) >= 2
+                            and all(s.name in ("sum", "count", "average", "minimum", "maximum", "keep",
+                                               "take", "where", "summarize", "sort by", "sort numerically by",
+                                               "lowest", "highest", "count where", "skip") for s in steps[1:]))
     previous = None
     reasons = []
     receipts = []
@@ -30761,7 +31317,8 @@ def chain(ctx, steps):
                 outcome.items = pipe
                 previous = outcome
                 continue
-            outcome = collect(ctx, outcome, start, ctx.demand)
+            emit = getattr(ctx, "row_event", None) if not next_step and step.name != "follow log" else None
+            outcome = collect(ctx, outcome, start, ctx.demand, emit)
             if ctx.demand is not None:
                 outcome.data["demand"] = ctx.demand
             if step.spec.effect == "read" and step.name not in ("watch", "follow"):
@@ -30829,7 +31386,7 @@ def require_name(name):
     return name
 
 
-def compile_recipe(language, name, source):
+def compile_recipe(language, name, source, *, library=None, ancestors=(), level=0):
     """Parse every line (including unchosen branches) before running a step."""
     if not isinstance(source, str) or len(source.encode()) > 65536:
         raise Fault("invalid_recipe")
@@ -30840,17 +31397,30 @@ def compile_recipe(language, name, source):
     position, params = 1, {}
     while position < len(lines) and lines[position][1].startswith("accept "):
         number, line = lines[position]
-        match = re.fullmatch(r"accept ([a-zA-Z_]\w*) as (tier|file|text|number)", line)
+        match = re.fullmatch(r"accept ([a-zA-Z_]\w*) as (tier|file|text|number)(?: default (.+))?", line)
         if not match or match[1] in params:
             raise Fault("invalid_parameter", line=number)
         params[match[1]] = match[2]
+        if match[3] is not None:
+            default = list(tokens(match[3]))
+            if len(default) != 1:
+                raise Fault("invalid_parameter", line=number)
+            params[match[1]] = {"type": match[2], "default": default[0].text}
         position += 1
 
+    output_schema = {}
+    while position < len(lines) and lines[position][1].startswith("expect field "):
+        number, line = lines[position]
+        rule = re.fullmatch(r"expect field ([a-zA-Z_]\w*) as (text|number|integer|boolean)", line)
+        if not rule or rule[1] in output_schema:
+            raise Fault("invalid_result_schema", line=number)
+        output_schema[rule[1]] = rule[2]
+        position += 1
     locals_in_scope = set()
 
     def step(text, number, parallel):
         try:
-            steps = language.parse(text, parameters=params)
+            steps = language.parse(text, parameters={k: v["type"] if isinstance(v, dict) else v for k, v in params.items()})
         except Fault as e:
             e.fields["line"] = number
             raise
@@ -30911,6 +31481,24 @@ def compile_recipe(language, name, source):
                     position += 1
                     node["else"] = guarded(depth + 1, parallel)
                 end(n)
+            elif line.startswith("include recipe "):
+                # Inline a digest-pinned body in this runner. It inherits the
+                # calling workspace, typed bindings, effects and step budget.
+                words = list(tokens(line))
+                if (parallel or library is None or len(words) != 5 or words[3].key != "at"
+                        or not re.fullmatch("[a-f0-9]{64}", words[4].text)):
+                    raise Fault("invalid_include", line=n)
+                label, expected = words[2].text, words[4].text
+                if label in (*ancestors, name):
+                    raise Fault("recipe_cycle", line=n)
+                doc = library(label)
+                if doc["revision"] != expected:
+                    raise Fault("stale_recipe", line=n)
+                required, nested = compile_recipe(language, label, doc["source"], library=library,
+                                                  ancestors=(*ancestors, name), level=depth + 1)
+                if any(params.get(k) != v for k, v in required.items()):
+                    raise Fault("invalid_parameter", line=n)
+                node.update(op="include", body=nested, name=label, revision=expected)
             elif line == "record the error":
                 node.update(op="record")
             elif line == "return" or line.startswith("return value "):
@@ -30943,7 +31531,9 @@ def compile_recipe(language, name, source):
             raise Fault("expected_end", line=line)
         position += 1
 
-    instructions = guarded(0, False)
+    instructions = guarded(level, False)
+    if output_schema:
+        instructions["schema"] = output_schema
     end(1)
     if position != len(lines):
         raise Fault("unexpected_line", line=lines[position][0])
@@ -30962,12 +31552,15 @@ def child(parent):
 
 
 def parameters(ctx, params, arguments):
-    if len(arguments) != len(params) * 2:
-        raise Fault("parameter_required")
     values = dict(zip(arguments[::2], arguments[1::2]))
-    if values.keys() != params.keys():
+    if len(values) * 2 != len(arguments) or not values.keys() <= params.keys():
         raise Fault("parameter_required")
     for key, kind in params.items():
+        if isinstance(kind, dict):
+            values.setdefault(key, kind["default"])
+            kind = kind["type"]
+        if key not in values:
+            raise Fault("parameter_required")
         value = values[key]
         if kind in ("tier", "file"):
             path = ctx.resolve(value)
@@ -30981,7 +31574,9 @@ def parameters(ctx, params, arguments):
 
 def bind_parameters(body, values):
     """Validate actual values in all branches before a recipe can change a file."""
-    for block in body.values():
+    for kind, block in body.items():
+        if kind == "schema":
+            continue
         for node in block:
             for index, step in enumerate(node.get("steps", [])):
                 if "_parameters" not in step.args:
@@ -31097,6 +31692,13 @@ class Run:
                     self.guarded(node["body"])
             elif op == "each":
                 self.each(node)
+            elif op == "include":
+                try:
+                    self.guarded(node["body"])
+                except Return:
+                    pass
+                if not self.preview and node["body"].get("schema"):
+                    self.output = list(typed_rows(self.output, node["body"]["schema"]))
             elif op == "input":
                 self.ctx.input = node["value"]
             elif op == "record":
@@ -31134,6 +31736,11 @@ class Run:
             out = failure(error)
             out.data.update(executed=len(self.log), errors=self.ctx.errors)
             return out
+        if not self.preview and body.get("schema"):
+            try:
+                self.output = list(typed_rows(self.output, body["schema"]))
+            except Fault as error:
+                return failure(error)
         return result(
             self.plans if self.preview else self.output,
             "recorded_errors" if self.ctx.errors else "preview" if self.preview else "finished",
@@ -31184,9 +31791,21 @@ def perform_recipes(ctx, name, a, incoming):
         return result(rows, "recipes")
     key = a["recipe"]
     path = recipe_path(ctx, key)
+    remaining = 256 * 1024
+    dependencies = {}
+
+    def library(label):
+        nonlocal remaining
+        saved = read_recipe(ctx, recipe_path(ctx, label))
+        remaining -= len(saved["source"].encode())
+        if remaining < 0:
+            raise Fault("recipe_limit")
+        dependencies[label] = saved["revision"]
+        return saved
+
     if name == "save recipe":
         source = ctx.input.decode() if isinstance(ctx.input, bytes) else ctx.input
-        compile_recipe(ctx.language, key, source)
+        compile_recipe(ctx.language, key, source, library=library)
         revision = digest(source.encode())
         with locked(ctx):
             if path.exists() and not a.get("replacing"):
@@ -31196,10 +31815,11 @@ def perform_recipes(ctx, name, a, incoming):
             persist(path, {"name": key, "language": 2, "source": source, "revision": revision})
         return result(code="recipe_saved", revision=revision)
     doc = read_recipe(ctx, path)
-    params, body = compile_recipe(ctx.language, key, doc["source"])
+    params, body = compile_recipe(ctx.language, key, doc["source"], library=library)
     if name == "check recipe":
         return result(
-            [{"name": key, "version": 2, "parameters": params, "revision": doc["revision"]}], "valid"
+            [{"name": key, "version": 2, "parameters": params, "revision": doc["revision"],
+              "includes": dependencies, "result": body.get("schema", {})}], "valid"
         )
     if a.get("preview") and a.get("behind"):
         raise Fault("conflicting_clauses")
@@ -31238,12 +31858,12 @@ def perform_recipes(ctx, name, a, incoming):
 
 ID = re.compile(r"[A-Za-z0-9_-]{1,64}\Z")
 COMMON = {"id", "v", "op"}
-SUBMIT = {"cwd", "route", "language", "key", "input", "upload", "timeout_ms", "page_rows"}
+SUBMIT = {"stream_rows", "cwd", "route", "language", "key", "input", "upload", "timeout_ms", "page_rows", "reply"}
 PROTOCOL_FIELDS = {
     "hello": set(),
     "submit": SUBMIT | {"text"},
     "call": SUBMIT | {"call"},
-    "page": {"cursor", "page_rows"},
+    "page": {"cursor", "page_rows", "reply"},
     "complete": {"text"},
     "upload": {"size", "sha256"},
     "chunk": {"upload", "index", "base64"},
@@ -31457,9 +32077,12 @@ class Engine:
             "catalogue": ctx.language.digest,
             "directives": len(ctx.language.specs),
             "capabilities": list(PROTOCOL_FIELDS),
+            "replies": ["full", "brief"],
+            "stream_rows": True,
             "limits": LIMITS,
             "providers": sorted({s.family for s in ctx.language.specs.values()}),
-            "remote": "remote" in ctx.language.services,
+            "remote": "remote" in ctx.language.services or any(
+                available(ctx, s) for s in ctx.language.specs.values() if s.effect == "remote"),
             "cwd": ctx.display(),
             "pending_changes": self.recovery,
         }
@@ -31539,6 +32162,9 @@ class Engine:
             if frame.get("op") != "close":
                 ctx.drive(ctx.cwd)
             response = self._handle(frame, on_log)
+            if ctx.metrics is not None:
+                response["io"] = dict(ctx.metrics, bytes_read=ctx.bytes, entries=ctx.entries,
+                                      total_ms=elapsed(started))
         except Exception as error:  # noqa: BLE001 - isolate the provider at the request boundary
             f = failure(error)
             response = dict(status=f.status, code=f.code, **f.data)
@@ -31582,6 +32208,18 @@ class Engine:
             ctx.receipts[request_id] = ctx.last
             while len(ctx.receipts) > LIMITS["receipts"]:
                 ctx.receipts.popitem(last=False)
+        if response["status"] == "ok" and frame.get("reply") == "brief":
+            # Keep the full receipt addressable by request ID. Never trim
+            # failures, skipped branches, change IDs, versions or page cursors.
+            for key in ("elapsed_ms", "cpu_ms", "peak_rss_bytes", "bytes_read", "entries", "parse_ms", "bind_ms"):
+                response.pop(key, None)
+            verbose = {"elapsed_ms", "first_item_ms", "input_rows", "span", "directive",
+                       "link", "schema", "rows", "numbered", "encoding", "streamed"}
+            response["steps"] = [
+                {k: v for k, v in step.items() if k not in verbose}
+                if step.get("status") == "ok" else step
+                for step in response["steps"]
+            ]
         return response
 
     def _handle(self, frame, on_log=None):
@@ -31613,6 +32251,8 @@ class Engine:
             return {"status": "ok", "code": "interrupt_requested"}
         if op == "cancel":
             raise Fault("not_running")
+        if frame.get("reply", "full") not in ("full", "brief"):
+            raise Fault("invalid_request")
         rows = frame.get("page_rows", LIMITS["page_rows"])
         if type(rows) is not int or not 1 <= rows <= LIMITS["page_rows"]:
             raise Fault("invalid_page_size")
@@ -31646,11 +32286,22 @@ class Engine:
         start = time.perf_counter()
         validate(ctx, steps)
         bind_ms = elapsed(start)
+        if "stream_rows" in frame and type(frame["stream_rows"]) is not bool:
+            raise Fault("invalid_request")
+        if frame.get("stream_rows") and "key" in frame:
+            raise Fault("stream_requires_read")
         reservation = None
         if "key" in frame:
             reservation, previous = reserve(ctx, frame["key"], steps)
             if previous:
                 return result_page(ctx, previous, rows)
+        # Incremental rows are provisional until the terminal receipt. Only
+        # the final reader of a strictly read-only chain may expose them.
+        if frame.get("stream_rows"):
+            if (frame["stream_rows"] is not True or reservation or any(
+                    step.spec.effect != "read" or step.link not in ("start", "then") for step in steps)):
+                raise Fault("stream_requires_read")
+            ctx.row_event = on_log
         # Only a standalone follow can publish rows before the final result.
         # In a chain a later step may consume or replace those rows.
         if len(steps) == 1 and steps[0].name == "follow log":
@@ -31659,6 +32310,7 @@ class Engine:
             response = sequence(ctx, steps, validated=True)
         finally:
             ctx.emit_log = None
+            ctx.row_event = None
         response.update(parse_ms=parse_ms, bind_ms=bind_ms)
         if reservation:
 
@@ -32235,7 +32887,8 @@ def dispatch_frame(session, engine, frame):
         size += len(encode(row)) + 1
         if sent >= frame.get("page_rows", LIMITS["page_rows"]) or (sent and size > LIMITS["page"]):
             return
-        chunk = {"id": identity, "schema": "log.v1", "items": [row], "offset": sent}
+        schema = "provisional.v1" if frame.get("stream_rows") else "log.v1"
+        chunk = {"id": identity, "schema": schema, "items": [row], "offset": sent}
         for event in events(chunk, seq=seq):
             if not event["terminal"]:
                 send(event)
@@ -32247,7 +32900,12 @@ def dispatch_frame(session, engine, frame):
         start()
     if sent:
         # A cancellation after live output must still acknowledge those rows.
-        reply = dict(reply, items=[], rows=sent)
+        if frame.get("stream_rows"):
+            if reply["status"] != "ok":
+                reply["discard_rows"] = True
+            reply = dict(reply, items=reply["items"][sent:], rows=max(sent, len(reply["items"])))
+        else:
+            reply = dict(reply, items=[], rows=sent)
     for event in events(reply, seq=seq):
         send(event)
     return reply["code"] != "closed"

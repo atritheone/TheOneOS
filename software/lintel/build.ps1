@@ -9,12 +9,9 @@ param(
 )
 $ErrorActionPreference = 'Stop'
 if ($Publish -and $Name -ne 'Lintel') { throw 'A test distribution cannot be published.' }
-$vswhere = Join-Path ${env:ProgramFiles(x86)} "Microsoft Visual Studio/Installer/vswhere.exe"
-$tools = & $vswhere -latest -products '*' -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
-if (!$tools) { throw "Install the Visual C++ x64 build tools." }
 $output = (New-Item -ItemType Directory -Path $OutputDirectory -Force).FullName
 if ($output.TrimEnd('\') -eq $PSScriptRoot.TrimEnd('\')) { throw 'Use a separate build directory.' }
-& "$PSScriptRoot/windows/compile.cmd" $tools $output $Name
+& python.exe -I -B "$PSScriptRoot/windows/launcher.py" "$output/lintel.exe" $Name
 if ($LASTEXITCODE) { throw 'Could not build the Windows launcher.' }
 $destination = & wsl.exe --distribution $BuildDistro --exec wslpath -a -u "$output\boot"
 if ($LASTEXITCODE -or !$destination) { throw 'Could not find the Linux build directory.' }

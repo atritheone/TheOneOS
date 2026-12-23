@@ -40,7 +40,7 @@ def source_hashes():
         *bundled_files(),
         *HERE.glob("*.py"),
         *HERE.glob("*.ps1"),
-        *(path for path in HERE.joinpath("windows").glob("*.*")
+        *(path for path in HERE.joinpath("windows").rglob("*.*")
           if path.suffix in {".cmd", ".cpp", ".cs", ".json", ".manifest", ".ps1", ".py"}),
         HERE / "runtime.json",
         HERE / "guest/boot.c",
@@ -95,6 +95,13 @@ def inspect(directory, building):
             for name in ("lintel.tar", "lintel.exe"):
                 if sha256(directory / name) != sha256(extracted / name):
                     raise ValueError("Incorrect build output " + name)
+        import zipfile
+        with zipfile.ZipFile(extracted / "lintel.exe") as script:
+            for source in (HERE / "windows/lintel_windows").glob("*.py"):
+                if script.read("lintel_windows/" + source.name) != normalized(source):
+                    raise ValueError("Incorrect Windows provider " + source.name)
+            if script.read("windows_brick.py") != normalized(ROOT / "source/build software/brick/brick.py"):
+                raise ValueError("Windows and guest Brick sources differ")
         with tarfile.open(extracted / "lintel.tar", "r:") as image:
             boot = image.extractfile("bin/lintel").read()
             if not boot.startswith(b"\x7fELF"):
