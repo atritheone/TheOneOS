@@ -40,5 +40,12 @@
       "2.38"
     ],
     "maximum": "2.38"
-  }
+  },
+  "equivalent_builds": [
+    {
+      "compiler": "gcc-13 13.3.0-6ubuntu2~24.04.2",
+      "binary_sha256": "5a601aa3fd1462bc01811e0662bbbdadf9a812005687bce8d65b353517b02c0e",
+      "build_id_sha1": "8fecaf07f306ec3c5e06442bfa9feca94a6a18d9"
+    }
+  ]
 }

@@ -8,7 +8,7 @@ import re
 import stat
 from pathlib import Path, PureWindowsPath
 
-from brickcore.context import Context, Fault, inside, stamp
+from brick.brick import Context, Fault, inside, stamp
 from program import program_allowed
 
 BASE = Path("/.ephemeral/volumes")
@@ -49,7 +49,7 @@ def parse(argv):
                 or marker.stat().st_size > 64
                 or marker.read_bytes().strip() != b"T1OS hardware root filesystem"
             ):
-                raise ValueError("One OS volume changed during launch")
+                raise ValueError("The volume containing The One OS changed during launch")
         drives[number] = {
             "root": root,
             "letter": letter,
@@ -134,6 +134,9 @@ RESOLVE_NO_SYMLINKS = 4
 OPEN_HOW = (ctypes.c_uint64 * 3)(os.O_PATH | os.O_CLOEXEC, 0, RESOLVE_NO_SYMLINKS)
 
 
+READ_HOW = (ctypes.c_uint64 * 3)(os.O_RDONLY | os.O_CLOEXEC | os.O_NONBLOCK, 0, RESOLVE_NO_SYMLINKS)
+
+
 def checked_stat(path):
     fd = LIBC.syscall(
         SYS_OPENAT2, AT_FDCWD, os.fsencode(path), ctypes.byref(OPEN_HOW), ctypes.sizeof(OPEN_HOW)
@@ -160,6 +163,7 @@ class LintelContext(Context):
     program_allowed = staticmethod(program_allowed)
 
     def __init__(self, *, host, language, root=None, gui=False):
+        self.rubbish_root = Path(host.data) / ".rubbish"
         self.adapter = host
         self.network = host
         super().__init__(root=host.data, host=host, language=language, gui=gui)
@@ -172,9 +176,39 @@ class LintelContext(Context):
         return ("lintel", (os.geteuid(), stamp("/etc/passwd")) if os.geteuid() == 1000 else None)
 
     def drive(self, path):
-        if inside(path, self.root / ".rubbish"):
+        target = path if isinstance(path, Path) else Path(path)
+        parts = target.parts
+        if parts[: len(self.rubbish_root.parts)] == self.rubbish_root.parts:
             return 1
-        return super().drive(path)
+        for number in self.drive_order:
+            root = self.drives[number].parts
+            if parts[: len(root)] == root:
+                return number
+        raise Fault("outside_drive", status="denied")
+
+    def check_components(self, target):
+        # openat2 checks all components in a single lookup. A missing suffix
+        # is expected while constructing new tiers and archive members.
+        try:
+            checked_stat(target)
+        except FileNotFoundError:
+            pass
+
+    def open_observed(self, path):
+        # The caller compares the open file's stat with the traversal stamp.
+        self._scope(path, metadata=True)
+        fd = LIBC.syscall(
+            SYS_OPENAT2, AT_FDCWD, os.fsencode(path), ctypes.byref(READ_HOW), ctypes.sizeof(READ_HOW)
+        )
+        if fd >= 0:
+            return fd
+        code = ctypes.get_errno()
+        if code == errno.ENOSYS:
+            checked_stat(path)
+            return os.open(path, os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW)
+        if code == errno.ELOOP:
+            raise Fault("link_target_required", status="denied")
+        raise OSError(code, os.strerror(code), os.fspath(path))
 
     def journal_device(self, path):
         # st_dev is assigned per mount namespace. Windows volume GUIDs survive
@@ -187,9 +221,10 @@ class LintelContext(Context):
 
     def display(self, path=None):
         target = Path(path) if path is not None else self.cwd
-        if inside(target, self.root / ".rubbish"):
+        if inside(target, self.rubbish_root):
             return "1/" + target.relative_to(self.root).as_posix()
-        return super().display(target)
+        number = self.drive(target)
+        return str(number) + "/" + "/".join(target.parts[len(self.drives[number].parts) :])
 
     def resolve(self, name, *, write=False, links=True):
         # Only the trusted undo/recovery path resolves internal recycle entries.
@@ -227,14 +262,15 @@ class LintelContext(Context):
         return False
 
     def _scope(self, target, write=False, *, metadata=False):
-        target = Path(target)
-        if inside(target, self.root / ".rubbish"):
+        if not isinstance(target, Path):
+            target = Path(target)
+        if inside(target, self.rubbish_root):
             if ".." in target.parts or target.resolve(strict=False) != target:
                 raise Fault("protected_target", status="denied")
             return 1
         number = super()._scope(target, write)
         root = self.drives[number]
-        parts = target.relative_to(root).parts
+        parts = target.parts[len(root.parts) :]
         first = parts[0].casefold() if parts else ""
         if number == 1:
             if first in INTERNAL | {".rubbish"} or write and first in PROTECTED:
@@ -246,7 +282,7 @@ class LintelContext(Context):
                 and parts[2] in ("state", "processes", "nodes")
             ):
                 raise Fault("protected_target", status="denied")
-        if root != Path("/"):
+        if root.parts != ("/",):
             if any(UNSAFE.search(part) for part in parts):
                 raise Fault("invalid_windows_path")
             if first in ("system volume information", "$recycle.bin"):

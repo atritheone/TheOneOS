@@ -7,9 +7,7 @@ import hashlib
 import json
 import os
 
-from brickcore.approvals import quote
-from brickcore.context import Fault, result
-from brickcore.journal import persist
+from brick.brick import Fault, persist, quote, result
 
 STARTUP = {"add startup operation", "change startup operation", "remove startup operation"}
 

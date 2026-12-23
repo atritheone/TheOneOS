@@ -9,7 +9,13 @@ fi
 archive=$1
 output=$2
 expected_archive=13dc944f477997ae4ecd89e3d0fdaa34b74ebbc1f7beb675657624ed6289eff5
-expected_binary=018bbc424a433b567410152686f145e42a3adf201f257dbc93fc763cdd971bb8
+# The two supported Ubuntu GCC package revisions differ only in the
+# compiler comment and GNU build ID. Pin the complete ELF in either case.
+case "$(gcc -v 2>&1 | tail -1)" in
+    *13.3.0-6ubuntu2~24.04.1*) expected_binary=018bbc424a433b567410152686f145e42a3adf201f257dbc93fc763cdd971bb8 ;;
+    *13.3.0-6ubuntu2~24.04.2*) expected_binary=5a601aa3fd1462bc01811e0662bbbdadf9a812005687bce8d65b353517b02c0e ;;
+    *) echo "unrecognized ntfscp compiler package" >&2; exit 69 ;;
+esac
 source_root=ntfsprogs-plus-d4f481df6926557f7b18b471a43313652dec6f7e
 
 case "$output" in

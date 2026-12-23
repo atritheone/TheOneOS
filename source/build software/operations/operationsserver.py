@@ -1844,7 +1844,7 @@ def brickjobs():
     global _BRICKJOBS
     with _BRICKJOBLOCK:
         if _BRICKJOBS is None:
-            from brickcore.broker import Supervisor
+            from brick.brick import Supervisor
             _BRICKJOBS = Supervisor(sys.modules[__name__])
         return _BRICKJOBS
 

@@ -1,12 +1,11 @@
-"""Use the One OS package manager with a per-user, independent package store."""
+"""Use the package manager from The One OS with a per-user, independent package store."""
 
 import base64
 import fcntl
 import hashlib
 import os
 
-from brickcore.context import Fault, result
-from brickcore.journal import Change
+from brick.brick import Change, Fault, result
 from volumes import DATA
 
 MUTATIONS = {

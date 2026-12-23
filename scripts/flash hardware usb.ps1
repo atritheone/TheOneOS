@@ -1607,7 +1607,8 @@ if (-not $principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administra
 }
 
 if ([string]::IsNullOrWhiteSpace($ImagePath)) {
-    $currentVersion = (Get-Content -LiteralPath (Join-Path $projectRoot 'current_version.txt') -Raw).Trim()
+    . (Join-Path $PSScriptRoot 'common.ps1')
+    $currentVersion = Get-T1OSCurrentVersion -ProjectRoot $projectRoot
     $ImagePath = Join-Path $projectRoot "environment\hardware\The One OS $currentVersion.t1os"
 }
 $ImagePath = [System.IO.Path]::GetFullPath($ImagePath)

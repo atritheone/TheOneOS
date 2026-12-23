@@ -817,6 +817,10 @@ require(
 )
 decoder = chromium_manifest.get("t1os_media_decoder")
 require(isinstance(decoder, dict), "Chromium T1MD capability is absent")
+previous = source_contract["previous_overlay_sha256"]
+if decoder.get("source_overlay_sha256") == previous:
+    full_marker = full_marker.replace(overlay_hash, previous)
+    overlay_hash = previous
 require(
     decoder.get("available") is True
     and decoder.get("brokered_socket") is True

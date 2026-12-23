@@ -1,4 +1,4 @@
-"""Locked binary inputs shared by a full One OS workspace and a Git-only build."""
+"""Locked binary inputs shared by a full workspace for The One OS and a Git-only build."""
 
 import hashlib
 import json
@@ -101,7 +101,7 @@ def inventory(files, fonts):
         or manifest["state"] != "verified"
         or manifest["release"] != lock["release"]
     ):
-        raise ValueError("Stage the canonical One OS Python release before building Lintel")
+        raise ValueError("Stage the canonical Python release for The One OS before building Lintel")
     if {name.split("/")[-1] for name in data if name.startswith("catalogue/python/")} != LIBRARIES:
         raise ValueError("Unexpected native Python catalogue")
     for name, row, mode in (*python_files(manifest), *tools()):
@@ -113,7 +113,7 @@ def inventory(files, fonts):
         or not any(key.startswith(IMAGE) for key in data)
         or not any(key.startswith(ZONES) for key in data)
     ):
-        raise ValueError("Incomplete or unsafe One OS runtime")
+        raise ValueError("Incomplete or unsafe runtime for The One OS")
     rows = [(name, mode, digest(contents)) for name, (contents, mode) in sorted(data.items())]
     return data, {
         "python": manifest["release"],

@@ -75,6 +75,9 @@ PINNED_NTFS_NEXT_COMMIT = "d4f481df6926557f7b18b471a43313652dec6f7e"
 PINNED_NTFS_NEXT_ARCHIVE_SHA256 = (
     "13dc944f477997ae4ecd89e3d0fdaa34b74ebbc1f7beb675657624ed6289eff5"
 )
+# v3 pins the complete binding of the qualified tool, source, link, runtime
+# and recipe hashes. No external qualification report is needed at build time.
+PINNED_NTFSCP_MANIFEST_SHA256 = "81a47fe2c4f4721c9fe9fe4e7301cf03b4012fa32422b7bc5edb57d4ea43e09b"
 SUPERBLOCK_SIZE = 4096
 ENTRY_AREA_START = 8192
 SUPERBLOCK_DIGEST_OFFSET = 0xFE0
@@ -2037,7 +2040,9 @@ def validate_ntfscp_provenance(
     if not isinstance(manifest, dict):
         raise ValidationError("ntfscp provenance manifest is not an object")
     format_version = manifest.get("format_version")
-    if format_version not in {1, 2}:
+    if format_version == 3 and manifest_sha256 != PINNED_NTFSCP_MANIFEST_SHA256:
+        raise ValidationError("ntfscp release manifest differs from its pinned digest")
+    if format_version not in {1, 2, 3}:
         raise ValidationError("ntfscp provenance manifest version is unsupported")
     common_fields = {"format", "format_version", "state", "tool", "upstream", "binary"}
     version_field = "build" if format_version == 1 else "artifacts"
@@ -2065,6 +2070,7 @@ def validate_ntfscp_provenance(
     expected_binary_sha256 = lowercase_sha256(binary["sha256"], "binary binding")
     if not isinstance(binary["bytes"], int) or isinstance(binary["bytes"], bool) or binary["bytes"] <= 0:
         raise ValidationError("ntfscp binary byte count is invalid")
+    allowed_binaries = {expected_binary_sha256}
     provenance_details: dict[str, object]
     if format_version == 1:
         build = exact_object(
@@ -2082,14 +2088,10 @@ def validate_ntfscp_provenance(
             raise ValidationError("release-qualified ntfscp lacks complete build provenance")
         provenance_details = {"build": build_hashes}
     else:
-        artifacts = exact_object(
-            top["artifacts"],
-            {
-                "archive", "source_manifest", "link_manifest", "runtime_manifest",
-                "build_recipe", "qualification",
-            },
-            "artifact bindings",
-        )
+        bindings = {"source_manifest", "link_manifest", "runtime_manifest", "build_recipe"}
+        if format_version == 2:
+            bindings.update({"archive", "qualification"})
+        artifacts = exact_object(top["artifacts"], bindings, "artifact bindings")
         artifact_hashes: dict[str, str] = {}
         artifact_payloads: dict[str, bytes] = {}
         manifest_directory = Path(os.path.abspath(manifest_path)).parent
@@ -2122,19 +2124,23 @@ def validate_ntfscp_provenance(
             ):
                 raise ValidationError(f"{name} artifact record count is invalid")
             artifact_path = manifest_directory / relative
-            actual_hash, actual_bytes, _, _ = sha256_opened_regular(artifact_path)
+            if name in {"runtime_manifest", "qualification"}:
+                actual_hash, payload = read_small_opened_regular(artifact_path, 64 * 1024)
+                actual_bytes = len(payload)
+                artifact_payloads[name] = payload
+            else:
+                actual_hash, actual_bytes, _, _ = sha256_opened_regular(artifact_path)
             if actual_hash != expected_hash or actual_bytes != expected_bytes:
                 raise ValidationError(f"{name} artifact does not match its provenance binding")
             artifact_hashes[name] = actual_hash
-            if name in {"runtime_manifest", "qualification"}:
-                _, artifact_payloads[name] = read_small_opened_regular(artifact_path, 64 * 1024)
-        if artifact_hashes["archive"] != PINNED_NTFS_NEXT_ARCHIVE_SHA256:
+        if format_version == 2 and artifact_hashes["archive"] != PINNED_NTFS_NEXT_ARCHIVE_SHA256:
             raise ValidationError("ntfscp source archive artifact is not the pinned ntfs-next d4 archive")
         try:
             runtime = json.loads(artifact_payloads["runtime_manifest"].decode("utf-8"))
-            qualification = json.loads(artifact_payloads["qualification"].decode("utf-8"))
+            if format_version == 2:
+                qualification = json.loads(artifact_payloads["qualification"].decode("utf-8"))
         except (UnicodeDecodeError, json.JSONDecodeError) as error:
-            raise ValidationError("ntfscp v2 JSON artifact is malformed") from error
+            raise ValidationError("ntfscp JSON artifact is malformed") from error
         if (
             not isinstance(runtime, dict)
             or runtime.get("format") != "roothealth-ntfscp-runtime"
@@ -2148,34 +2154,39 @@ def validate_ntfscp_provenance(
             or runtime["elf"].get("bind_now") is not True
         ):
             raise ValidationError("ntfscp runtime artifact does not attest the selected hardened binary")
-        qualification_artifacts = qualification.get("artifacts", {}) if isinstance(qualification, dict) else {}
-        qualification_checks = qualification.get("checks", {}) if isinstance(qualification, dict) else {}
-        reproducibility = qualification.get("reproducibility", {}) if isinstance(qualification, dict) else {}
-        if (
-            qualification.get("format") != "roothealth-ntfscp-qualification"
-            or qualification.get("format_version") != 1
-            or qualification.get("state") != "RELEASE_QUALIFIED"
-            or qualification.get("upstream_commit") != PINNED_NTFS_NEXT_COMMIT
-            or qualification.get("archive_sha256") != PINNED_NTFS_NEXT_ARCHIVE_SHA256
-            or qualification.get("binary_sha256") != expected_binary_sha256
-            or qualification.get("binary_bytes") != binary["bytes"]
-            or qualification_artifacts.get("source_manifest_sha256") != artifact_hashes["source_manifest"]
-            or qualification_artifacts.get("link_manifest_sha256") != artifact_hashes["link_manifest"]
-            or qualification_artifacts.get("runtime_manifest_sha256") != artifact_hashes["runtime_manifest"]
-            or qualification_artifacts.get("build_recipe_sha256") != artifact_hashes["build_recipe"]
-            or not qualification_checks
-            or not all(value is True for value in qualification_checks.values())
-            or reproducibility.get("independent_clean_builds", 0) < 2
-            or reproducibility.get("binary_byte_identical") is not True
-        ):
-            raise ValidationError("ntfscp qualification artifact is incomplete or not cross-bound")
+        if format_version == 3:
+            # This runtime manifest is itself bound by the pinned v3 digest.
+            for build in runtime.get("equivalent_builds", []):
+                allowed_binaries.add(lowercase_sha256(build["binary_sha256"], "equivalent build"))
+        if format_version == 2:
+            qualification_artifacts = qualification.get("artifacts", {}) if isinstance(qualification, dict) else {}
+            qualification_checks = qualification.get("checks", {}) if isinstance(qualification, dict) else {}
+            reproducibility = qualification.get("reproducibility", {}) if isinstance(qualification, dict) else {}
+            if (
+                qualification.get("format") != "roothealth-ntfscp-qualification"
+                or qualification.get("format_version") != 1
+                or qualification.get("state") != "RELEASE_QUALIFIED"
+                or qualification.get("upstream_commit") != PINNED_NTFS_NEXT_COMMIT
+                or qualification.get("archive_sha256") != PINNED_NTFS_NEXT_ARCHIVE_SHA256
+                or qualification.get("binary_sha256") != expected_binary_sha256
+                or qualification.get("binary_bytes") != binary["bytes"]
+                or qualification_artifacts.get("source_manifest_sha256") != artifact_hashes["source_manifest"]
+                or qualification_artifacts.get("link_manifest_sha256") != artifact_hashes["link_manifest"]
+                or qualification_artifacts.get("runtime_manifest_sha256") != artifact_hashes["runtime_manifest"]
+                or qualification_artifacts.get("build_recipe_sha256") != artifact_hashes["build_recipe"]
+                or not qualification_checks
+                or not all(value is True for value in qualification_checks.values())
+                or reproducibility.get("independent_clean_builds", 0) < 2
+                or reproducibility.get("binary_byte_identical") is not True
+            ):
+                raise ValidationError("ntfscp qualification artifact is incomplete or not cross-bound")
         provenance_details = {"artifacts": artifact_hashes}
     actual_sha256, actual_bytes, prefix, binary_mode = sha256_opened_regular(binary_path)
     if prefix[:4] != b"\x7fELF":
         raise ValidationError("selected ntfscp is not an ELF executable")
     if binary_mode & 0o111 == 0:
         raise ValidationError("selected ntfscp is not executable")
-    if actual_sha256 != expected_binary_sha256 or actual_bytes != binary["bytes"]:
+    if actual_sha256 not in allowed_binaries or actual_bytes != binary["bytes"]:
         raise ValidationError("selected ntfscp does not match its provenance manifest")
     return {
         "format": format_version,

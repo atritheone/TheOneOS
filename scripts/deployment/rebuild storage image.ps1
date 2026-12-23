@@ -15,7 +15,6 @@ $canonicalImagePath = Join-Path $environmentRoot 'storage.img'
 $pushScript = Join-Path $PSScriptRoot 'push to disk.ps1'
 $prepareScript = Join-Path $PSScriptRoot '..\build\prepare prod build.ps1'
 $commonScript = Join-Path $PSScriptRoot '..\common.ps1'
-$versionPath = Join-Path $projectRoot 'current_version.txt'
 
 if ([string]::IsNullOrWhiteSpace($OutputPath)) {
     $OutputPath = Join-Path $environmentRoot 'storage.rebuilt.img'
@@ -44,7 +43,6 @@ foreach ($requiredFile in @(
     $pushScript,
     $prepareScript,
     $commonScript,
-    $versionPath,
     (Join-Path $projectRoot 'source\settings\runtime paths.json')
 )) {
     if (-not (Test-Path -LiteralPath $requiredFile -PathType Leaf)) {

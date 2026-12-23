@@ -8,7 +8,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[2]
 BUILD = ROOT / "source/build software"
 sys.path.insert(0, str(BUILD))
-from brickcore.language import Language
+from brick.brick import Language
 
 
 @lru_cache(maxsize=1)

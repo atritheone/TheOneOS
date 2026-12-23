@@ -200,7 +200,9 @@ function Get-T1OSDeploymentSourceState {
         (Join-Path $ScriptRoot 'deployment\update t1os usb.ps1'),
         (Join-Path $ScriptRoot 'deployment state.ps1'),
         (Join-Path $ScriptRoot 'common.ps1'),
-        (Join-Path $ScriptRoot 'tests\test python runtime.ps1'),
+        (Join-Path $ScriptRoot 'audits\verify python runtime.ps1'),
+        (Join-Path $ScriptRoot 'audits\validate profiled python entrypoints.py'),
+        (Join-Path $ProjectRoot 'development\promote python 3.14 runtime.py'),
         (Join-Path $ScriptRoot 'build\build boot protected roots.py'),
         (Join-Path $ScriptRoot 'deployment\migrate managed python usb acl.ps1'),
         (Join-Path $ScriptRoot 'deployment\push hardware kernel to usb.ps1')

@@ -15,7 +15,7 @@ if ($Candidate314) {
 }
 $pythonManifestPath = Join-Path $projectRoot 'source\software\python\manifest.json'
 $pythonReleaseLockPath = Join-Path $projectRoot 'source\python\locks\release.json'
-$pythonVerifierPath = Join-Path $PSScriptRoot '..\tests\test python runtime.ps1'
+$pythonVerifierPath = Join-Path $PSScriptRoot '..\audits\verify python runtime.ps1'
 $rootPushPath = Join-Path $PSScriptRoot 'push to disk.ps1'
 $candidateRoot = Join-Path $projectRoot 'development\python 3.14 candidate\t1os'
 $candidateManifestPath = Join-Path $candidateRoot 'manifest.json'

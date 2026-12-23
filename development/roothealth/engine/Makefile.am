@@ -1,7 +1,7 @@
 
-AUTOMAKE_OPTIONS = gnu
+AUTOMAKE_OPTIONS = foreign
 
-EXTRA_DIST = AUTHORS CREDITS COPYING autogen.sh
+EXTRA_DIST = autogen.sh
 
 MAINTAINERCLEANFILES=\
 	$(srcdir)/configure \
@@ -23,9 +23,7 @@ MAINTAINERCLEANFILES=\
 	$(srcdir)/m4/lt~obsolete.m4 \
 	$(srcdir)/m4/ltoptions.m4
 
-SUBDIRS = include libntfs src manpages
-
-doc_DATA = README.md
+SUBDIRS = include libntfs src
 
 dist-hook:
 	$(MKDIR_P) "$(distdir)/m4"

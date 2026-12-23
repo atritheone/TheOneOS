@@ -14,12 +14,8 @@ sys.path.append(
     f"/the one/software/python/lib/python{sys.version_info.major}.{sys.version_info.minor}/site-packages"
 )
 
-from brickcore import entry
-from brickcore.approvals import quote
-from brickcore.context import Fault
-from brickcore.executor import available
-from brickcore.language import Language
-from brickcore.protocol import Engine
+from brick import brick
+from brick.brick import Engine, Fault, Language, available, quote
 from host import Host
 from volumes import LintelContext, parse, translate
 
@@ -32,10 +28,10 @@ HELP = """Lintel    The One OS on Windows
   lintel execute "list drives"              Return a Brick JSON receipt
   lintel session --jsonl                    Keep a Brick session open over stdin/stdout
   lintel --status                          Show the system, mounted drives and providers
-  lintel --version                         Show the bundled One OS and Python versions
+  lintel --version                         Show versions of The One OS and Python
   lintel --shutdown                        Stop just this Lintel distribution
 
-Use --local first to ignore One OS media, or --usb [D:] to require it.
+Use --local first to ignore media containing The One OS, or --usb [D:] to require it.
 Use --here for the caller's current directory. --json is an alias for execute.
 With piped stdin and no directive, each line is a Brick directive.
 Inside Brick, enter help, list drives or help run. Press Ctrl+D to leave."""
@@ -131,7 +127,7 @@ def main():
 
             return Session(engine).run()
         if mode == "json":
-            return entry.execute(engine, sentence(words), setup_ms=round(1000 * (time.monotonic() - BOOT), 3))
+            return brick.execute(engine, sentence(words), setup_ms=round(1000 * (time.monotonic() - BOOT), 3))
         from terminal import Console
 
         host.console = Console(engine)

@@ -35,10 +35,16 @@ DESTINATION = REPO / "source/software/chromium"
 PROGRAM = DESTINATION / "program"
 REVISION = SOURCE_MANIFEST["chromium_revision"]
 VERSION = SOURCE_MANIFEST["chromium_version"]
-BUILD_MARKER = SOURCE_MANIFEST["build_marker"].encode("ascii")
 DESCRIPTOR_POOL_SIZE = SOURCE_MANIFEST["descriptor_pool_size"]
 PROTOCOL_HEADER_SHA256 = SOURCE_MANIFEST["protocol_header_sha256"]
 SOURCE_OVERLAY_SHA256 = SOURCE_MANIFEST["source_overlay_sha256"]
+# The prior overlay additionally fingerprinted two unit tests. Preserve
+# its identity when reusing a verified stage, never relabel an old engine.
+PREVIOUS_OVERLAY = SOURCE_MANIFEST["previous_overlay_sha256"]
+RUNTIME_MARKERS = {
+    SOURCE_OVERLAY_SHA256: SOURCE_MANIFEST["build_marker"],
+    PREVIOUS_OVERLAY: SOURCE_MANIFEST["build_marker"].replace(SOURCE_OVERLAY_SHA256, PREVIOUS_OVERLAY),
+}
 T1OS_INTERPRETER = (
     "/the one/software/chromium/libraries/ld-linux-x86-64.so.2"
 )
@@ -386,9 +392,10 @@ def load_validated_runtime() -> dict[str, object]:
             decoder.get("descriptor_pool_size"), DESCRIPTOR_POOL_SIZE
         )
         or decoder.get("chromium_revision") != REVISION
-        or decoder.get("build_marker") != BUILD_MARKER.decode("ascii")
+        or not isinstance(decoder.get("source_overlay_sha256"), str)
+        or decoder["source_overlay_sha256"] not in RUNTIME_MARKERS
+        or decoder.get("build_marker") != RUNTIME_MARKERS[decoder["source_overlay_sha256"]]
         or decoder.get("protocol_header_sha256") != PROTOCOL_HEADER_SHA256
-        or decoder.get("source_overlay_sha256") != SOURCE_OVERLAY_SHA256
         or not isinstance(source_build, dict)
         or set(source_build) != {
             "profile",
@@ -432,7 +439,7 @@ def load_validated_runtime() -> dict[str, object]:
     actual_hash = file_sha256(chrome)
     if runtime.get("chrome_sha256") != actual_hash:
         raise RuntimeError("staged chrome hash does not match its manifest")
-    if not file_contains(chrome, BUILD_MARKER):
+    if not file_contains(chrome, decoder["build_marker"].encode("ascii")):
         raise RuntimeError(
             "staged chrome does not contain the exact T1OS media build marker"
         )
@@ -595,9 +602,9 @@ def install() -> None:
         "feature": "T1OSVideoDecoder",
         "protocol": "T1MD",
         "protocol_version": 1,
-        "build_marker": BUILD_MARKER.decode("ascii"),
+        "build_marker": runtime["t1os_media_decoder"]["build_marker"],
         "protocol_header_sha256": PROTOCOL_HEADER_SHA256,
-        "source_overlay_sha256": SOURCE_OVERLAY_SHA256,
+        "source_overlay_sha256": runtime["t1os_media_decoder"]["source_overlay_sha256"],
     }
     manifest["source_build_artifacts"] = {
         f"program/{relative}": digest

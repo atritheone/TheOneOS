@@ -37,10 +37,6 @@ IMPORT_CONTRACT = PYTHON_SOURCE / "contracts" / "imports.json"
 PROVENANCE_REPORT = PYTHON_SOURCE / "provenance" / "legacy-evidence.json"
 NATIVE_LOCK = PYTHON_SOURCE / "locks" / "native-catalogue.json"
 RELEASE_LOCK = PYTHON_SOURCE / "locks" / "release-zero.json"
-TLS_FIXTURE_ROOT = PYTHON_SOURCE / "tests" / "tls"
-TLS_FIXTURE_CA = TLS_FIXTURE_ROOT / "ca.pem"
-TLS_FIXTURE_CERTIFICATE = TLS_FIXTURE_ROOT / "server-cert.pem"
-TLS_FIXTURE_KEY = TLS_FIXTURE_ROOT / "server-key.pem"
 PROMOTION_JOURNAL = PYTHON_SOURCE / "promotion-journal.json"
 DEVELOPMENT_ROOT = REPO / "development" / "python runtime"
 STAGE_ROOT = DEVELOPMENT_ROOT / "stage"
@@ -738,23 +734,6 @@ def verify_inputs() -> tuple[dict, dict, dict, dict]:
     return runtime, inputs, modules, imports
 
 
-def verify_provenance_release(runtime: dict) -> None:
-    if not PROVENANCE_REPORT.is_file():
-        raise BuildFailure(
-            "Python provenance report is missing; run the evidence audit with --write"
-        )
-    provenance = load_json(PROVENANCE_REPORT)
-    if (
-        provenance.get("format") != 1
-        or provenance.get("component") != "python-legacy-evidence"
-        or provenance.get("release") != runtime["release"]
-    ):
-        raise BuildFailure(
-            "Python provenance report does not match the configured release; "
-            "run the evidence audit with --write before building"
-        )
-
-
 def audit_evidence(*, write: bool, offline: bool) -> dict:
     runtime, inputs, modules, _ = verify_inputs()
     upstream = inputs["upstream"]
@@ -1101,30 +1080,25 @@ def build_definition_records() -> list[dict]:
         MODULE_LOCK,
         IMPORT_CONTRACT,
         NATIVE_LOCK,
-        PROVENANCE_REPORT,
         PYTHON_SOURCE / "packages" / "sitecustomize.py",
         PYTHON_SOURCE / "packages" / "t1os-ca-certificates.pth",
-        TLS_FIXTURE_CA,
-        TLS_FIXTURE_CERTIFICATE,
-        TLS_FIXTURE_KEY,
         PYTHON_SOURCE / "patches" / "historical" / "0001-force-the-one-python-prefix.patch",
-        REPO / "scripts" / "audit python provenance.ps1",
-        REPO / "scripts" / "build python runtime.ps1",
-        REPO / "scripts" / "test python runtime.ps1",
-        REPO / "scripts" / "validate profiled python entrypoints.py",
-        REPO / "scripts" / "validate profiled python entrypoints.ps1",
-        REPO / "scripts" / "push to disk.ps1",
-        REPO / "scripts" / "push managed python to usb.ps1",
-        REPO / "resource" / "entry" / "init" / "init hardware.sh",
-        REPO / "resource" / "entry" / "kernel" / "t1os_lsm.c",
-        REPO / "scripts" / "build hardware initramfs.ps1",
-        REPO / "scripts" / "test hardware build.ps1",
+        REPO / "scripts" / "audits" / "audit python provenance.ps1",
+        REPO / "scripts" / "build" / "build python runtime.ps1",
+        REPO / "scripts" / "audits" / "verify python runtime.ps1",
+        REPO / "scripts" / "audits" / "validate profiled python entrypoints.py",
+        REPO / "scripts" / "audits" / "validate profiled python entrypoints.ps1",
+        REPO / "scripts" / "deployment" / "push to disk.ps1",
+        REPO / "scripts" / "deployment" / "push managed python to usb.ps1",
+        REPO / "source" / "entry" / "init" / "init hardware.sh",
+        REPO / "source" / "entry" / "kernel" / "t1os_lsm.c",
+        REPO / "scripts" / "build" / "build hardware initramfs.ps1",
     ]
     optional = [
         PYTHON_SOURCE / "build" / "portable-python-source.yml",
         PYTHON_SOURCE / "locks" / "source-rebuild.json",
         REPO / "development" / "build python source diagnostic.py",
-        REPO / "scripts" / "build python source diagnostic.ps1",
+        REPO / "scripts" / "build" / "build python source diagnostic.ps1",
     ]
     paths.extend(path for path in optional if path.is_file())
     records = []
@@ -1711,11 +1685,24 @@ print(len(records))
     }
 
 
+def generate_tls_identity(directory: Path) -> tuple[Path, Path]:
+    """Create a short-lived trust anchor for the loopback HTTPS check."""
+    certificate, key = directory / "localhost.pem", directory / "localhost.key"
+    run([
+        "openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes",
+        "-days", "1", "-subj", "/CN=localhost",
+        "-addext", "subjectAltName=DNS:localhost",
+        "-addext", "extendedKeyUsage=serverAuth",
+        "-keyout", str(key), "-out", str(certificate),
+    ])
+    return certificate, key
+
+
 def run_runtime_smoke(
     runtime: Path, catalogue: Path, config: dict, imports: dict, modules: dict
 ) -> dict:
     image_root = REPO / "source" / "catalogue" / "image"
-    font = REPO / "resource" / "fonts" / "atkinsonhyperlegiblenext.ttf"
+    font = REPO / "software" / "command centre" / "src" / "assets" / "fonts" / "cambria.ttf"
     if not font.is_file():
         raise BuildFailure(f"Smoke-test font is missing: {font}")
     direct = (
@@ -1916,9 +1903,6 @@ print(json.dumps({
         str(font),
         str(runtime),
         config["ssl"]["default_ca_file"],
-        str(TLS_FIXTURE_CA),
-        str(TLS_FIXTURE_CERTIFICATE),
-        str(TLS_FIXTURE_KEY),
     ]
     environment = os.environ.copy()
     environment.pop("SSL_CERT_FILE", None)
@@ -1932,7 +1916,9 @@ print(json.dumps({
             "no_proxy": "localhost,127.0.0.1",
         }
     )
-    result = run(command, env=environment)
+    with tempfile.TemporaryDirectory(prefix="t1os-python-tls-") as temp:
+        certificate, key = generate_tls_identity(Path(temp))
+        result = run(command + [str(certificate), str(certificate), str(key)], env=environment)
     try:
         return json.loads(result.stdout.strip().splitlines()[-1])
     except (IndexError, json.JSONDecodeError) as error:
@@ -2178,7 +2164,8 @@ def promote_release_pair(runtime_stage: Path, catalogue_stage: Path) -> None:
 def build_runtime(*, offline: bool, stage_only: bool, refresh_release_lock: bool) -> dict:
     sha256_file.cache_clear()
     runtime_config, inputs, modules, imports = verify_inputs()
-    verify_provenance_release(runtime_config)
+    # Verify the locked inputs directly instead of consuming a saved audit.
+    audit_evidence(write=False, offline=offline)
     tools = require_linux_tools()
     if refresh_release_lock:
         if not stage_only:

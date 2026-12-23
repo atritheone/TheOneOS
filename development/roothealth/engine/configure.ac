@@ -530,21 +530,6 @@ AC_CONFIG_FILES([
 	include/Makefile
 	libntfs/Makefile
 	src/Makefile
-	manpages/Makefile
-	manpages/mkntfs.8
-	manpages/ntfsclone.8
-	manpages/ntfscluster.8
-	manpages/ntfsresize.8
-	manpages/ntfsinfo.8
-	manpages/ntfslabel.8
-	manpages/ntfsprogs-plus.8
-	manpages/ntfsck.8
-	manpages/ntfsls.8
-	manpages/ntfscat.8
-	manpages/ntfscmp.8
-	manpages/ntfswipe.8
-	manpages/ntfsundelete.8
-	manpages/ntfscp.8
 ])
 AC_OUTPUT
 

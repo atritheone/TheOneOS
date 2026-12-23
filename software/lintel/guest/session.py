@@ -6,9 +6,8 @@ import queue
 import sys
 import threading
 
-from brickcore import entry
-from brickcore.context import LIMITS
-from brickcore.protocol import ID
+from brick import brick
+from brick.brick import ID, LIMITS
 
 
 def unique(pairs):
@@ -103,7 +102,7 @@ class Session:
                     self.emit("result", None, "failed", code=code, complete=True, steps=[])
                 elif type(frame["v"]) is not int or frame["v"] != 2:
                     self.emit("result", key, "failed", code="version_mismatch", complete=True, steps=[])
-                elif not entry.dispatch(self, self.engine, frame):
+                elif not brick.dispatch_frame(self, self.engine, frame):
                     break
         finally:
             self.stop.set()

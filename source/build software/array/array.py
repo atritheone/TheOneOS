@@ -2064,7 +2064,7 @@ def jobsafeextract(archive, target, job):
 
     root = _physicalnormalize(target)
     with zipfile.ZipFile(archive, "r") as zf:
-        from brickcore.archivepaths import Members
+        from brick.brick import Members
         infos = zf.infolist()
         limits = Members(100000, 8 * 1024**3, 32 * 1024**3, 1000)
         for entry in infos:

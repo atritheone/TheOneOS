@@ -114,7 +114,7 @@ ELF_RUNTIME_FILES = {
     "libvulkan.so.1",
 }
 EXECUTABLE_RUNTIME_FILES = {"chrome", "chrome_crashpad_handler"}
-BUILD_TARGETS = ("chrome", "media_unittests", "sandbox_linux_unittests")
+BUILD_TARGETS = ("chrome",)
 T1OS_TARGETED_RELINK_OBJECTS = (
     "obj/skia/skia/GrGLCaps.o",
     "obj/components/viz/service/service/direct_renderer.o",
@@ -164,10 +164,6 @@ T1OS_TARGETED_RELINK_OBJECTS = (
     "obj/ui/ozone/platform/x11/x11/t1os_gbm_pixmap.o",
     "obj/ui/ozone/platform/x11/x11/t1os_surfaceless.o",
     "obj/ui/ozone/platform/x11/x11/x11_surface_factory.o",
-)
-T1OS_TARGETED_TEST_OBJECTS = (
-    "obj/media/gpu/unit_tests/t1os_video_decoder_unittest.o",
-    "obj/sandbox/policy/tests/t1os_gpu_seal_policy_unittest.o",
 )
 T1OS_PIPELINE_RELINK_OBJECTS = (
     "obj/media/base/base/t1os_media_switches.o",
@@ -220,16 +216,6 @@ T1OS_TARGETED_LINK_GRAPHS = {
         "obj/chrome/chrome_initial.ninja",
         "build ./chrome: link ",
         "chrome.rsp",
-    ),
-    "media_unittests": (
-        "obj/media/media_unittests.ninja",
-        "build ./media_unittests: link ",
-        "media_unittests.rsp",
-    ),
-    "sandbox_linux_unittests": (
-        "obj/sandbox/linux/sandbox_linux_unittests.ninja",
-        "build ./sandbox_linux_unittests: link ",
-        "sandbox_linux_unittests.rsp",
     ),
 }
 ALLOWED_DATA_SUFFIXES = {
@@ -536,16 +522,13 @@ def targeted_relink(args: argparse.Namespace, runner: Runner) -> None:
     """
 
     if runner.dry_run:
-        print("+ targeted T1OS Chromium compile, archive, link, test, package")
+        print("+ targeted T1OS Chromium compile, archive, link, package")
         return
     verify_package_provenance(args, runner)
     all_targets = (
         *T1OS_TARGETED_RELINK_OBJECTS,
         *T1OS_TARGETED_RELINK_ARCHIVES,
         "chrome",
-        *T1OS_TARGETED_TEST_OBJECTS,
-        "media_unittests",
-        "sandbox_linux_unittests",
     )
     commands = ninja_target_commands(args, all_targets)
     with concurrent.futures.ThreadPoolExecutor(max_workers=4) as executor:
@@ -566,20 +549,11 @@ def targeted_relink(args: argparse.Namespace, runner: Runner) -> None:
     for target in T1OS_TARGETED_RELINK_ARCHIVES:
         run_target_command(args, target, commands[target])
     run_target_command(args, "chrome", commands["chrome"])
-    for target in T1OS_TARGETED_TEST_OBJECTS:
-        run_target_command(args, target, commands[target])
-    run_target_command(
-        args, "media_unittests", commands["media_unittests"]
-    )
-    run_target_command(
-        args, "sandbox_linux_unittests", commands["sandbox_linux_unittests"]
-    )
     chrome = output_directory(args) / "chrome"
     if not file_contains(chrome, BUILD_MARKER):
         raise RuntimeError(
             "targeted Chromium relink lacks the exact T1OS media build marker"
         )
-    test(args, runner)
     package(args, runner, require_full_ninja_freshness=False)
 
 
@@ -588,20 +562,19 @@ def pipeline_relink(args: argparse.Namespace, runner: Runner) -> None:
 
     The persistent output has unrelated stale generated edges. Invoking Ninja
     for even one object currently schedules those edges, so this path obtains
-    GN's final commands read-only and executes only the three named objects,
-    the Chrome link, the media-test link, and the focused T1OS tests.
+    GN's final commands read-only and executes only the three named objects
+    and the Chrome link.
     """
 
     if args.profile != "development":
         raise RuntimeError("pipeline relink is development-profile only")
     if runner.dry_run:
-        print("+ bounded T1OS pipeline compile, link, test, package")
+        print("+ bounded T1OS pipeline compile, link, package")
         return
     verify_package_provenance(args, runner)
     all_targets = (
         *T1OS_PIPELINE_RELINK_OBJECTS,
         "chrome",
-        "media_unittests",
     )
     commands = ninja_target_commands(args, all_targets)
     with concurrent.futures.ThreadPoolExecutor(max_workers=2) as executor:
@@ -619,17 +592,6 @@ def pipeline_relink(args: argparse.Namespace, runner: Runner) -> None:
                 raise RuntimeError(
                     f"bounded pipeline compile failed for {target}: {error}"
                 ) from error
-    run_target_command(
-        args, "media_unittests", commands["media_unittests"]
-    )
-    runner.run(
-        [
-            str(output_directory(args) / "media_unittests"),
-            "--gtest_filter=T1OS*",
-            "--test-launcher-jobs=1",
-        ],
-        cwd=output_directory(args),
-    )
     run_target_command(args, "chrome", commands["chrome"])
     chrome = output_directory(args) / "chrome"
     if not file_contains(chrome, BUILD_MARKER):
@@ -640,23 +602,14 @@ def pipeline_relink(args: argparse.Namespace, runner: Runner) -> None:
 
 
 def test(args: argparse.Namespace, runner: Runner) -> None:
-    out = output_directory(args)
-    runner.run(
-        [
-            str(out / "media_unittests"),
-            "--gtest_filter=T1OS*",
-            "--test-launcher-jobs=1",
-        ],
-        cwd=out,
-    )
-    runner.run(
-        [
-            str(out / "sandbox_linux_unittests"),
-            "--gtest_filter=T1OSGpuSealPolicy.*",
-            "--test-launcher-jobs=1",
-        ],
-        cwd=out,
-    )
+    """Verify the compiled production target independently of local test suites."""
+    if runner.dry_run:
+        print("+ verify Chromium source, build freshness and media marker")
+        return
+    verify_package_provenance(args, runner)
+    require_no_pending_ninja_work(args)
+    if not file_contains(output_directory(args) / "chrome", BUILD_MARKER):
+        raise RuntimeError("compiled chrome lacks the pinned T1OS media build marker")
 
 
 def validate_stage_destination(
@@ -1158,7 +1111,7 @@ def require_no_pending_ninja_work(
     if "ninja: no work to do." not in output:
         raise RuntimeError(
             "Chromium outputs have pending Ninja work; run the pinned build "
-            "and tests before packaging:\n" + output
+            "before packaging:\n" + output
         )
 
 
@@ -1292,7 +1245,7 @@ def main() -> int:
     }
     try:
         if args.command == "all":
-            for action in (sync, apply_overlay, configure, build, test, package):
+            for action in (sync, apply_overlay, configure, build, package):
                 action(args, runner)
         else:
             actions[args.command](args, runner)

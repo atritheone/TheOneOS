@@ -136,13 +136,13 @@ int wmain(int argc, wchar_t** argv) {
             for (const auto& drive : volumes) {
                 if (!drive.usb || (requested && drive.letter != requested)) continue;
                 if (target) {
-                    error(L"Multiple One OS drives. Choose --usb D: or --local.");
+                    error(L"Multiple drives contain The One OS. Choose --usb D: or --local.");
                     return 125;
                 }
                 target = drive.letter;
             }
             if (required && !target) {
-                error(L"No matching One OS USB. Reconnect it or choose --local.");
+                error(L"No matching USB drive containing The One OS. Reconnect it or choose --local.");
                 return 125;
             }
         }

@@ -1,4 +1,4 @@
-// Render the original white One OS mark directly at the tab's physical size.
+// Render the original white mark for The One OS directly at the tab's physical size.
 // Terminal does not need to pick an ICO frame or shrink a 2600px bitmap.
 using System;
 using System.Drawing;
@@ -35,7 +35,7 @@ internal static class TerminalIcon {
             double scale = Math.Max(right - left, bottom - top) / (double)(Size - 2 * margin);
             double x0 = (left + right - Size * scale) / 2;
             double y0 = (top + bottom - Size * scale) / 2;
-            if (scale <= 0) throw new InvalidOperationException("Empty One OS mark.");
+            if (scale <= 0) throw new InvalidOperationException("Empty icon for The One OS.");
 
             // Average coverage, not colour. The slightly softened coverage
             // filter suppresses steps in the diagonal ends and the inner ring.

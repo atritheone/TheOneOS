@@ -34,10 +34,10 @@ $mediaBuildMarker = (
     'protocol_sha256=' +
     '11a319c26e499415cf39a3b6b5c59c3801b2e91859500472b92c6be1fcaceba0;' +
     'source_sha256=' +
-    '102cea1fe8eb1358493eb2889579ece701ead0edf917d5edcc276a2d23fc0705'
+    'b2a8e847dd6b0e9a37e038daa5cce2b1fb0f2288cda57680ac0837fff8dfe248'
 )
 $protocolHeaderSha256 = '11a319c26e499415cf39a3b6b5c59c3801b2e91859500472b92c6be1fcaceba0'
-$sourceOverlaySha256 = '102cea1fe8eb1358493eb2889579ece701ead0edf917d5edcc276a2d23fc0705'
+$sourceOverlaySha256 = 'b2a8e847dd6b0e9a37e038daa5cce2b1fb0f2288cda57680ac0837fff8dfe248'
 $subprocessSource = Join-Path $projectRoot 'source\entry\chromium\t1os_chrome_subprocess.c'
 $subprocessLauncher = Join-Path $destination 'tools\t1os-chrome-subprocess'
 $inputSource = Join-Path $projectRoot 'source\entry\chromium\t1os_xinput.c'
@@ -732,6 +732,11 @@ if (Test-Path -LiteralPath (Join-Path $destination 'manifest.json') -PathType Le
         throw 'The installed Chromium manifest hash does not match program/chrome.'
     }
     $decoder = $manifest.t1os_media_decoder
+    $previousOverlay = '102cea1fe8eb1358493eb2889579ece701ead0edf917d5edcc276a2d23fc0705'
+    if ([string]$decoder.source_overlay_sha256 -ceq $previousOverlay) {
+        $mediaBuildMarker = $mediaBuildMarker.Replace($sourceOverlaySha256, $previousOverlay)
+        $sourceOverlaySha256 = $previousOverlay
+    }
     if (
         -not $decoder -or
         $decoder.available -isnot [bool] -or

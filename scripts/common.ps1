@@ -15,11 +15,13 @@ function Get-T1OSCurrentVersion {
             Move-Item -LiteralPath $legacyVersionFile -Destination $versionFile
         }
 
-        if (-not (Test-Path -LiteralPath $versionFile -PathType Leaf)) {
-            throw "Current version file not found: $versionFile"
+        if (Test-Path -LiteralPath $versionFile -PathType Leaf) {
+            $Version = Get-Content -LiteralPath $versionFile -Raw
+        } else {
+            # Use the checked-in OS release when there is no local override.
+            $release = Join-Path $ProjectRoot 'software\lintel\runtime.json'
+            $Version = (Get-Content -LiteralPath $release -Raw | ConvertFrom-Json).one_os
         }
-
-        $Version = Get-Content -LiteralPath $versionFile -Raw
     }
 
     $Version = $Version.Trim()

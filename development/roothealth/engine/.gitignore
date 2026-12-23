@@ -1,5 +1,5 @@
 # Autotools and compiler output. The checked-in tree contains only the pinned
-# upstream source plus the authored RootHealth implementation and tests.
+# upstream source plus the authored RootHealth implementation.
 /autom4te.cache/
 /m4/*
 !/m4/.gitkeep

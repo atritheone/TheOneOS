@@ -55,7 +55,6 @@ UPSTREAM_SHA256 = {
     "content/gpu/gpu_main.cc": "f70c0a33fa41fffd0353f08de41748aa83e4b3861e4ae61d78e410e8e38b2db7",
     "mojo/core/channel_posix.cc": "2bf413d817e986b5d2cace2c298707d512c3fd9abf68df906761c6a8190c13ef",
     "sandbox/policy/linux/bpf_gpu_policy_linux.cc": "0c9c7cc1aae9e2ae16e939f6693608efd7072b0598e93d4bbbe560d863df92c9",
-    "sandbox/policy/BUILD.gn": "5d616deb44e55497cfe819e62c11d4e1151a372e36c77d4a835688af2585c267",
     "net/dns/dns_config_service_linux.cc": "5c0d2e1698467d5794c22069bb3618a4cc073bbe5dc079991445271a07d24982",
     "services/network/network_sandbox_hook_linux.cc": "61f500a5fc1ea7e2a66368b2981fff81409b71fa536678910b41e443390e6799",
     "tools/metrics/histograms/enums.xml": "bd8075f63df0e07fb07e54294b3ea414964fa4fb5715bc0b60cc2d77640ac88e",
@@ -101,6 +100,9 @@ PROTOCOL_OVERLAY_PATH = Path("media/gpu/t1os/t1_media_decode_protocol.h")
 # permits an in-place overlay upgrade while continuing to reject arbitrary
 # dirty Chromium source.
 MIGRATABLE_PATCHED_SHA256 = {
+    "media/gpu/BUILD.gn": {
+        "509867340538c071fe0864b344c210601f8f596c74c402f4435f89173da3e967",
+    },
     "mojo/core/channel_posix.cc": {
         # High-volume transport trace used to prove bidirectional Mojo and fd
         # passing. Keep only a bounded startup sample in the next pass.
@@ -561,18 +563,6 @@ def transformations() -> dict[str, tuple[str, callable]]:
         )
 
     def media_gpu_build(text: str) -> str:
-        text = replace_once(
-            text,
-            '    "hrd_buffer_unittest.cc",\n'
-            '  ]\n',
-            '    "hrd_buffer_unittest.cc",\n'
-            '  ]\n'
-            '  if (enable_t1os_video_decoder) {\n'
-            '    sources += [ "t1os/t1os_video_decoder_unittest.cc" ]\n'
-            '    deps += [ ":t1os_video_decoder" ]\n'
-            '  }\n',
-            "media/gpu/BUILD.gn",
-        )
         block = """
 if (enable_t1os_video_decoder) {
   source_set("t1os_video_decoder") {
@@ -1935,17 +1925,6 @@ if (enable_t1os_video_decoder) {
             "content/common/gpu_pre_sandbox_hook_linux.cc",
         )
 
-    def sandbox_build(text: str) -> str:
-        return replace_once(
-            text,
-            '    sources += [ "linux/bpf_speech_recognition_policy_linux_unittest.cc" ]\n',
-            '    sources += [\n'
-            '      "linux/bpf_speech_recognition_policy_linux_unittest.cc",\n'
-            '      "linux/t1os_gpu_seal_policy_unittest.cc",\n'
-            '    ]\n',
-            "sandbox/policy/BUILD.gn",
-        )
-
     def dns_config_linux(text: str) -> str:
         return replace_once(
             text,
@@ -3116,7 +3095,7 @@ if (enable_t1os_video_decoder) {
             alsa_output_cc,
         ),
         "media/gpu/BUILD.gn": (
-            '"t1os/t1os_video_decoder_unittest.cc"',
+            'source_set("t1os_video_decoder")',
             media_gpu_build,
         ),
         "media/mojo/services/BUILD.gn": ('"//media/gpu:t1os_video_decoder"', mojo_build),
@@ -3241,10 +3220,6 @@ if (enable_t1os_video_decoder) {
         "sandbox/policy/linux/bpf_gpu_policy_linux.cc": (
             "F_SEAL_GROW |\n          F_SEAL_WRITE",
             gpu_policy,
-        ),
-        "sandbox/policy/BUILD.gn": (
-            '"linux/t1os_gpu_seal_policy_unittest.cc"',
-            sandbox_build,
         ),
         "net/dns/dns_config_service_linux.cc": (
             "/the one/settings/network/dns.txt",
@@ -3469,6 +3444,14 @@ def normalized_build_marker_header(data: bytes) -> bytes:
     )
 
 
+def overlay_files() -> list[Path]:
+    # A local test checkout must produce the same overlay as a source archive.
+    return sorted(
+        path for path in OVERLAY.rglob("*")
+        if path.is_file() and not path.name.endswith("_unittest.cc")
+    )
+
+
 def source_overlay_sha256(
     source: Path,
     expected_edits: dict[str, bytes] | None = None,
@@ -3488,7 +3471,7 @@ def source_overlay_sha256(
             for relative, data in expected_skia_edits.items()
         }
     )
-    for overlay_path in sorted(p for p in OVERLAY.rglob("*") if p.is_file()):
+    for overlay_path in overlay_files():
         relative = overlay_path.relative_to(OVERLAY)
         data = overlay_path.read_bytes()
         if relative == BUILD_MARKER_OVERLAY_PATH:
@@ -3587,11 +3570,21 @@ def validate_dirty_path_allowlist(
 
 def verify_root_checkout_allowlist(source: Path) -> list[str]:
     allowed = set(transformations())
+    # Existing external checkouts can still contain the two old, unreferenced
+    # overlay files. Leave only exact copies alone. Reject any other dirty file.
+    for relative, previous_hash in {
+        "media/gpu/t1os/t1os_video_decoder_unittest.cc":
+            "0e3c3833bcba30281ab6786bc586e5ebc8e0a78da8b1d4cae17a6f2c92007f85",
+        "sandbox/policy/linux/t1os_gpu_seal_policy_unittest.cc":
+            "1a85456bfc042edb572bb423cb4e0b5ae2f17de08759c1657c1ee8a93c4fcf79",
+    }.items():
+        path = source / relative
+        if path.is_file() and not path.is_symlink() and sha256(path.read_bytes()) == previous_hash:
+            allowed.add(relative)
     allowed.add(SKIA_ROOT.as_posix())
     allowed.update(
         path.relative_to(OVERLAY).as_posix()
-        for path in OVERLAY.rglob("*")
-        if path.is_file()
+        for path in overlay_files()
     )
     status = subprocess.check_output(
         [
@@ -3631,6 +3624,12 @@ def apply(source: Path, check: bool) -> None:
     validate_manifest_provenance(
         source, expected_edits, expected_skia_edits
     )
+    # The previous overlay changed this file solely to register its test.
+    # Only upgrade the exact known edit, never overwrite unrelated changes.
+    sandbox_gn = source / "sandbox/policy/BUILD.gn"
+    if not check and sandbox_gn.is_file() and not sandbox_gn.is_symlink():
+        if sha256(sandbox_gn.read_bytes()) == "6060bd11db494101ae7b0fc36ab815157a24db9e5462fb2ffcdaf3b4b3ec7772":
+            sandbox_gn.write_bytes(git_blob(source, "sandbox/policy/BUILD.gn"))
     upstream_edits = {
         relative: git_blob(source, relative) for relative in expected_edits
     }
@@ -3651,7 +3650,7 @@ def apply(source: Path, check: bool) -> None:
         )
     )
 
-    for overlay_path in sorted(p for p in OVERLAY.rglob("*") if p.is_file()):
+    for overlay_path in overlay_files():
         relative = overlay_path.relative_to(OVERLAY)
         destination = source / relative
         if check:

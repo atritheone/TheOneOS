@@ -42,7 +42,7 @@ internal static class Setup {
     static readonly string[] Payload = {
         "lintel.tar", "lintel.exe", "profile.json", "OneOS.png", "refresh.py",
         "FiraCode-Regular.ttf", "FiraCode-Bold.ttf", "FiraCode-SemiBold.ttf",
-        "FiraCode-OFL.txt", "client.py", "README.md", "NOTICES.md", "LICENCE.md"
+        "client.py", "README.md"
     };
 
     [DllImport("kernel32.dll", CharSet=CharSet.Unicode, SetLastError=true)]
@@ -269,11 +269,8 @@ internal static class Setup {
             throw new InvalidOperationException("Failed to start Brick in the Lintel distribution.");
         InstallFonts();
         Copy("Tab.png", Icon);
-        Copy("FiraCode-OFL.txt", Path.Combine(App, "FiraCode-OFL.txt"));
         Copy("client.py", Path.Combine(App, "client.py"));
         Copy("README.md", Path.Combine(App, "README.md"));
-        Copy("NOTICES.md", Path.Combine(App, "NOTICES.md"));
-        Copy("LICENCE.md", Path.Combine(App, "LICENCE.md"));
         Copy("lintel.exe", Exe);
         if (!Same(command, Exe)) {
             if (!File.Exists(command) || !Same(Hash(command), Hash(Exe)))

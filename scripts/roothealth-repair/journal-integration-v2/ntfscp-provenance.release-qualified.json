@@ -1,6 +1,6 @@
 {
   "format": "roothealth-ntfscp-provenance",
-  "format_version": 2,
+  "format_version": 3,
   "state": "release-qualified",
   "tool": "ntfscp",
   "upstream": {
@@ -13,11 +13,6 @@
     "bytes": 348816
   },
   "artifacts": {
-    "archive": {
-      "path": "ntfsprogs-plus-d4f481df6926557f7b18b471a43313652dec6f7e.tar.gz",
-      "sha256": "13dc944f477997ae4ecd89e3d0fdaa34b74ebbc1f7beb675657624ed6289eff5",
-      "bytes": 662044
-    },
     "source_manifest": {
       "path": "ntfscp-source-sha256.tsv",
       "sha256": "47079a351fd490ed9ce0f20bc4739e5e3bf0965ecc52b4a83133a62fdcca2262",
@@ -32,18 +27,13 @@
     },
     "runtime_manifest": {
       "path": "ntfscp-runtime.json",
-      "sha256": "f45da4d439a0e27ba0c12ce0d27fae92d30212d70f839eb80405f64be1554307",
-      "bytes": 906
+      "sha256": "66adeb0ad4449735b604162fba684e5eb05e58ea6e2972e6827a558435f97af1",
+      "bytes": 1157
     },
     "build_recipe": {
       "path": "build-ntfscp-repro.sh",
-      "sha256": "9240e739f8a5722cfe0b2ecd0b5a10c8bedf1bc5bc05931b2d811067a1a05f3c",
-      "bytes": 3338
-    },
-    "qualification": {
-      "path": "ntfscp-qualification.json",
-      "sha256": "3bfffb7bdefe7917da77d56d10565496567c6bc1caa20919fb3d40483903d2ce",
-      "bytes": 1827
+      "sha256": "e96f0aa0b305e9581860424de83ff7778964dd7d100e29db259b0b0dd16ceb75",
+      "bytes": 3736
     }
   }
 }

@@ -10,7 +10,9 @@
 !/development/GODDESS/
 !/development/GODDESS/training/
 !/development/GODDESS/training/*.py
-!/development/GODDESS/training/*.jsonl
+!/development/GODDESS/training/seed.jsonl
+!/development/GODDESS/training/grounded.jsonl
+!/development/GODDESS/training/goddess-v1-train.jsonl
 !/development/GODDESS/training/requirements.lock.txt
 !/development/GODDESS/training/Ask GODDESS.cmd
 !/development/GODDESS/Gemma 4 E4B/
@@ -20,9 +22,12 @@
 /command_centre.exe
 /t1os_usb_flasher.exe
 /t1os_usb_updater.exe
+/software/lintel/LintelSetup.exe.sha256
+/software/lintel/LintelSetup.json
 /flash/*
 !/flash/T1OS Logo - Black Transparent.png
 !/flash/T1OS Logo - White Transparent.png
+!/flash/T1OS Logo.ico
 
 # Generated and downloaded runtime payloads
 /source/software/
@@ -40,10 +45,9 @@
 /source/settings/network/cacerts.pem
 /source/drivers/tools/
 /source/build software/python/python-command
-/scripts/roothealth-repair/journal-integration-v2/ntfscp
-/scripts/roothealth-repair/.journal-integration-v2-work/
 
 # Local IDE, assistant, and machine state
+/.gclient
 /.idea/
 /.junie/
 /.codex/
@@ -71,9 +75,6 @@ desktop.ini
 
 # Compiled and packaged dependencies
 *.exe
-# The per-user Lintel installer is a downloadable part of the repository.
-!/software/lintel/LintelSetup.exe
-!/flash/T1OS Logo.ico
 *.so
 *.a
 *.o
@@ -104,25 +105,96 @@ desktop.ini
 *credentials*.json
 !*credentials.example.json
 
-# Local verification suites and fixtures
-/scripts/tests/
-/scripts/fixtures/
-/scripts/test.ps1
-/scripts/test *.ps1
+# Only the root README belongs in Git. Keep distribution notices local too.
+doc/
+docs/
+documentation/
+*.md
+*.mdx
+*.rst
+!/README.md
+LICENCE
+LICENCE.*
+LICENSE
+LICENSE.*
+COPYING
+COPYING.*
+AUTHORS
+CREDITS
+NOTICE
+NOTICE.*
+NOTICES
+NOTICES.*
+*-OFL.txt
+/The One OS.txt
+/scripts/deployment/mount and unmount wsl.txt
+/scripts/tools/clean build.txt
+/source/entry/*.txt
+
+# Upstream manuals, release notes and unused repository metadata.
+/development/roothealth/engine/.github/
+/development/roothealth/engine/owner
+/development/roothealth/engine/ChangeLog
+/development/roothealth/engine/INSTALL
+/development/roothealth/engine/NEWS
+/development/roothealth/engine/manpages/
+/development/roothealth/engine/create-release-cut.sh
+
+# Local test suites, fixtures, coverage and reports.
+test/
+tests/
+__tests__/
+fixtures/
+test-results/
+test_results/
+test results/
+testresults/
+TestResults/
+test-reports/
+test-output/
+*.test-results.*
+test-results.*
+test_results.*
+testresults.*
+junit*.xml
+playwright-report/
+coverage/
+htmlcov/
+.coverage
+.coverage.*
+coverage.xml
+*.trx
+*.test.*
+*.spec.*
+test.*
+test_*
+test-*
+test *
+*_test.*
+*-test.*
+*_unittest.*
+*_selftest.*
+/scripts/incremental test.ps1
+/scripts/incremental tests.json
 /scripts/roothealth journal fixtures.py
 /scripts/vm/prepare vm test vbox.ps1
 /scripts/vm/run monitored vm test.ps1
-/scripts/roothealth-repair/check-*.py
-/scripts/roothealth-repair/test*.sh
-/scripts/roothealth-repair/**/*selftest.c
-/scripts/roothealth-repair/**/*fixture*.py
-/scripts/roothealth-repair/**/test-*.ps1
-/scripts/roothealth-repair/**/verify.ps1
-/scripts/roothealth-repair/orchestration-v0.3.0/verify.py
-/scripts/roothealth-repair/system-index-authority/verify.sh
-/development/roothealth/engine/tests/
-/development/roothealth/engine/create-release-cut.sh
-/development/GODDESS/training/goddess-v1-eval.jsonl
-/resource/tests/
-/source/native/video/tests/
-/source/python/tests/
+/scripts/audits/certify video hardware.ps1
+/source/python/provenance/legacy-evidence.json
+
+# Brick verification, experiments and reports. Lintel uses these two modules.
+/scripts/brick/*
+!/scripts/brick/catalogue.py
+!/scripts/brick/client.py
+
+# RootHealth qualification work stays local. Keep the USB image validator,
+# reproducible build recipe and the manifests that pin its ntfscp inputs.
+/scripts/roothealth-repair/*
+!/scripts/roothealth-repair/validate-report.py
+!/scripts/roothealth-repair/journal-integration-v2/
+/scripts/roothealth-repair/journal-integration-v2/*
+!/scripts/roothealth-repair/journal-integration-v2/build-ntfscp-repro.sh
+!/scripts/roothealth-repair/journal-integration-v2/ntfscp-provenance.release-qualified.json
+!/scripts/roothealth-repair/journal-integration-v2/ntfscp-source-sha256.tsv
+!/scripts/roothealth-repair/journal-integration-v2/ntfscp-linked-objects.tsv
+!/scripts/roothealth-repair/journal-integration-v2/ntfscp-runtime.json

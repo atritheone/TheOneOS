@@ -17,11 +17,8 @@ import termios
 import tty
 from pathlib import Path
 
-from brickcore import entry
-from brickcore.approvals import quote
-from brickcore.context import Fault, result
-from brickcore.journal import Change
-from brickcore.language import tokens
+from brick import brick
+from brick.brick import Change, Fault, quote, result, tokens
 from host import history
 from operations import invocation
 from screen import (
@@ -203,7 +200,7 @@ class Console:
                 self.redraw()
 
     def view(self, ctx, name):
-        # The same One OS Pillow build as Viewer. A VT cell holds two pixels
+        # The same Pillow build as Viewer on The One OS. A VT cell holds two pixels
         # using the foreground and background of an upper half block.
         from PIL import Image, ImageOps
 
@@ -546,7 +543,7 @@ class Console:
         reply = self.engine.run(text)
         if self.host.exit:
             return 0
-        reply = entry.human_reply(self.engine, reply)
+        reply = brick.human_reply(self.engine, reply)
         # Plain foreground programs keep their two byte streams and exit
         # code when a Windows process calls Lintel. JSON always uses receipts.
         steps = reply["steps"]
@@ -583,7 +580,7 @@ class Console:
                 )
         else:
             columns = shutil.get_terminal_size((110, 24)).columns - 1 if self.terminal else 110
-            entry.render(self.host, reply, context=self.ctx, columns=columns)
+            brick.render(self.host, reply, context=self.ctx, columns=columns)
 
     def interact(self):
         if not self.screen:

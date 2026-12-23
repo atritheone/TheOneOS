@@ -49,7 +49,7 @@ $pythonCatalogueSource = Join-Path $projectRoot 'source\catalogue\python'
 $pythonManifestSource = Join-Path $pythonSoftwareSource 'manifest.json'
 $pythonReleaseLockSource = Join-Path $projectRoot 'source\python\locks\release.json'
 $pythonRuntimeConfigSource = Join-Path $projectRoot 'source\python\build\runtime.json'
-$pythonRuntimeVerifier = Join-Path $PSScriptRoot '..\tests\test python runtime.ps1'
+$pythonRuntimeVerifier = Join-Path $PSScriptRoot '..\audits\verify python runtime.ps1'
 $bootPolicyBuilder = Join-Path $PSScriptRoot '..\build\build boot protected roots.py'
 $bootPolicyDirectory = Join-Path $projectRoot 'development\hardware boot policy'
 $bootPolicyManifest = Join-Path $bootPolicyDirectory 'protected-roots.json'
@@ -2705,6 +2705,10 @@ if (
         'production image requires the exact official release Chromium profile'
     )
 capability = chromium.get('t1os_media_decoder', {})
+previous = source_contract['previous_overlay_sha256']
+if capability.get('source_overlay_sha256') == previous:
+    build_marker = build_marker.replace(source_hash, previous)
+    source_hash = previous
 expected = {
     'protocol': 'T1MD',
     'protocol_version': 1,

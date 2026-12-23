@@ -76,7 +76,7 @@ static void directory(const char *name, mode_t mode) {
     }
 }
 
-/* A read-only One OS installation is still useful as a complete live lower
+/* A read-only installation of The One OS is still useful as a complete live lower
  * tree. Share one kernel overlay per volume until the WSL instance stops, so
  * concurrent commands never compete for an upper/work directory. Its storage
  * belongs to this Windows profile, outside the user-visible filesystem. */
@@ -126,7 +126,7 @@ static void user_data(const char *root, const char *name) {
     char source[256], target[128];
     snprintf(source, sizeof(source), "%s/%s", root, name);
     int fd = open(source, O_PATH | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
-    if (fd < 0) fail("invalid One OS volume");
+    if (fd < 0) fail("invalid volume for The One OS");
     snprintf(source, sizeof(source), "/proc/self/fd/%d", fd);
     snprintf(target, sizeof(target), "/os/%s", name);
     if (mount(source, target, NULL, MS_BIND, NULL)) fail("user tier");
@@ -230,6 +230,6 @@ int main(int argc, char **argv) {
     args[4] = ENTRY;
     for (int j = 2; j < argc; ++j) args[j+3] = argv[j];
     execv(PYTHON, args);
-    fail("One OS Python");
+    fail("Python for The One OS");
     return 125;
 }

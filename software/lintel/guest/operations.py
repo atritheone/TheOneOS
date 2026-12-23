@@ -14,16 +14,17 @@ from pathlib import Path
 
 BUILD = Path("/the one/build")
 sys.path.insert(0, str(BUILD))
-from brickcore.broker import (
+from brick.brick import (
     ENVIRONMENT,
     MAX_INPUT,
     MAX_JOBS,
     MAX_LIVE,
     MAX_LOG,
     RETENTION,
+    Fault,
+    ident,
+    persist,
 )
-from brickcore.context import Fault, ident
-from brickcore.journal import persist
 
 PROC = Path("/the one/drivers/processes")
 KEY = re.compile(r"J[0-9a-f]{16}")

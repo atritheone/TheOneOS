@@ -221,15 +221,16 @@ MEDIADECODEPROTOCOLHEADERSHA256 = (
     "11a319c26e499415cf39a3b6b5c59c3801b2e91859500472b92c6be1fcaceba0"
 )
 MEDIADECODESOURCEOVERLAYSHA256 = (
-    "102cea1fe8eb1358493eb2889579ece701ead0edf917d5edcc276a2d23fc0705"
+    "b2a8e847dd6b0e9a37e038daa5cce2b1fb0f2288cda57680ac0837fff8dfe248"
 )
+MEDIADECODEPREVIOUSOVERLAY = "102cea1fe8eb1358493eb2889579ece701ead0edf917d5edcc276a2d23fc0705"
 MEDIADECODEBUILDMARKER = (
     "T1OS_MEDIA_DECODER=T1MD/1;brokered_socket=1;pool=8;"
     "chromium=24b04c927b23c39cf9c5227cc8dc6f64a744c8e9;"
     "protocol_sha256="
     "11a319c26e499415cf39a3b6b5c59c3801b2e91859500472b92c6be1fcaceba0;"
     "source_sha256="
-    "102cea1fe8eb1358493eb2889579ece701ead0edf917d5edcc276a2d23fc0705"
+    "b2a8e847dd6b0e9a37e038daa5cce2b1fb0f2288cda57680ac0837fff8dfe248"
 )
 MEDIADECODESOCKETSWITCH = "--t1os-video-decode-socket="
 # The 2026-07-30 development route that forced nvidia-vaapi-driver through a
@@ -3663,10 +3664,13 @@ def t1osmediadecoderconfiguration(graphicsdriver):
             != MEDIADECODECHROMIUMREVISION
             or capability.get("protocol_header_sha256")
             != MEDIADECODEPROTOCOLHEADERSHA256
-            or capability.get("source_overlay_sha256")
-            != MEDIADECODESOURCEOVERLAYSHA256
-            or capability.get("build_marker")
-            != MEDIADECODEBUILDMARKER
+            or (capability.get("source_overlay_sha256"), capability.get("build_marker"))
+            not in (
+                (MEDIADECODESOURCEOVERLAYSHA256, MEDIADECODEBUILDMARKER),
+                (MEDIADECODEPREVIOUSOVERLAY, MEDIADECODEBUILDMARKER.replace(
+                    MEDIADECODESOURCEOVERLAYSHA256, MEDIADECODEPREVIOUSOVERLAY
+                )),
+            )
         ):
             raise ValueError("runtime capability marker does not match")
     except Exception as error:
@@ -6981,7 +6985,7 @@ def diagnostic():
         and MEDIADECODECHROMIUMREVISION
         == "24b04c927b23c39cf9c5227cc8dc6f64a744c8e9"
         and MEDIADECODESOURCEOVERLAYSHA256
-        == "102cea1fe8eb1358493eb2889579ece701ead0edf917d5edcc276a2d23fc0705"
+        == "b2a8e847dd6b0e9a37e038daa5cce2b1fb0f2288cda57680ac0837fff8dfe248"
         and MEDIADECODEBUILDMARKER.endswith(
             "source_sha256=" + MEDIADECODESOURCEOVERLAYSHA256
         )

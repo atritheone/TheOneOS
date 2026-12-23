@@ -1,5 +1,6 @@
 """Update only Lintel-owned system files. Run outside the guest chroot by LintelSetup."""
 
+import errno
 import hashlib
 import json
 import os
@@ -51,6 +52,21 @@ def retire_unused(current, release, folder):
             if hashlib.file_digest(source, "sha256").hexdigest() != current["files"][name]:
                 continue
         os.replace(live, folder / ("retired-" + hashlib.sha256(name.encode()).hexdigest()))
+
+    # Releases before the single-file shell installed a private package.
+    # Never remove additions, modified files, links or other build folders.
+    retired = destination("os/the one/build/brickcore")
+    if (
+        any(name.startswith("os/the one/build/brickcore/") for name in current["files"])
+        and retired.resolve(strict=False) == retired
+        and retired.is_dir()
+        and retired.stat().st_uid == 0
+    ):
+        try:
+            retired.rmdir()
+        except OSError as error:
+            if error.errno not in (errno.ENOTEMPTY, errno.EEXIST):
+                raise
 
 
 def refresh(distro, digest):

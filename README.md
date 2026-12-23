@@ -21,8 +21,6 @@
   <a href="#design">Design</a>
   ·
   <a href="#components">Components</a>
-  ·
-  <a href="LICENCE.md">MIT license</a>
 </p>
 
 **The One OS** (T1OS) is an experimental operating system built almost entirely in Python on top of a 64-bit Linux kernel.
@@ -31,7 +29,9 @@ The One OS is designed as a self-contained operating system rather than a conven
 
 ## Brick on Windows
 
-[**Download Lintel for Windows x64**](https://github.com/atritheone/TheOneOS/raw/refs/heads/main/software/lintel/LintelSetup.exe) · [Installation guide](software/lintel/README.md) · [SHA-256](software/lintel/LintelSetup.exe.sha256)
+[**Download Lintel for Windows x64**](https://github.com/atritheone/TheOneOS/raw/315a9c8b561aa3955a5b50731b34124bdf1e2906/software/lintel/LintelSetup.exe) · [SHA-256](https://github.com/atritheone/TheOneOS/blob/315a9c8b561aa3955a5b50731b34124bdf1e2906/software/lintel/LintelSetup.exe.sha256)
+
+This installer comes from revision `315a9c8` and may differ from the current source.
 
 With WSL 2 enabled, run `LintelSetup.exe` as your Windows user. Reopen Windows Terminal and select **The One OS**, or type `lintel` in a new console. The unsigned installer includes Brick, its runtime, the Terminal profile and Fira Code. It works without a One OS VM, VirtualBox, Ubuntu or a USB drive. Run `lintel --local --status` to check the standalone installation.
 
@@ -52,7 +52,7 @@ The One OS follows several core principles:
 
 Some of the core The One OS components include:
 
-- **[brick](docs/brick/README.md)** — the plain-English command shell. Type `help read` to get started with typed pipelines, previews and recoverable changes.
+- **[brick](source/build%20software/brick/brick.py)** — the plain-English command shell. Type `help read` to get started with typed pipelines, previews and recoverable changes.
 - **graphics** — the operating system's graphics and rendering API.
 - **windowserver** — manages graphical windows, input, focus, and display composition.
 - **operations** — manages running operations and system activity.
@@ -70,14 +70,14 @@ The Linux kernel provides the low-level foundation, while The One OS defines the
 
 The One OS is under active development. Interfaces, APIs, filesystem structures, and internal components may change as the operating system develops.
 
-## Local verification
+## Building from source
 
-The [Brick verification guide](scripts/brick/README.md) covers the included shell
-checks and the comparisons with PowerShell and Bash. The general OS development
-test suites and fixtures are kept outside Git. In a workspace with
-the local suites installed, test, validation, and audit scripts use content-addressed
-incremental execution. See
-[scripts/INCREMENTAL TESTING.md](scripts/INCREMENTAL%20TESTING.md).
+The repository includes OS source, build tools, configuration and application assets. Builds use Windows, PowerShell 7 and Ubuntu on WSL. A complete USB image also requires the platform toolchains, generated runtimes, firmware and a prepared storage image.
+
+- **Lintel** — Run `./software/lintel/build.ps1` with the Visual C++ x64 build tools installed. A fresh checkout downloads a pinned installer, verifies its SHA-256 and extracts the runtime and fonts. Use `-FromWorkspace` to supply those dependencies locally.
+- **RootHealth** — Run `& './scripts/build/build roothealth.ps1'` to compile the engine and package its source. The build uses Ubuntu's system copy of the GPL.
+- **Chromium** — The build verifies the production overlay against pinned Chromium and Skia sources. Local unit tests do not affect the build marker.
+- **Hardware USB** — Run `& './scripts/build/build hardware usb.ps1' -PlanOnly` to inspect the workflow. The build prepares the pinned NTFS utility and validates the Python payload, hardware compatibility, image and bundle. Add `-WithTests` for the separate local development suites.
 
 ## Goal
 

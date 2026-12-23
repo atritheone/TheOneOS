@@ -1,4 +1,4 @@
-"""One OS service bindings for the Lintel distribution.
+"""The One OS service bindings for the Lintel distribution.
 
 The engine retains its parser, preflight, journal, capabilities and receipts.
 Never call an offline USB's code or change Windows settings on its behalf.
@@ -16,12 +16,11 @@ import time
 from pathlib import Path
 
 import modules
-from brickcore import changes, jobs, native, system
-from brickcore.context import Fault, ident, inside, result
-from brickcore.journal import persist
+from brick import brick
+from brick.brick import Fault, ident, inside, persist, result
 from operations import PROC, Operations, invocation
 from services import STARTUP, Services
-from volumes import DATA, prepare_user_tiers
+from volumes import DATA, checked_stat, prepare_user_tiers
 
 MODULES = Path("/the one/drivers/state/module")
 LEGACY = {
@@ -87,14 +86,14 @@ class Host:
             return "This requires a configured remote repository provider."
         if spec.name in ("restart", "shut down"):
             return "To stop only Lintel, run lintel --shutdown from Windows."
-        return f"“{spec.name}” requires a running One OS desktop or system service outside Lintel."
+        return f"“{spec.name}” requires a desktop or system service running on The One OS outside Lintel."
 
     def provide(self, ctx, step, a, incoming):
         name = step.name
         if name == "read service log":
             return self.services.read(a)
         if name in ("list drives", "drive details"):
-            rows = list(native.read_drives(ctx, a))
+            rows = list(brick.read_drives(ctx, a))
             for row in rows:
                 letter = self.DRIVES[row["number"]]["letter"]
                 row["windows"] = letter + ":" if letter else None
@@ -174,7 +173,15 @@ class Host:
         return entry.is_dir() and os.access(entry, os.W_OK | os.X_OK)
 
     def check(self, path):
-        return not Path(path).is_symlink() and Path(path).resolve(strict=False) == Path(path)
+        target = Path(path)
+        if not target.is_absolute() or ".." in target.parts:
+            return False
+        try:
+            return not stat.S_ISLNK(checked_stat(target).st_mode)
+        except FileNotFoundError:
+            return True
+        except (Fault, OSError):
+            return False
 
     def exset(self, text):
         if not self.console or not self.console.terminal:
@@ -393,7 +400,7 @@ class Host:
                 self.console.history.clear()
             return result(code="cleared")
         if name == "time":
-            return system.perform(ctx, "show time", {}, ())
+            return brick.perform_system(ctx, "show time", {}, ())
         if name in ("set terminal name", "set timezone"):
             if not key or len(key) > 128 or not key.isprintable():
                 raise Fault("invalid_arguments")
@@ -406,7 +413,7 @@ class Host:
             if not key or "/" in key or ":" in key:
                 raise Fault("invalid_arguments")
             started = time.monotonic()
-            _, data = system.fetch(ctx, "https://" + key, 6, connect_only=True, helpers=self)
+            _, data = brick.fetch(ctx, "https://" + key, 6, connect_only=True, helpers=self)
             return result(
                 [dict(**data, elapsed_ms=round((time.monotonic() - started) * 1000, 2))], "connected"
             )
@@ -438,14 +445,14 @@ class Host:
             return result([{"test": key, "directives": len(ctx.language.specs), "examples": 3}], "passed")
         if name == "kill":
             self.restore_jobs(ctx)
-            return jobs.perform(ctx, "stop operation", {"target": key}, ())
+            return brick.perform_jobs(ctx, "stop operation", {"target": key}, ())
         if name == "operation details":
             raise Fault("job_unavailable")
         if name == "restore":
             entries = [row for row in self.rubbishrecords() if row["name"] == key]
             if len(entries) != 1:
                 raise Fault("ambiguous_target" if entries else "not_found")
-            return changes.rubbish(ctx, "restore id", {"target": entries[0]["id"]})
+            return brick.change_rubbish(ctx, "restore id", {"target": entries[0]["id"]})
         if name == "empty":
             folder = self.data / ".rubbish"
             for row in self.rubbishrecords():
@@ -465,7 +472,7 @@ class Host:
             return self.console.view(ctx, key)
         if name == "write" and self.console:
             return self.console.edit(ctx, args[0])
-        raise Fault("provider_unavailable", f"“{name}” requires a One OS desktop service.")
+        raise Fault("provider_unavailable", f"“{name}” requires a desktop service from The One OS.")
 
 
 def history(path):

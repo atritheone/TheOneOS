@@ -29,10 +29,7 @@ def bundled_files():
     return [
         HERE / "windows/profile.json",
         HERE / "windows/refresh.py",
-        HERE / "windows/FiraCode-OFL.txt",
-        HERE / "README.md",
-        HERE / "NOTICES.md",
-        ROOT / "LICENCE.md",
+        ROOT / "README.md",
         ROOT / "scripts/brick/client.py",
     ]
 
@@ -43,7 +40,8 @@ def source_hashes():
         *bundled_files(),
         *HERE.glob("*.py"),
         *HERE.glob("*.ps1"),
-        *HERE.joinpath("windows").glob("*.*"),
+        *(path for path in HERE.joinpath("windows").glob("*.*")
+          if path.suffix in {".cmd", ".cpp", ".cs", ".json", ".manifest", ".ps1", ".py"}),
         HERE / "runtime.json",
         HERE / "guest/boot.c",
         ROOT / "scripts/brick/catalogue.py",
@@ -110,7 +108,7 @@ def inspect(directory, building):
         with tarfile.open(temp / "expected.tar", "w", format=tarfile.PAX_FORMAT) as image:
             Image(image).install(temp / "boot", "Lintel", extracted)
         if sha256(temp / "expected.tar") != sha256(extracted / "lintel.tar"):
-            raise ValueError("Bundled One OS image differs from the checked-out sources")
+            raise ValueError("Bundled image of The One OS differs from the checked-out sources")
         return {"launcher": sha256(extracted / "lintel.exe"), "image": sha256(extracted / "lintel.tar")}
 
 

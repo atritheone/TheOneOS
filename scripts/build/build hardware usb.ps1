@@ -4,6 +4,8 @@ param(
 
     [switch]$SkipQemu,
 
+    [switch]$WithTests,
+
     [switch]$ArtifactsOnly,
 
     [ValidatePattern('^[0-9A-Fa-f]{8}$')]
@@ -18,7 +20,7 @@ $ErrorActionPreference = 'Stop'
 $projectRoot = (Resolve-Path -LiteralPath (Join-Path $PSScriptRoot '..\..')).Path
 $scriptsRoot = Split-Path -Path $PSScriptRoot -Parent
 . (Join-Path $PSScriptRoot '..\common.ps1')
-$ntfscpPath = Join-Path $projectRoot 'scripts\roothealth-repair\journal-integration-v2\ntfscp'
+$ntfscpPath = Join-Path $projectRoot 'environment\hardware\tools\ntfscp'
 $ntfscpProvenancePath = Join-Path $projectRoot 'scripts\roothealth-repair\journal-integration-v2\ntfscp-provenance.release-qualified.json'
 $kernelArguments = @()
 if (-not [string]::IsNullOrWhiteSpace($ModuleSigningKeyPath)) {
@@ -32,6 +34,11 @@ if (-not [string]::IsNullOrWhiteSpace($ModuleSigningCertificatePath)) {
 }
 
 $steps = @(
+    [pscustomobject]@{
+        Name = 'prepare and verify the pinned ntfscp tool'
+        Script = 'build\build ntfscp.ps1'
+        Arguments = @()
+    },
     [pscustomobject]@{
         Name = 'stage complete pinned hardware firmware'
         Script = 'build\stage hardware firmware.ps1'
@@ -170,6 +177,7 @@ $steps = @(
 
 if ($ArtifactsOnly) {
     $artifactStepScripts = @(
+        'build\build ntfscp.ps1',
         'build\prepare prod build.ps1',
         'create hardware usb image.ps1',
         'validate hardware usb image.ps1',
@@ -188,6 +196,10 @@ if ($ArtifactsOnly) {
         '-Force'
     )
 }
+elseif (-not $WithTests) {
+    # Keep the tracked hardware, filesystem, image and bundle validators.
+    $steps = @($steps | Where-Object { !$_.Script.StartsWith('tests\') })
+}
 elseif (-not $SkipQemu) {
     $steps += [pscustomobject]@{
         Name = 'boot-test the USB image with QEMU and OVMF'
@@ -202,7 +214,7 @@ foreach ($step in $steps) {
         throw "Required hardware workflow script not found: $scriptPath"
     }
 }
-foreach ($releaseTool in @($ntfscpPath, $ntfscpProvenancePath)) {
+foreach ($releaseTool in @($ntfscpProvenancePath, (Join-Path $scriptsRoot 'roothealth-repair\journal-integration-v2\build-ntfscp-repro.sh'))) {
     if (-not (Test-Path -LiteralPath $releaseTool -PathType Leaf)) {
         throw "Required release-qualified roothealth tool input not found: $releaseTool"
     }
@@ -240,7 +252,7 @@ for ($index = 0; $index -lt $steps.Count; $index++) {
 
 $imagePath = Join-Path $projectRoot 'environment\hardware\t1os-hardware-usb.img'
 $manifestPath = "$imagePath.json"
-$version = (Get-Content -LiteralPath (Join-Path $projectRoot 'current_version.txt') -Raw).Trim()
+$version = Get-T1OSCurrentVersion -ProjectRoot $projectRoot
 $bundlePath = Join-Path $projectRoot "environment\hardware\The One OS $version.t1os"
 if ($ArtifactsOnly) {
     Write-Host 'T1OS USB raw-image and bundle rebuild completed successfully.'

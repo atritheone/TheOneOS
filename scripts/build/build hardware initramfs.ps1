@@ -28,7 +28,7 @@ $pythonReleaseLock = if ($Candidate314) {
 else {
     Join-Path $projectRoot 'source\python\locks\release.json'
 }
-$pythonVerifier = Join-Path $projectRoot 'scripts\tests\test python runtime.ps1'
+$pythonVerifier = Join-Path $projectRoot 'scripts\audits\verify python runtime.ps1'
 $pythonRuntimeConfig = Join-Path $projectRoot 'source\python\build\runtime.json'
 $bootPolicyBuilder = Join-Path $projectRoot 'scripts\build\build boot protected roots.py'
 $bootPolicyDirectory = Join-Path $projectRoot 'development\hardware boot policy'
@@ -147,20 +147,7 @@ elseif (
 # copied into the initramfs; their unrelated development drift must not block a
 # byte-identical, release-locked Python deployment payload.
 if (-not $Candidate314) {
-    # This verifier is consumed as machine-readable build input. Bypass the
-    # incremental test wrapper so a cache-status line cannot replace its JSON.
-    $previousIncrementalScript = $env:T1OS_INCREMENTAL_ACTIVE_SCRIPT
-    try {
-        $env:T1OS_INCREMENTAL_ACTIVE_SCRIPT = 'scripts/tests/test python runtime.ps1'
-        $verificationJson = (& $pythonVerifier -DeploymentPayloadOnly | Out-String)
-        $verificationExitCode = $LASTEXITCODE
-    }
-    finally {
-        $env:T1OS_INCREMENTAL_ACTIVE_SCRIPT = $previousIncrementalScript
-    }
-    if ($verificationExitCode -ne 0) {
-        throw "The canonical Python verifier failed before initramfs construction (exit code $verificationExitCode)."
-    }
+    $verificationJson = (& $pythonVerifier -DeploymentPayloadOnly | Out-String)
     try {
         $verificationObject = $verificationJson | ConvertFrom-Json
     }

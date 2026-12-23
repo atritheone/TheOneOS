@@ -13,9 +13,8 @@ if (Test-Path -LiteralPath $incrementalTestBootstrap -PathType Leaf) {
 }
 $ErrorActionPreference = 'Stop'
 $projectRoot = Split-Path -Path $PSScriptRoot -Parent
-$version = (Get-Content -LiteralPath (
-    Join-Path $projectRoot 'current_version.txt'
-) -Raw).Trim()
+. (Join-Path $PSScriptRoot 'common.ps1')
+$version = Get-T1OSCurrentVersion -ProjectRoot $projectRoot
 $pythonManifest = Get-Content -LiteralPath (
     Join-Path $projectRoot 'source\software\python\manifest.json'
 ) -Raw | ConvertFrom-Json

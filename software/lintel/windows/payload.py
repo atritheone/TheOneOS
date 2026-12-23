@@ -16,14 +16,11 @@ def main(target, fonts):
         target / "lintel.tar",
         HERE / "profile.json",
         HERE / "refresh.py",
-        HERE / "FiraCode-OFL.txt",
         fonts / "FiraCode-Regular.ttf",
         fonts / "FiraCode-Bold.ttf",
         fonts / "FiraCode-SemiBold.ttf",
         ROOT / "scripts/brick/client.py",
-        HERE.parent / "README.md",
-        HERE.parent / "NOTICES.md",
-        ROOT / "LICENCE.md",
+        ROOT / "README.md",
     ]
     assets = {f.name: f for f in files}
     assets["OneOS.png"] = ROOT / "flash/T1OS Logo - White Transparent.png"

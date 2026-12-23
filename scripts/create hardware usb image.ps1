@@ -38,13 +38,9 @@ $ErrorActionPreference = 'Stop'
 $projectRoot = Split-Path -Path $PSScriptRoot -Parent
 . (Join-Path $PSScriptRoot 'common.ps1')
 
-$currentVersionPath = Join-Path $projectRoot 'current_version.txt'
-if (-not (Test-Path -LiteralPath $currentVersionPath -PathType Leaf)) {
-    throw "Current T1OS version file not found: $currentVersionPath"
-}
-$currentVersion = (Get-Content -LiteralPath $currentVersionPath -Raw).Trim()
+$currentVersion = Get-T1OSCurrentVersion -ProjectRoot $projectRoot
 if ($currentVersion -notmatch '^\d+(?:\.\d+)?$') {
-    throw "current_version.txt must contain one non-negative decimal version: $currentVersion"
+    throw "The T1OS release version must contain one non-negative decimal version: $currentVersion"
 }
 $rootVolumeLabel = "T1OS $currentVersion"
 if ($rootVolumeLabel.Length -gt 32) {

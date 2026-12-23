@@ -64,7 +64,7 @@ inline constexpr char kT1OSMediaDecoderBuildMarker[] =
     "protocol_sha256="
     "11a319c26e499415cf39a3b6b5c59c3801b2e91859500472b92c6be1fcaceba0;"
     "source_sha256="
-    "102cea1fe8eb1358493eb2889579ece701ead0edf917d5edcc276a2d23fc0705";
+    "b2a8e847dd6b0e9a37e038daa5cce2b1fb0f2288cda57680ac0837fff8dfe248";
 
 }  // namespace media
 

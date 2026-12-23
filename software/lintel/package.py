@@ -1,4 +1,4 @@
-"""Build the Lintel WSL image using the locked One OS runtime in this checkout."""
+"""Build the Lintel WSL image using the locked runtime for The One OS in this checkout."""
 
 import argparse
 import hashlib
@@ -26,7 +26,6 @@ def package_sources():
     build = SOURCE / "build software"
     paths = [
         build / "brick/brick.py",
-        *sorted((build / "brickcore").glob("*.py")),
         build / "python/python.py",
         build / "python/tools.json",
     ]

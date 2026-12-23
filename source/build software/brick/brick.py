@@ -11,7 +11,8 @@ brick is the shell of The One OS.
 import os
 import io
 import sys
-sys.dont_write_bytecode = True
+if __name__ == '__main__':
+    sys.dont_write_bytecode = True
 import time
 BRICKIMPORTSTART = time.perf_counter()
 import math
@@ -49,6 +50,8 @@ if not os.path.isfile(os.path.join(SOURCEBUILD, 'brick', 'brick.py')):
     SOURCEBUILD = '/the one/build'
 
 def _prefer_source_build():
+    if __name__ != '__main__':
+        return
     while SOURCEBUILD in sys.path:
         sys.path.remove(SOURCEBUILD)
     sys.path.insert(0, SOURCEBUILD)
@@ -56,39 +59,59 @@ def _prefer_source_build():
 
 _prefer_source_build()
 
-BRICKHEADLESSSTART = __name__ == '__main__' and (
+BRICKHEADLESSSTART = __name__ != '__main__' or (
     sys.argv[1:2] == ['execute'] or sys.argv[1:] == ['session', '--jsonl'])
 if not BRICKHEADLESSSTART:
     from graphics.graphics import *
     import graphics.graphics as gfx
 _prefer_source_build()
-from rubbish.rubbish import emptyrubbish, restorefromrubbish, storepaths
-import rubbish.rubbish as rubbishapi
+if __name__ == '__main__':
+    from rubbish.rubbish import emptyrubbish, restorefromrubbish, storepaths
+    import rubbish.rubbish as rubbishapi
 _prefer_source_build()
+
+import ast
+import csv
+import errno
+import fnmatch
+import heapq
+import select
+import shutil
+import subprocess
+import tarfile
+import unicodedata
+import zipfile
+import zlib
+from bisect import bisect_left
+from collections import OrderedDict
+from collections.abc import Callable
+from concurrent.futures import ThreadPoolExecutor, wait
+from dataclasses import dataclass, field, replace as replace_step
+from datetime import UTC, datetime as FileDateTime
+from decimal import ROUND_HALF_EVEN, Decimal, DecimalException, Inexact, localcontext
+from functools import cached_property, lru_cache
+from itertools import islice, pairwise
+from pathlib import Path
 
 # One-shot calls load display and system services on demand.
 BRICKSERVICESREADY = False
 
 
 def loadbrickservices():
-    global shutil, timestamp
-    global BRICKSERVICESREADY, arch, ast, importlib, glob, ipaddress, traceback, subprocess, queue, unicodedata
+    global timestamp
+    global BRICKSERVICESREADY, arch, importlib, glob, ipaddress, traceback, queue
     global formatlog, popenisolated, goddesspilot, exset, exget, openkeyboard, getchar, readchars
     global PowerRequestError, addstartupoperation, changestartupoperation, listcatalogueapplications
     global removestartupoperation, requestpower, requestsessionlogout, runoperation, settings_account_get
     global settings_hostname_set, settings_master_update, settings_time_set, startupoperations
     if BRICKSERVICESREADY:
         return
-    import ast
     import importlib.util
     import importlib.machinery
     import glob
     import ipaddress
     import traceback
-    import subprocess
     import queue
-    import unicodedata
-    import shutil
     _prefer_source_build()
     from reign.reign import timestamp
     import architect.architect as arch
@@ -111,7 +134,7 @@ def loadbrickservices():
     BRICKSERVICESREADY = True
 
 
-if not BRICKHEADLESSSTART or sys.argv[1:2] != ['execute']:
+if __name__ == '__main__' and (not BRICKHEADLESSSTART or sys.argv[1:2] != ['execute']):
     loadbrickservices()
 
 BRICKVMTESTSTATUSPATH = '/.ephemeral/brick-vm-test.json'
@@ -281,8 +304,7 @@ def brickengine():
     global BRICKENGINE
     if BRICKENGINE is None:
         _prefer_source_build()
-        from brickcore.entry import create
-        BRICKENGINE = create(sys.modules[__name__], not HEADLESS)
+        BRICKENGINE = create_engine(sys.modules[__name__], not HEADLESS)
     return BRICKENGINE
 
 
@@ -429,7 +451,7 @@ LINKFILEMAXBYTES = 16384
 LINKFILEMAXHOPS = 16
 
 # window
-SEL = selectors.DefaultSelector()
+SEL = selectors.DefaultSelector() if __name__ == '__main__' else None
 WINID = None
 BUF = None
 SOCK = None
@@ -3453,7 +3475,6 @@ def showcandidates(cands):
 def completebrickphrase(left, right):
     # Use the parser's word boundaries for both command names and operands.
     # A quoted connector belongs to the name, including a quoted semicolon.
-    from brickcore.language import tokens
 
     language = brickengine().ctx.language
     words = list(tokens(left, partial=True))
@@ -6386,13 +6407,11 @@ def opsrun(path, args, name, log, user, mode):
 
     if HEADLESS and payload.get('path') == PYTHONRUNNERPATH:
         from pathlib import Path
-        from brickcore.jobs import start
-        from brickcore.context import failure
         try:
             ctx = brickengine().ctx
             ctx.cwd = Path.cwd()
             ctx.begin()
-            job = start(ctx, Path(target), payload['args'][1:], ctx.cwd)
+            job = start_job(ctx, Path(target), payload['args'][1:], ctx.cwd)
             return {'ok': True, 'code': 'launched', 'data': job}
         except Exception as error:
             response = failure(error)
@@ -11548,7 +11567,6 @@ def directiveresult(value=None, directive='', code=None, message=''):
 
 def splitchainpos(line):
     """Use the same unquoted connectors for highlighting and execution."""
-    from brickcore.language import LINKS, tokens
     start = 0
     for word in tokens(line, partial=True):
         if word.key in LINKS:
@@ -11569,7 +11587,6 @@ def headlesscommand(args=None):
     HEADLESS = True
     try:
         started = time.perf_counter()
-        from brickcore.entry import execute
         engine = brickengine()
         setup_ms = round((time.perf_counter() - started) * 1000, 3)
         return execute(engine, command, setup_ms=setup_ms)
@@ -11639,7 +11656,6 @@ class BrickSession:
             self.incoming.put(EOFError())
 
     def dispatch(self, frame):
-        from brickcore.entry import dispatch
         identity = frame.get('id') if isinstance(frame, dict) else None
         if not isinstance(identity, str) or not re.fullmatch(r'[A-Za-z0-9_-]{1,64}', identity):
             code = str(frame) if isinstance(frame, ValueError) else 'invalid_id'
@@ -11658,7 +11674,7 @@ class BrickSession:
                     and isinstance(text, str) and goddessinput(text.strip())) or
                     (op == 'interrupt' and set(frame) == {'v', 'id', 'op'})):
                 return self.assistant(engine, identity, text)
-        running = dispatch(self, engine, frame)
+        running = dispatch_frame(self, engine, frame)
         # The test assistant uses the process tier to invalidate pending proposals.
         if pilot and running:
             try:
@@ -11759,7 +11775,6 @@ def bricksessioncommand():
 
 
 def directivebounds(text):
-    from brickcore.language import Fault, tokens
     try:
         words = list(tokens(text, partial=True))
         spec, count = brickengine().ctx.language.head(words)
@@ -14096,7 +14111,6 @@ def goddessinput(text):
 
 
 def submitbrickline(lines, echo_line, *, before_directive=None):
-    from brickcore.entry import gui
     raw = '\n'.join(lines).strip()
     if submitgoddess(raw, echo_line=echo_line):
         return 'goddess', []
@@ -14274,8 +14288,6 @@ def goddessactionscope(pending):
 
 def goddessproposal(call):
     from pathlib import Path
-    from brickcore.approvals import propose
-    from brickcore.context import Fault
     try:
         name, args = goddesspilot.directive_call(call)
         engine = brickengine()
@@ -14292,8 +14304,6 @@ def goddessproposal(call):
 
 
 def approvebrickproposal(proposal, capture):
-    from brickcore.context import Fault, encode, failure
-    from brickcore.entry import render
     engine = brickengine()
     try:
         reply = proposal.approve(engine)
@@ -17455,15 +17465,13 @@ def singleoperation(args, includecompleted=False):
 def readlog(args):
 
     if HEADLESS and BRICKENGINE is not None and len(args) == 1:
-        from brickcore.jobs import lookup, perform
-        from brickcore.context import Fault
         try:
-            lookup(BRICKENGINE.ctx, args[0])
+            lookup_job(BRICKENGINE.ctx, args[0])
         except Fault:
             pass
         else:
             BRICKENGINE.ctx.begin()
-            outcome = perform(BRICKENGINE.ctx, 'read log', {'target': args[0]}, ())
+            outcome = perform_jobs(BRICKENGINE.ctx, 'read log', {'target': args[0]}, ())
             for row in outcome.items:
                 guiprint(row.get('text', '<binary output>'))
             return {'ok': outcome.status == 'ok', 'code': outcome.code, 'data': outcome.data}
@@ -21039,7 +21047,6 @@ def diagnosticparsing():
         if set(categories) != set(DIRECTIVECATEGORIES):
             raise RuntimeError('directive categories and catalogue differ')
 
-        from brickcore.language import tokens
         language = brickengine().ctx.language
         if language.parse('help read')[0].name != 'help' or 'help read' not in language.complete('help rea'):
             raise RuntimeError('directive help or topic completion failed')
@@ -22697,6 +22704,9555 @@ def main(startupfile=None, initialdirective=None):
         close()
 
 
+# Brick language and execution engine
+# This part is usable without starting desktop services.
+
+
+# Local help content. Tests parse each example via both language front ends.
+
+SAMPLES = {
+    "append text to": "append text to app.log from input",
+    "apply patch": "apply patch fix.diff to project as a preview",
+    "apply plan": "apply plan P7",
+    "calculate": 'calculate "28 + 33 + 5"',
+    "cancel request": "cancel request R9",
+    "show receipt for": "show receipt for append42",
+    "forget receipt for": "forget receipt for append42 permanently",
+    "change tier": "change tier to saved tier project",
+    "check connection to": 'check connection to "https://example.org" up to 5 seconds',
+    "check directive": 'check directive "read app.log from 2 to 3"',
+    "check file": "check file app.log",
+    "check json": "check json config.json",
+    "check path": "check path settings.json for writing",
+    "check recipe": 'check recipe "check sources"',
+    "check syntax": "check syntax project",
+    "check tier": "check tier build",
+    "commit staged changes in": 'commit staged changes in repo with message "Fix empty reads"',
+    "compare": "compare project with reference showing names only",
+    "convert": "convert notes.txt to utf8 with windows line endings",
+    "copy": "copy app.log to archive/next.log as a preview",
+    "count": 'read events.jsonl as records then where level is "error" then count',
+    "create": "create test.txt",
+    "create branch": 'create branch "fix-read" in repo',
+    "create tier": "create tier work/inbox/ready with parents",
+    "delete": "delete *.tmp as a preview",
+    "discard plan": "discard plan P7",
+    "download": 'download "https://example.org/release.zip" to release.zip',
+    "explain": 'explain "copy *.log to archive"',
+    "explain access to": "explain access to project for writing",
+    "fetch updates for": "fetch updates for repo",
+    "find definition": 'find definition "syntaxpaths" in project',
+    "find references to": 'find references to "syntaxpaths" in project',
+    "follow": "follow app.log for 30 seconds",
+    "follow log": "follow log %1",
+    "forget environment": "forget environment BRICK_STUDY",
+    "forget saved tier": "forget saved tier project",
+    "format": "format config.json as json",
+    "format project": "format project as a preview",
+    "get": "read config.json as json then get deploy.port",
+    "hash": "hash app.log",
+    "help": "help read",
+    "insert": 'insert "enabled = true" after line 4 in app.conf',
+    "keep": "list files in work recursively then sort by size descending then take 2 then keep name and size",
+    "list changes": "list changes in project since yesterday",
+    "list contents of": "list contents of logs.tar",
+    "list directives": "list directives for files",
+    "list operations": "list operations started here",
+    "list tests in": "list tests in project",
+    "move": "move notes.txt to archive as a preview",
+    "operation details": "operation details J4",
+    "pack": "pack archive as logs.tar",
+    "publish branch": 'publish branch "fix-read" in repo as a preview',
+    "read its log": "run software.py behind then wait for it up to 30 seconds then read its log",
+    "read log": "read log J4 last 50 lines",
+    "read next page of": "read next page of R9",
+    "read service log": "read service log audio last 30 lines",
+    "receive": 'receive "https://example.org/status" as json up to 10 seconds',
+    "remember this tier as": "remember this tier as project",
+    "remove duplicates": "search FAIL in archive then keep name then remove duplicates",
+    "remove lines": "remove lines 10 to 14 from app.conf",
+    "rename files in": 'rename files in reports replacing "draft" with "final" as a preview',
+    "replace": 'replace "port = 7001" with "port = 7002" in project matching "*.py" once per file as a preview',
+    "replace lines": "replace lines 10 to 14 in app.conf from input",
+    "restore id": "restore id R42 to recovered",
+    "run recipe": 'run recipe "check sources" with folder project',
+    "run tests in": 'run tests in project matching "search" up to 2 minutes',
+    "save as": 'search "timeout" in logs then keep text then save as timeouts.txt',
+    "save text to": "save text to notes.txt from input",
+    "search files": 'search files "*.txt" in work',
+    "set environment": 'set environment BRICK_STUDY to "test"',
+    "show branches in": "show branches in repo",
+    "show change": "show change C8",
+    "show changes in": "show changes in repo",
+    "show changes in plan": "show changes in plan P7",
+    "show conflicts in": "show conflicts in repo",
+    "show dependencies of": "show dependencies of software.py",
+    "show details": "show details project without counting contents",
+    "show difference in": "show difference in repo for src/app.py",
+    "show environment": "show environment BRICK_STUDY",
+    "show history of": "show history of src/app.py",
+    "show outline of": "show outline of brick.py",
+    "show permissions for": "show permissions for project",
+    "show project": "show project .",
+    "show request": "show request R9",
+    "show requirements for": "show requirements for run",
+    "show run": "show run J4",
+    "show service": "show service audio",
+    "show space on drive": "show space on drive 1",
+    "show staged changes in": "show staged changes in repo",
+    "show time": "show time in UTC",
+    "show value": "read unicode.txt as text then remember as greeting then show value greeting twice",
+    "sort by": 'search "timeout" in logs then count by file then sort by count descending',
+    "stage": "stage repo/note.txt",
+    "start repository in": "start repository in repo",
+    "stop operation": "stop operation J4",
+    "sum": "read costs.csv as a table then sum credits",
+    "switch to branch": 'switch to branch "fix-read" in repo',
+    "sync": "sync project to backup keeping extra files as a preview",
+    "undo change": "undo change C8",
+    "unpack": "unpack project.zip to review as a preview",
+    "unstage": "unstage repo/note.txt",
+    "verify": "verify project.zip",
+    "wait for": "wait for J4 up to 2 minutes",
+    "watch": "watch app.log for changes for 2 minutes",
+    "watch system performance": "watch system performance every 2 seconds for 1 minute",
+    "write": 'write "ready" to a.txt and b.txt and c.txt as lines',
+    "write in": 'write in "release ready" test.txt',
+    "search tiers": 'search tiers "settings" in project',
+    "search names": 'search names "readme" in project',
+    "rename": "rename draft.txt to final.txt as a preview",
+    "copy tier": "copy tier project to backup as a preview",
+    "move tier": "move tier project to backup as a preview",
+    "rename tier": "rename tier project to release as a preview",
+    "save bytes to": "save bytes to image.bin from input",
+    "append bytes to": "append bytes to image.bin from input",
+    "delete tier": "delete tier drafts as a preview",
+    "destroy": "destroy old.log permanently",
+    "destroy tier": "destroy tier drafts permanently",
+    "empty": "empty permanently",
+    "where": "list files then where size exceeds 10 megabytes",
+    "omit": "list files then omit revision",
+    "rename field": "list files then rename field size to bytes",
+    "reverse order": "read app.log then reverse order",
+    "take": "list files then take 5",
+    "skip": "list files then skip 5",
+    "average": "list files then average size",
+    "minimum": "list files then minimum size",
+    "maximum": "list files then maximum size",
+    "group by": "search FAIL in logs then group by file",
+    "split text at": 'read lines.txt then split text at ","',
+    "join lines with": 'read names.txt then join lines with ", "',
+    "trim spaces": "read names.txt then trim spaces",
+    "number lines": "read names.txt then number lines",
+    "join with value": "read tasks.csv as a table then join with value owners on id",
+    "combine with value": "list files then combine with value previous",
+    "append to": "list files then append to audit.jsonl",
+    "copy to clipboard": "list files then keep name then copy to clipboard",
+    "remember as": "read names.txt then remember as names",
+    "forget value": "forget value names",
+    "save recipe": 'save recipe "check sources" from input',
+    "stop run": "stop run J4",
+    "software details": "software details brick",
+    "system driver details": "system driver details audio",
+    "drive details": "drive details 1",
+    "rubbish details": "rubbish details R42",
+    "show python module": "show python module packaging",
+    "find python module": "find python module packaging",
+}
+
+
+# A legacy operand is a single vector element. Quoting keeps spaces within it.
+OPERAND = re.compile(r"<[^>]+>|[^\s]+")
+VALUES = {
+    "file": "requirements.toml",
+    "name": "sample",
+    "component": "parsing",
+    "version": "1.0",
+    "id": "R42",
+    "pid|name|%order": "%1",
+    "software": "calculator",
+    "address": "192.0.2.1",
+    "primary": "192.0.2.1",
+    "prefix": "24",
+    "gateway": "192.0.2.2",
+    "host": "example.org",
+    "number": "1",
+    "count": "5",
+    "media file": "music.ogg",
+    "image file": "photo.png",
+    "interface": "eth0",
+    "area/city": "Europe/London",
+    "dd.mm.yae": "01.01.1",
+    "hh.mm": "12.00",
+}
+
+
+def legacy_forms(spec):
+    name = spec["name"]
+    return [OPERAND.findall(u[len(name) :].strip()) for u in spec["usages"]]
+
+
+def choices(label):
+    return label[1:-1].split(" or ") if label.startswith("<") and " or " in label else []
+
+
+def legacy_accepts(spec, args):
+    for form in legacy_forms(spec):
+        if len(form) != len(args):
+            continue
+        for slot, arg in zip(form, args):
+            enum = choices(slot)
+            if (
+                not arg
+                or not slot.startswith("<")
+                and arg.casefold() != slot
+                or enum
+                and arg.casefold() not in enum
+                or slot in ("<count>", "<number>", "<prefix>")
+                and not re.fullmatch(r"\d{1,9}", arg)
+            ):
+                break
+        else:
+            return True
+    return False
+
+
+def examples(spec):
+    if spec.name in SAMPLES:
+        return [SAMPLES[spec.name]]
+    if spec.legacy:
+        words = [spec.name]
+        for part in legacy_forms(spec.legacy)[0]:
+            enum = choices(part)
+            words.append(
+                enum[0] if enum else VALUES.get(part[1:-1], "sample") if part.startswith("<") else part
+            )
+        return [" ".join(words)]
+    return [spec.name]
+
+
+RESULT_FIELDS = {
+    "path": ["path", "name", "kind", "size", "depth", "revision", "modified", "hidden"],
+    "line": ["line", "text", "name"],
+    "bytes": ["byte", "length", "base64"],
+    "digest": ["path", "sha256"],
+    "predicate": ["path", "exists"],
+    "difference": ["path", "right", "state", "diff"],
+    "match": [
+        "path",
+        "name",
+        "file",
+        "revision",
+        "line",
+        "column",
+        "end_column",
+        "matched",
+        "text",
+        "before",
+        "after",
+    ],
+    "change": ["path", "action", "before", "after", "matches", "source", "revision"],
+    "operation": ["id", "pid", "name", "state", "exit", "dropped"],
+    "log": ["stream", "text", "base64"],
+    "diagnostic": ["path", "line", "column", "message"],
+    "entry": ["path", "kind", "size"],
+}
+
+NOTES = {
+    "read": "Line and byte ranges start at 1 and include the end. Binary reads return base64. Attach input separately.",
+    "write": "With file names and text this creates one LF-terminated line per destination. The one-file editor needs the GUI.",
+    "write in": "Append exactly one LF after the supplied text. Quote spaces or punctuation.",
+    "search": "Literal search ignores case by default. Patterns allow classes, anchors, escapes and dots. One row per matching line.",
+    "run": "Launch through Operations. Use behind to return an operation ID immediately. The job belongs to this session.",
+    "where": "Use is, is not, contains, starts with, ends with, matches, exceeds, is below, is before or is after. Compare columns with equals field or differs from field.",
+    "list changes": "Inspect private, durable local change records and identify interrupted writes.",
+    "recover changes": "Restore only recorded post-images. Newer edits require review.",
+    "apply plan": "Apply a preview once within 120 seconds in its original tier. A changed input invalidates it.",
+    "sort by": "Keep input order on ties. A following take bounds the number of ranked rows retained.",
+    "calculate": "Evaluate a bounded arithmetic expression.",
+    "pack": "Create a tar or ZIP archive after checking every selected path.",
+    "verify": "Check all entries and read their contents within the archive limits.",
+    "stage": "Update one file in a local repository. No commit, hook execution or remote access.",
+    "save recipe": "Attach a version 2 recipe as input. Syntax and effects are checked before saving.",
+}
+
+
+# A short description fits beside an action and its aliases. The detailed
+# guide above and below remains available through "help <directive>".
+BRIEF = {
+    "total": "total an expression or a filtered or grouped field",
+    "add field": "calculate a new field for each row",
+    "count where": "count rows meeting a condition",
+    "highest": "get the highest rows by field",
+    "lowest": "get the lowest rows by field",
+    "treat": "convert a field to a specific type",
+    "extract columns": "name delimited columns by position",
+    "extract words": "name words by position",
+    "summarize by": "calculate several measures per group",
+    "sort numerically by": "order rows by numeric value",
+    "list directives": "list directives by category or availability",
+    "show requirements for": "show what a directive needs",
+    "explain": "show what a directive would do",
+    "check directive": "check the syntax of a directive",
+    "show last result": "show the last result",
+    "show request": "show the result of a request by ID",
+    "show receipt for": "look up a saved receipt by key",
+    "forget receipt for": "remove a saved receipt",
+    "read next page of": "continue reading a paged result",
+    "show limits": "show the limits for this shell",
+    "return to previous tier": "go back to the last tier",
+    "remember this tier as": "give this tier a name for this session",
+    "show saved tiers": "list remembered tiers and their paths",
+    "forget saved tier": "forget a saved tier name",
+    "list files": "list files in a tier",
+    "list tiers": "list the tiers inside a tier",
+    "check file": "check whether a file exists",
+    "check tier": "check whether a tier exists",
+    "check path": "check whether a path exists",
+    "hash": "calculate a file's SHA-256 digest",
+    "search files": "find files by name",
+    "search tiers": "find tiers by name",
+    "search names": "find files and tiers by name",
+    "watch": "watch a path for changes",
+    "follow": "read new text as a file grows",
+    "rename files in": "rename matching files in a tier",
+    "sync": "copy new and changed files to another tier",
+    "save text to": "write the supplied text to a file",
+    "append text to": "add the supplied text to a file",
+    "save bytes to": "write the supplied bytes to a file",
+    "append bytes to": "add the supplied bytes to a file",
+    "insert": "insert text at a line in a file",
+    "replace lines": "replace a range of lines",
+    "remove lines": "remove a range of lines",
+    "apply patch": "apply a unified diff to a tier",
+    "format": "check and indent a JSON file",
+    "convert": "change a text file's line endings",
+    "restore last deletion": "restore the last items put in the rubbish",
+    "restore id": "restore an item from the rubbish by ID",
+    "show changes in plan": "show the changes in a preview",
+    "apply plan": "apply the changes in a preview",
+    "discard plan": "discard a preview without making changes",
+    "show change": "show the details of a recorded change",
+    "undo change": "reverse a recorded change",
+    "list changes": "list recorded and interrupted changes",
+    "recover changes": "roll back interrupted changes",
+    "check json": "check JSON and locate any errors",
+    "where": "keep rows that meet a condition",
+    "keep": "keep the named fields",
+    "omit": "remove the named fields",
+    "get": "read a field or nested field",
+    "rename field": "change the name of a field",
+    "sort by": "sort the rows by a field",
+    "reverse order": "reverse the order of the rows",
+    "remove duplicates": "keep one copy of each matching row",
+    "take": "keep the first rows",
+    "skip": "skip the first rows",
+    "count": "count the rows",
+    "sum": "add the values in a field",
+    "average": "calculate the mean of a field",
+    "minimum": "find the lowest value in a field",
+    "maximum": "find the highest value in a field",
+    "group by": "group rows that share a field value",
+    "split text at": "split text at a separator",
+    "join lines with": "join lines using a separator",
+    "trim spaces": "remove spaces at the edges of text",
+    "number lines": "add line numbers to text",
+    "join with value": "match rows to a saved value by field",
+    "combine with value": "append the rows of a saved value",
+    "save as": "save the result in a new file",
+    "append to": "add the result to a file",
+    "copy to clipboard": "copy the result to the clipboard",
+    "remember as": "save a result for this session",
+    "show value": "show a saved result",
+    "forget value": "forget a saved result",
+    "read its log": "read the preceding operation's output",
+    "stop operation": "stop a running operation",
+    "cancel request": "cancel a running request",
+    "set environment": "set a variable for programs you run",
+    "show environment": "show an environment variable",
+    "forget environment": "clear an environment variable",
+    "show project": "identify a project and its files",
+    "check project": "check Python files for syntax errors",
+    "list tests in": "find Python tests in a tier",
+    "show outline of": "list definitions in a Python file",
+    "show dependencies of": "list the modules a Python file imports",
+    "find definition": "find where a Python name is defined",
+    "find references to": "find uses of a Python name",
+    "format project": "tidy trailing spaces and final newlines",
+    "run tests in": "run Python tests in a tier",
+    "show failed tests": "show failures from the last test run",
+    "build project": "run a project's build.py",
+    "show build outputs": "list files changed by the last build",
+    "pack": "create a tar or ZIP archive",
+    "list contents of": "list the files in an archive",
+    "unpack": "extract an archive to a new tier",
+    "verify": "check an archive and its contents",
+    "start repository in": "start a local repository in a tier",
+    "stage": "prepare a file for the next commit",
+    "unstage": "remove a file from the next commit",
+    "show changes in": "list changed files in a repository",
+    "show staged changes in": "list changes ready to commit",
+    "show history of": "list commits for a file or repository",
+    "show branches in": "list branches in a repository",
+    "show conflicts in": "list unresolved conflicts",
+    "show difference in": "compare versions of a file or repository",
+    "create branch": "create a local branch",
+    "switch to branch": "switch to another local branch",
+    "commit staged changes in": "save staged changes as a commit",
+    "fetch updates for": "fetch updates from a remote repository",
+    "publish branch": "send a branch to a remote repository",
+    "download": "download a file to a chosen path",
+    "check connection to": "test a connection to a web address",
+    "show services": "list running services",
+    "show service": "show the status of a service",
+    "read service log": "read recent entries in a service log",
+    "watch system performance": "sample system performance over time",
+    "show space on drive": "show used and free space on a drive",
+    "show permissions for": "show the access rights for a path",
+    "explain access to": "explain access to a file or tier",
+    "show current session": "show the current user and working tier",
+    "show time": "show the time in a chosen time zone",
+    "calculate": "evaluate an arithmetic expression",
+    "list recipes": "list saved recipes",
+    "check recipe": "check a recipe without running it",
+    "save recipe": "check and save the supplied recipe",
+    "run recipe": "run a saved recipe",
+    "show run": "show the progress of a recipe",
+    "stop run": "stop a running recipe",
+    "show recorded errors": "show errors recorded by a recipe",
+}
+
+
+def brief(spec):
+    if spec.name in BRIEF:
+        return BRIEF[spec.name]
+    text = (spec.description or description(spec)).split(". ", 1)[0].rstrip(".")
+    return text[:1].lower() + text[1:]
+
+
+def description(spec):
+    if spec.name in NOTES:
+        return NOTES[spec.name]
+    if spec.description:
+        return spec.description
+    if spec.effect == "remote":
+        return "Requires an installed remote provider and approval bound to the repository and operation."
+    if spec.effect == "write" and any("@preview" in c for c in spec.clauses):
+        return "Use as a preview to inspect exact targets before applying this local change."
+    if spec.accepts:
+        return "Use after a successful step with then. The input rows retain their field types."
+    return spec.name.capitalize() + "."
+
+
+# Keep the help for each new action specific enough to choose it from a list.
+NOTES.update(
+    {
+        "help": "Show the categories, or request the exact grammar, result fields and examples for one action.",
+        "list directives": "List canonical names, aliases, result types, effects and availability. Narrow by category or location.",
+        "show requirements for": "Inspect one directive's input, service, authority, limits and permitted endings.",
+        "explain": "Parse a quoted sentence and show its actions, data types, spans and effects without executing them.",
+        "check directive": "Check the grammar and connections between steps. This does not inspect the target files.",
+        "show last result": "Inspect the previous receipt in this session. The original output rows stay separate.",
+        "show request": "Look up a recent receipt by its request ID in this session.",
+        "show receipt for": "Inspect the outcome of a durable write key after reconnecting, without repeating the action.",
+        "forget receipt for": "Retire a completed write key permanently. Reusing it later can repeat the original change.",
+        "read next page of": "Continue a paged answer using its cursor or original request ID. Changed inputs invalidate it.",
+        "show limits": "Show this session's bounds in bytes, rows, steps and seconds.",
+        "change tier": "Select a working tier, a saved location or an explicit drive. Use return to previous tier to go back.",
+        "return to previous tier": "Swap the working tier with the previous one in this session.",
+        "remember this tier as": "Name the working tier for later use in this session.",
+        "show saved tiers": "List the names and numbered paths remembered by this session.",
+        "forget saved tier": "Remove a saved name without changing the tier or its contents.",
+        "list files": "List regular files in a tier, in stable order. Recursion and hidden entries are opt-in.",
+        "list tiers": "List child tiers, optionally filtering names or limiting depth.",
+        "check file": "Test whether a path names a readable regular file. Permission failures are errors.",
+        "check tier": "Test whether a path names a readable tier. Use for writing to check write access too.",
+        "check path": "Test for a file or tier. A missing path yields false and can select an otherwise branch.",
+        "hash": "Return the SHA-256 digest of a file, or a path and digest for each file in a recursive selection.",
+        "search files": "Find file names recursively by substring or pattern, ignoring case. Use reveal to include hidden entries.",
+        "search tiers": "Find tier names recursively using a substring or a declared name pattern.",
+        "search names": "Find both files and tiers recursively by name.",
+        "watch": "Observe changes to one path for a bounded duration and return revisions and presence.",
+        "follow": "Collect new UTF-8 text appended to a file during the given time.",
+        "compare": "Compare two files or tiers. Equal inputs succeed. Differences fail with code different and retain the diff.",
+        "open tiers": "Show an indented tree with tiers first. Use up to 1 level to show only the immediate children.",
+        "expose tiers": "Show the indented tree including hidden files and tiers.",
+        "copy": "Duplicate an existing file beside it, numbering further copies. Use to for an explicit destination.",
+        "create": "Create a new empty file. With if missing, leave an existing file and its timestamp intact.",
+        "create tier": "Create a tier. Add with parents for missing ancestors and if missing for a repeatable request.",
+        "rename files in": "Replace the given literal in matching file names in one tier. Check every destination first.",
+        "sync": "Copy a tier's contents to a destination, updating changed files and keeping extra files there.",
+        "save text to": "Write attached UTF-8 text exactly, without adding a line break. Request replacing to overwrite.",
+        "append text to": "Add the attached UTF-8 text exactly at the end, creating the file if absent.",
+        "save bytes to": "Write the verified bytes of an upload without text decoding.",
+        "append bytes to": "Add verified bytes at the end of the target file.",
+        "insert": "Insert a new line after the numbered line, counting from one.",
+        "replace lines": "Replace an inclusive line range with attached text. Both line numbers start at one.",
+        "remove lines": "Remove an inclusive line range. The original must contain the entire range.",
+        "replace": "Replace a literal once by default. Check every selected file's match count before publishing any edit.",
+        "apply patch": "Check unified diff context and affected paths against a tier, then apply the selected edits together.",
+        "format": "Validate and indent a JSON document. Duplicate keys are ambiguous and fail validation.",
+        "convert": "Rewrite a UTF-8 text file with a chosen line ending convention.",
+        "restore last deletion": "Restore the last selection moved to rubbish in this session.",
+        "restore id": "Restore an owned rubbish entry to its recorded location or a new destination.",
+        "show changes in plan": "Inspect the selected paths, fingerprints, match counts and available diffs of a live preview.",
+        "discard plan": "Drop a preview without applying its changes.",
+        "show change": "Look up a retained change by ID, including paths, state and any recovery conflicts.",
+        "undo change": "Compensate a committed local change only while its affected paths still match the published versions.",
+        "check json": "Validate JSON without evaluation. Report structural errors with a line and column.",
+        "keep": "Project just the named fields of each incoming row. Separate fields with and.",
+        "omit": "Remove the named fields from each row, reporting an error for absent fields.",
+        "get": "Extract a field or dotted subfield. Quote a name to treat a dot literally.",
+        "rename field": "Change a field name on every row. An existing destination name is an error.",
+        "reverse order": "Return the incoming rows in reverse order.",
+        "remove duplicates": "Keep the first occurrence of each distinct text, row or named field.",
+        "take": "Return at most this many rows. Compatible readers stop as soon as enough rows arrive.",
+        "skip": "Discard the first given number of rows and return the rest.",
+        "count": "Count rows, or count each distinct value of a field in first-seen order.",
+        "sum": "Add numeric values in a field. A non-numeric cell fails with its row number.",
+        "average": "Average numeric values, giving a fraction when the result cannot be represented exactly as a decimal.",
+        "minimum": "Return the smallest numeric value in the selected field, or null for no rows.",
+        "maximum": "Return the largest numeric value in the selected field, or null for no rows.",
+        "group by": "Return each distinct key with its count and the complete group of rows.",
+        "split text at": "Split each text value at a literal separator and emit one row per part.",
+        "join lines with": "Join text or single-field rows with a literal separator.",
+        "trim spaces": "Strip leading and trailing whitespace from the text of each row.",
+        "number lines": "Add the field number, starting at one, in the order received.",
+        "join with value": "Match rows by a field against a saved value. The saved keys must be unique.",
+        "combine with value": "Return the incoming rows followed by the rows of a saved value.",
+        "save as": "Write rows as lines, CSV, TSV, JSON or JSON Lines by suffix. Explicit text and byte reads stay exact.",
+        "append to": "Extend a document, validating existing rows and reusing table headers. JSON requires an array.",
+        "copy to clipboard": "Send the selected text to the graphical clipboard.",
+        "remember as": "Save the complete incoming rows as a session snapshot without rereading the source later.",
+        "show value": "Return the saved rows, optionally twice in succession. Start a read with from sample count as shorthand for show value sample then count.",
+        "forget value": "Release a named snapshot from this session.",
+    }
+)
+
+NOTES.update(
+    {
+        "wait for": "Wait for one owned operation. A wait timeout leaves a background program running.",
+        "operation details": "Inspect a job's identity, state, exit and retained output counts.",
+        "read log": "Get separate standard output and error streams for an owned job. Binary output uses base64.",
+        "read its log": "Use the single operation from the preceding step to return its captured output and errors.",
+        "follow log": "Follow new operation output until completion or the requested duration. Press Ctrl+S to stop following in Brick. Use read log for earlier output.",
+        "stop operation": "Stop an owned operation and await its exit.",
+        "cancel request": "Interrupt a currently executing request by sending this single directive on the same connection.",
+        "list operations": "List visible operations, optionally limiting results to those started in this session.",
+        "session operations": "List owned jobs with exit codes and bounded output counts.",
+        "set environment": "Set an allowed BRICK variable for future children of this session. The host environment is unchanged.",
+        "show environment": "Show one variable set explicitly by this session.",
+        "forget environment": "Remove a session value from the environment of future children.",
+        "show project": "Discover Python sources and the project's supported entry points without running them.",
+        "check project": "Compile the project's Python sources to report syntax errors without executing them.",
+        "check syntax": "Check Python syntax recursively without running code. Extensions ignore case. Use reveal to include hidden files.",
+        "list tests in": "List Python test scripts discovered in the selected tier.",
+        "show outline of": "Find class and function declarations with source positions using Python's syntax tree.",
+        "show dependencies of": "List import statements without importing the named modules.",
+        "find definition": "Find Python definitions and assignments by spelling. This is a lexical search.",
+        "find references to": "Find Python name loads and attribute reads by spelling. Dynamic references may be absent.",
+        "format project": "Trim trailing spaces and add final newlines only where the Python syntax tree stays identical.",
+        "run tests in": "Launch matching Python test scripts through Runner with a shared deadline.",
+        "show failed tests": "Return the unsuccessful cases from the most recent test run in this session.",
+        "build project": "Launch the selected project's build.py using Runner. Review project code before running it.",
+        "show build outputs": "List files created or changed by the last build observed in this session.",
+        "list contents of": "Inspect the safe paths and sizes inside a tar or ZIP archive without extracting it.",
+        "unpack": "Validate all paths, file types and sizes before extracting a tar or ZIP archive to a new tier.",
+        "start repository in": "Initialise a local repository with a main branch, creating the selected tier if absent.",
+        "unstage": "Reset a file's staged entry to its committed version, preserving working files.",
+        "show changes in": "Compare the current local commit, staged entries and regular working files.",
+        "show staged changes in": "List only the changes selected for the next local commit.",
+        "show history of": "Follow the first parent of local commits affecting a selected file or repository.",
+        "show branches in": "List local branch names and mark the current branch.",
+        "show conflicts in": "Inspect unresolved index stages without attempting to merge them.",
+        "show difference in": "Return local differences, optionally for one relative path, within the diff budget.",
+        "create branch": "Record a local branch pointing at the current commit without switching files.",
+        "switch to branch": "Switch to a local branch after checking for local edits and untracked collisions.",
+        "commit staged changes in": "Create a local commit from the index with the supplied message. Nothing is published.",
+        "receive": "Read a bounded HTTP or HTTPS response through the system network provider. Redirects stay on the same origin.",
+        "download": "Save a complete, bounded network response to a new file. Existing destinations fail.",
+        "check connection to": "Check the endpoint through system DNS and the applicable TLS checks.",
+        "show services": "List the system services reported by Operations and their process IDs.",
+        "show service": "Report one uniquely named service and its current state.",
+        "read service log": "Read recent lines from the service's approved system log. The default is 30 lines.",
+        "watch system performance": "Collect performance snapshots at a specified interval for a bounded period.",
+        "show space on drive": "Report total, used and free bytes for a numbered drive.",
+        "show permissions for": "Show the current access mode and effective permissions on a selected path.",
+        "explain access to": "Explain current access to a path. A later change still checks permission at execution.",
+        "show current session": "Report the authenticated user, working tier and language in use.",
+        "show time": "Get the current ISO date and time, Unix timestamp and time zone.",
+        "list recipes": "List private saved recipes with their language versions and source revisions.",
+        "check recipe": "Verify an entire saved recipe and list the parameters it expects without running it.",
+        "run recipe": "Run a checked recipe in the working tier. Add behind for a run ID or as a preview to inspect effects.",
+        "show run": "Get the current state or final result of a recipe run by ID.",
+        "stop run": "Request cancellation of a recipe run in this session.",
+        "show recorded errors": "Return the errors explicitly recorded during a recipe.",
+    }
+)
+
+# Short, copyable patterns for interactive help and small-context agents.
+QUERY_GUIDE = {
+    "name": "record queries",
+    "aliases": [],
+    "available": True,
+    "description": "Start with read <file> as csv then, read <file> then for lines, or from <name> for saved rows. Change only the filenames, field names, values and counts in these examples.",
+    "usages": [
+        "Use then between operations. The source from orders already supplies the rows.",
+        "Use sum for one column, total for arithmetic, grouping or filtering.",
+        "Use plus, minus, times or divided by. Write number 2 for a constant.",
+        "Use treat to convert a field to a number, an integer, a boolean or text.",
+        "Count positions from one. Quote a field name that contains spaces.",
+    ],
+    "clauses": [],
+    "examples": [
+        "read invoices.csv as csv then remember as orders",
+        "from orders count where state is paid",
+        "from orders total amount by country",
+        "from orders total amount where country is Japan",
+        "from orders add field balance as amount minus paid",
+        "from orders highest 5 by amount numerically breaking ties by name returning name",
+        "read invoices.csv as csv then total rate times hours",
+        "read invoices.csv as csv then add field amount as rate times hours",
+        "read invoices.csv as csv then sort numerically by amount descending",
+        "read invoices.csv as csv then treat hours as an integer",
+        "read invoices.csv as csv then summarize by country giving count and total amount",
+        "read audit.log then extract words 3 and 4 as user and owner then where user equals field owner",
+        'read audit.log then extract columns 1 and 2 separated by "|" as date and service',
+    ],
+}
+
+
+# The Brick grammar. Each entry also powers help, completion and structured calls.
+
+EXCLUSIVE = (
+    ("front", "behind"),
+    ("json", "names", "summary"),
+    ("windows", "unix"),
+    ("all", "matches", "once"),
+    ("minutes", "seconds"),
+    ("whole", "pattern"),
+    ("recursive", "depth"),
+    ("table", "lines", "format"),
+    ("byte", "kilobytes", "from", "first", "last"),
+    ("table", "first", "from", "last", "byte", "kilobytes"),
+    ("numbers", "byte", "kilobytes", "table", "format"),
+    ("format", "first", "from", "last", "byte", "kilobytes"),
+    ("preview", "behind"),
+)
+
+DEFAULTS = {
+    "read": {"format": "lines", "from": 1, "encoding": "utf8"},
+    "replace": {"matches": 1},
+    "search": {"case": False, "pattern": False, "context": 0},
+    "run": {"seconds": 30, "behind_seconds": 600, "stdin": "eof"},
+    "wait for": {"seconds": 30},
+    "read service log": {"last": 30},
+    "build project": {"seconds": 120},
+    "run tests in": {"seconds": 120},
+    "receive": {"seconds": 30, "format": "text"},
+}
+
+ERRORS = {
+    "files": ("not_found", "stale_revision", "invalid_path", "type_mismatch"),
+    "jobs": ("job_unavailable", "ambiguous_operation", "broker_unavailable", "timed_out"),
+    "records": (
+        "missing_field",
+        "invalid_number",
+        "incompatible_fields",
+        "duplicate_field",
+        "division_by_zero",
+        "inexact_division",
+        "invalid_boolean",
+        "short_record",
+    ),
+    "archives": ("invalid_archive", "already_exists"),
+    "projects": ("no_python_files", "syntax_error", "not_found"),
+    "recipes": ("invalid_recipe", "recipe_limit", "recipe_effect_denied"),
+    "repositories": ("outside_workspace", "repository_not_found", "unsupported_repository"),
+}
+
+
+@lru_cache(maxsize=1024)
+def parts(rule):
+    return tuple(s[1:-1].split(":") if s.startswith("{") else s for s in rule.split())
+
+
+def usage(rule):
+    return " ".join(
+        "<" + s[0] + ">" if isinstance(s, list) else s
+        for s in parts(rule)
+        if not isinstance(s, str) or not s.startswith("@")
+    )
+
+
+@dataclass
+class Spec:
+    name: str
+    family: str
+    rules: tuple
+    clauses: tuple
+    returns: str
+    effect: str
+    accepts: tuple
+    examples: tuple
+    aliases: tuple = ()
+    description: str = ""
+    headless: bool = True
+    category: str = ""
+    legacy: dict = field(default_factory=dict)
+
+    @property
+    def id(self):
+        return self.family + "." + self.name.replace(" ", "_")
+
+    def describe(self):
+        def describe_rule(rule):
+            slots = {}
+            for s in parts(rule):
+                if isinstance(s, list):
+                    slots[s[0]] = s[1]
+                elif s.startswith("@"):
+                    slots[s[1:]] = "true"
+            return {"form": usage(rule), "args": slots}
+
+        rules = [describe_rule(r) for r in self.rules]
+        clauses = [describe_rule(r) for r in self.clauses]
+        fields = {k for row in rules + clauses for k in row["args"]}
+        excludes = [[k for k in group if k in fields] for group in EXCLUSIVE]
+        errors = ["invalid_arguments", "permission_denied", "limit_exceeded", "provider_unavailable"]
+        errors.extend(ERRORS.get(self.family, ()))
+        requires = [self.family]
+        headless = (
+            self.headless
+            and self.effect != "gui"
+            and self.name not in ("change master name", "change master password")
+        )
+        if self.effect == "write":
+            errors.extend(("already_exists", "stale_revision", "recovery_required"))
+        if self.name == "replace":
+            errors.extend(("selection_required", "match_count", "syntax_error"))
+        if self.effect == "irreversible":
+            requires.append("confirmation")
+            errors.append("confirmation_required")
+        if self.effect in ("write", "irreversible"):
+            requires.append("target_permission")
+        if self.legacy and self.effect == "restricted":
+            requires.append("original_authority")
+        if self.effect in ("network", "remote"):
+            requires.append("network")
+        if self.effect == "launch" and self.name != "run recipe":
+            requires.append("operations.runner")
+        return {
+            "id": self.id,
+            "version": 2,
+            "name": self.name,
+            "aliases": self.aliases,
+            "category": self.category or self.family,
+            "description": description(self),
+            "usages": self.legacy.get("usages") or [(self.name + " " + usage(r)).strip() for r in self.rules],
+            "operands": rules,
+            "clauses": clauses,
+            "exclusive": [group for group in excludes if len(group) > 1],
+            "defaults": DEFAULTS.get(self.name, {}),
+            "requires": requires,
+            "returns": self.returns,
+            "accepts": self.accepts,
+            "effect": self.effect,
+            "provider": self.family,
+            "headless": headless,
+            "examples": self.examples or examples(self),
+            "preview": any("@preview" in c for c in self.clauses),
+            "result_fields": RESULT_FIELDS.get(self.returns, []),
+            "input": "attachment"
+            if any("from input" in rule for rule in self.rules)
+            else "rows"
+            if self.accepts
+            else "none",
+            "retry": "key" if self.effect == "write" else "check_receipt",
+            "errors": list(dict.fromkeys(errors)),
+        }
+
+
+PREVIEW = "as a preview @preview"
+MATCH = "matching {matching:word}"
+LIMIT = "up to {limit:int} matches"
+DEPTH = "up to {depth:int} levels"
+RECURSE = "recursively @recursive"
+HIDDEN = "including hidden @hidden"
+EXCEPT = "except {except:word}"
+REPLACING = "replacing @replacing"
+TIME = (
+    "up to {seconds:int} seconds",
+    "up to {seconds:int} second",
+    "up to {minutes:int} minutes",
+    "up to {minutes:int} minute",
+)
+DURATION = (
+    "for {seconds:int} seconds",
+    "for {seconds:int} second",
+    "for {minutes:int} minutes",
+    "for {minutes:int} minute",
+)
+PATH = "{path:path}"
+TARGET = "{target:word}"
+DIRECTIVE_NAME = "{name:name}"
+VALUE = "{value:word}"
+FIELD = "{field:field}"
+PAIR = ("{source:glob} to {destination:path}", "{source:glob} {destination:word}")
+SCOPE = (RECURSE, DEPTH, MATCH, EXCEPT, HIDDEN)
+
+
+def entries(original=()):
+    old = {spec["name"]: spec for spec in original}
+    new = {}
+
+    def add(
+        name,
+        rules="",
+        clauses=(),
+        output="record",
+        *,
+        effect="read",
+        accepts=(),
+        examples=(),
+        description="",
+        aliases=(),
+    ):
+        if name in new:
+            raise ValueError("duplicate directive " + name)
+        original_spec = old.get(name, {})
+        new[name] = Spec(
+            name,
+            family,
+            (rules,) if isinstance(rules, str) else rules,
+            tuple(clauses),
+            output,
+            effect,
+            tuple(accepts),
+            tuple(examples),
+            tuple(original_spec.get("aliases", ())) + aliases,
+            description or original_spec.get("description", ""),
+            category=original_spec.get("category", family),
+        )
+
+    family = "language"
+    add("help", ("", "{topic:path}"), ("with examples @examples",), "schema")
+    add("list directives", ("", "for {category:word}", "available here @available"), output="schema")
+    add("show requirements for", "{topic:path}", output="schema")
+    for name in ("explain", "check directive"):
+        add(name, "{text:word}", output="step")
+    add("show last result")
+    add("show request", TARGET)
+    add("show receipt for", TARGET)
+    add("forget receipt for", TARGET, ("permanently @confirmed",), effect="irreversible")
+    add("read next page of", TARGET)
+    add("show limits")
+
+    family = "files"
+    add("tier", output="path")
+    add("change tier", ("to saved tier " + DIRECTIVE_NAME + " @saved", PATH), output="path", effect="session")
+    add("return to previous tier", output="path", effect="session")
+    add("remember this tier as", DIRECTIVE_NAME, effect="session")
+    add("show saved tiers", output="path")
+    add("forget saved tier", DIRECTIVE_NAME, effect="session")
+    for name in ("open tier", "open tiers", "expose tier", "expose tiers"):
+        levels = ("up to {depth:natural} levels", "up to {depth:natural} level")
+        add(name, ("", PATH), levels if name.endswith("s") else (), "path")
+    for name in ("list files", "list tiers"):
+        add(name, ("", "in " + PATH), SCOPE, "path", examples=(name + ' in src recursively matching "*.py"',))
+    for name in ("check file", "check tier", "check path"):
+        add(name, PATH, ("for writing @writing",), "predicate")
+    add("show details", PATH, ("without counting contents @shallow",), "path")
+    add("hash", PATH, (RECURSE, HIDDEN), "digest")
+    add(
+        "compare",
+        ("{left:path} with {right:path}", "{left:word} {right:word}"),
+        ("as json @json", "showing names only @names", "showing summary @summary"),
+        "difference",
+    )
+    add(
+        "read",
+        ("first {first:int} from {path:path}", "last {last:int} from {path:path}", PATH),
+        (
+            "from byte {byte:int} to {end:int}",
+            "from the end up to {kilobytes:int} kilobytes",
+            "from {from:int} to {to:int}",
+            "with numbers @numbers",
+            "giving lines @lines",
+            "as a table @table",
+            "as {format:word}",
+        ),
+        "line",
+        description="Read a file. Line and byte ranges are 1-based and inclusive. Use attached input for data, never protocol stdin.",
+        examples=(
+            "read app.log from 2 to 3 with numbers",
+            "read last 2 from app.log",
+            "read app.log from byte 1 to 12",
+            "read costs.csv as a table",
+        ),
+    )
+    for name in ("search files", "search tiers", "search names"):
+        add(
+            name,
+            ("{matching:word} in " + PATH, "{matching:word}"),
+            (EXCEPT, HIDDEN),
+            "path",
+            aliases=(name.replace("search ", "s "),),
+        )
+    add(
+        "search",
+        (
+            "all {terms:words} in {path:path} @all",
+            "exact {term:text} in {path:path} @exact",
+            "{term:text} in {path:path}",
+            "{term:text}",
+        ),
+        (
+            "matching case @case",
+            "as a whole word @whole",
+            "as a pattern @pattern",
+            MATCH,
+            EXCEPT,
+            HIDDEN,
+            "with {context:int} lines around",
+            "with {context:int} line around",
+            LIMIT,
+        ),
+        "match",
+        examples=(
+            'search "timeout" in logs with 2 lines around',
+            'search "5[0-9][0-9]$" in app.log as a pattern',
+        ),
+    )
+    add("watch", PATH + " for changes", DURATION, "event")
+    add("follow", PATH, DURATION, "line")
+
+    def change(name, rule, clauses=(), *, accepts=()):
+        add(name, rule, (*clauses, PREVIEW), "change", effect="write", accepts=accepts)
+
+    change("create", PATH, ("if missing @missing",))
+    change("create tier", PATH, ("with parents @parents", "if missing @missing"))
+    for name in ("copy", "move", "rename", "copy tier", "move tier", "rename tier"):
+        change(
+            name, PAIR + (("{source:glob}",) if name.startswith("copy") else ()), ("if unchanged @unchanged",)
+        )
+    change("rename files in", "{path:path} replacing {old:word} with {new:word}")
+    change("sync", "{source:path} to {destination:path}", ("keeping extra files @keep",))
+    change("write in", "{text:word} " + PATH)
+    change("write", ("{text:word} to {paths:paths} as lines", PATH + " @editor"))
+    for noun in ("text", "bytes"):
+        change("save " + noun + " to", PATH + " from input", (REPLACING,))
+        change("append " + noun + " to", PATH + " from input")
+    change("insert", "{text:word} after line {line:int} in " + PATH)
+    change("replace lines", "{from:int} to {to:int} in {path:path} from input")
+    change("remove lines", "{from:int} to {to:int} from " + PATH)
+    change(
+        "replace",
+        (
+            "all {old:word} with {new:word} in {path:path} @all",
+            "{old:word} with {new:word} in {path:path}",
+            "all {old:word} {new:word} {path:path} @all",
+            "{old:word} {new:word} {path:path}",
+        ),
+        (
+            MATCH,
+            EXCEPT,
+            "expecting {matches:int} match",
+            "expecting {matches:int} matches",
+            "once per file @once",
+            "checking syntax @syntax",
+        ),
+    )
+    change("apply patch", "{patch:path} to " + PATH)
+    change("format", PATH + " as json")
+    change(
+        "convert", PATH + " to utf8", ("with windows line endings @windows", "with unix line endings @unix")
+    )
+    for name in ("delete", "delete tier"):
+        change(name, "{path:glob}")
+    add("restore last deletion", effect="write")
+    add("restore id", TARGET, ("to {destination:path}",), effect="write")
+    for name in ("destroy", "destroy tier"):
+        add(name, "{path:glob}", ("permanently @confirmed",), effect="irreversible")
+    add("empty", ("", "permanently @confirmed"), effect="irreversible")
+    add("show changes in plan", TARGET)
+    add("apply plan", TARGET, effect="write")
+    add("discard plan", TARGET, effect="session")
+    add("show change", TARGET)
+    add("undo change", TARGET, effect="write")
+    add("list changes", ("", "in " + PATH), ("since yesterday @yesterday",))
+    add("recover changes", effect="write")
+
+    family = "records"
+    stream = ("records",)
+    add("check json", PATH, output="predicate")
+    predicates = (
+        "{field:field} {operator:operator} {value:text}",
+        "{lhs:column} equals field {rhs:column} @equal",
+        "{lhs:column} differs from field {rhs:column} @different",
+    )
+    add("where", predicates, accepts=stream)
+
+    def query(name, rules, example, description, clauses=()):
+        add(name, rules, clauses, accepts=stream, examples=(example,), description=description)
+
+    query(
+        "count where",
+        predicates,
+        "read data.csv as csv then count where city is Leeds",
+        "Count rows that meet a condition.",
+    )
+    expressions = tuple(
+        "{left:column} " + op + " " + operand + " @" + flag
+        for op, flag in (("plus", "plus"), ("minus", "minus"), ("times", "times"), ("divided by", "divide"))
+        for operand in ("{right:column}", "number {constant:word}")
+    )
+    rounding = ("rounded to {places:natural} places",)
+    query(
+        "add field",
+        tuple("{new:word} as " + expr for expr in expressions),
+        "read orders.csv as csv then add field amount as price times units",
+        "Add a calculated field to each row.",
+        rounding,
+    )
+    totals = tuple(
+        expr + tail
+        for expr in ("{left:column}", *expressions)
+        for tail in (
+            "",
+            " by {group:column}",
+            " by {group:column} for {groups:fields}",
+            " where {field:field} {operator:operator} {value:text}",
+        )
+        if tail or expr != "{left:column}"
+    )
+    query(
+        "total",
+        totals,
+        "read orders.csv as csv then total price times units by region",
+        "Total a calculation or a selected field, optionally by group.",
+        rounding,
+    )
+    query(
+        "treat",
+        tuple(
+            "{source_field:column} as " + word + " @" + kind
+            for word, kind in (
+                ("a number", "number"),
+                ("an integer", "integer"),
+                ("a boolean", "boolean"),
+                ("text", "text"),
+            )
+        ),
+        "read data.csv as csv then treat price as a number",
+        "Convert a field to a specified type.",
+    )
+    query(
+        "sort numerically by",
+        FIELD,
+        "read data.csv as csv then sort numerically by price descending",
+        "Sort by numeric value while keeping the original cells.",
+        ("descending @descending",),
+    )
+    for rank in ("highest", "lowest"):
+        forms = tuple(
+            "{count:natural} by {primary:column}" + number + tie + projection
+            for number in ("", " numerically @numeric")
+            for tie in ("", " breaking ties by {tie:column}")
+            for projection in ("", " returning {fields:fields}")
+        )
+        query(
+            rank,
+            forms,
+            f"list files then {rank} 5 by size breaking ties by name returning name and size",
+            "Return the " + rank + " rows by a field, with optional tie breaking and projection.",
+        )
+    query(
+        "extract words",
+        "{positions:fields} as {names:fields}",
+        "read app.log then extract words 4 and 5 as trace and peer",
+        "Name words by position, starting at one.",
+    )
+    query(
+        "extract columns",
+        "{positions:fields} separated by {separator:word} as {names:fields}",
+        'read app.log then extract columns 2 and 4 separated by "|" as service and status',
+        "Name delimited columns by position, preserving empty cells.",
+    )
+    query(
+        "summarize by",
+        "{group:column} giving {metrics:fields}",
+        "read data.csv as csv then summarize by team giving count and total score",
+        "Calculate counts, totals, averages and extrema for each group.",
+    )
+    add("keep", "{fields:fields}", accepts=stream)
+    add("omit", "{fields:fields}", accepts=stream)
+    add("get", FIELD, accepts=stream)
+    add("rename field", "{field:field} to {new:word}", accepts=stream)
+    add("sort by", FIELD, ("descending @descending",), accepts=stream)
+    add("reverse order", accepts=stream)
+    add("remove duplicates", ("", "by " + FIELD), accepts=stream)
+    for name in ("take", "skip"):
+        add(name, "{count:natural}", accepts=stream)
+    add("count", ("", "by " + FIELD), accepts=stream)
+    for name in ("sum", "average", "minimum", "maximum", "group by"):
+        add(name, FIELD, accepts=stream)
+    for name in ("split text at", "join lines with"):
+        add(name, "{separator:word}", accepts=stream)
+    for name in ("trim spaces", "number lines"):
+        add(name, accepts=stream)
+    add("join with value", DIRECTIVE_NAME + " on " + FIELD, accepts=stream)
+    add("combine with value", DIRECTIVE_NAME, accepts=stream)
+    change("save as", PATH, (REPLACING,), accepts=stream)
+    change("append to", PATH, accepts=stream)
+    add("copy to clipboard", accepts=stream, effect="gui")
+    add("remember as", DIRECTIVE_NAME, accepts=stream, effect="session")
+    add("show value", DIRECTIVE_NAME, ("twice @twice",))
+    add("forget value", DIRECTIVE_NAME, effect="session")
+
+    family = "jobs"
+    add(
+        "run",
+        ("{path:word} {arguments:words}", "{path:word}"),
+        (
+            "in {cwd:word}",
+            "with input from {input:word}",
+            "saving output to {output:word}",
+            "saving errors to {errors:word}",
+            *TIME,
+            "front @front",
+            "behind @behind",
+        ),
+        "operation",
+        effect="launch",
+        examples=("run software.py behind", 'run software.py "two words" behind'),
+    )
+    add("wait for", TARGET, TIME, "operation")
+    add("operation details", TARGET, output="operation")
+    add("read log", TARGET, ("last {last:int} lines",), "log")
+    add("read its log", output="log", accepts=("operation",))
+    add("follow log", TARGET, DURATION, "log")
+    add("stop operation", TARGET, effect="stop")
+    add("cancel request", TARGET, effect="stop")
+    add("list operations", ("", "started here @here", "{filter:word}"), output="operation")
+    add("session operations", output="operation")
+    add("set environment", DIRECTIVE_NAME + " to " + VALUE, effect="session")
+    add("show environment", DIRECTIVE_NAME)
+    add("forget environment", DIRECTIVE_NAME, effect="session")
+
+    family = "projects"
+    for name in (
+        "show project",
+        "check project",
+        "list tests in",
+        "show outline of",
+        "show dependencies of",
+        "check syntax",
+    ):
+        add(name, ("", PATH) if name in ("show project", "check project") else PATH, output="diagnostic")
+    for name in ("find definition", "find references to"):
+        add(name, "{symbol:word} in " + PATH, output="symbol")
+    add("format project", ("", PATH), (PREVIEW,), effect="write")
+    add("run tests in", PATH, (MATCH, *TIME), "test", effect="launch")
+    add("show failed tests")
+    add("build project", ("", PATH), TIME, "build", effect="launch")
+    add("show build outputs")
+
+    family = "archives"
+    change("pack", "{source:path} as {destination:path}", (EXCEPT, HIDDEN))
+    add("list contents of", PATH, output="entry")
+    change("unpack", "{source:path} to {destination:path}")
+    add("verify", PATH, output="entry")
+
+    family = "repositories"
+    for name in ("start repository in", "stage", "unstage"):
+        add(name, PATH, effect="write")
+    for name in (
+        "show changes in",
+        "show staged changes in",
+        "show history of",
+        "show branches in",
+        "show conflicts in",
+    ):
+        add(name, PATH)
+    add("show difference in", PATH, ("for {file:word}",))
+    for name in ("create branch", "switch to branch"):
+        add(name, "{branch:word} in " + PATH, effect="write")
+    add("commit staged changes in", "{path:path} with message {message:word}", effect="write")
+    add("fetch updates for", PATH, effect="remote")
+    add("publish branch", "{branch:word} in " + PATH, (PREVIEW,), effect="remote")
+
+    family = "system"
+    add("receive", "{url:word}", ("as {format:word}", *TIME), effect="network")
+    add("download", "{url:word} to " + PATH, TIME, effect="network")
+    add("check connection to", "{url:word}", TIME, effect="network")
+    add("show services")
+    add("show service", DIRECTIVE_NAME)
+    add("read service log", DIRECTIVE_NAME, ("last {last:int} lines",))
+    add("watch system performance", ("every {interval:int} seconds", "every {interval:int} second"), DURATION)
+    add("show space on drive", "{drive:int}")
+    add("show permissions for", PATH)
+    add("explain access to", PATH, ("for writing @writing",))
+    add("show current session")
+    add("show time", ("", "in {zone:word}"))
+    add("calculate", "{expression:text}")
+
+    family = "native"
+    for name in (
+        "version",
+        "terminal name",
+        "role",
+        "startup operations",
+        "system performance",
+        "network",
+        "network details",
+        "list network interfaces",
+        "list wifi networks",
+        "dns status",
+        "firewall status",
+        "list software",
+        "list system drivers",
+        "list drives",
+        "list rubbish",
+        "python status",
+        "check python",
+        "python history",
+        "list python modules",
+        "list python updates",
+    ):
+        add(name)
+    add("software details", "{software:text}")
+    add("system driver details", "{driver:word}")
+    add("drive details", "{drive:int}")
+    add("rubbish details", TARGET)
+    for name in ("show python module", "find python module"):
+        add(name, "{module:word}")
+    family = "recipes"
+    add("list recipes")
+    add("check recipe", "{recipe:word}")
+    add("save recipe", "{recipe:word} from input", (REPLACING,), effect="write")
+    add(
+        "run recipe",
+        ("{recipe:word}", "{recipe:word} with {parameters:words}"),
+        ("behind @behind", PREVIEW),
+        "run",
+        effect="launch",
+    )
+    add("show run", TARGET)
+    add("stop run", TARGET, effect="stop")
+    add("show recorded errors")
+    for name, spec in old.items():
+        if name in new:
+            continue
+        rules = []
+        for u in spec["usages"]:
+            tail = u[len(name) :].strip()
+            if not tail or tail.startswith("["):
+                rules.append("")
+            if tail:
+                rules.append("{arguments:words}")
+        new[name] = Spec(
+            name,
+            "legacy",
+            tuple(dict.fromkeys(rules)) or ("",),
+            (),
+            "legacy",
+            "restricted" if spec["restricted"] or spec["architect"] else "legacy",
+            (),
+            (),
+            tuple(spec["aliases"]),
+            spec["description"],
+            spec["headless"],
+            spec["category"],
+            spec,
+        )
+    return new
+
+
+# Pure, quote-preserving parser. Text, recipes and calls end in the same Step.
+
+class Fault(Exception):
+    def __init__(self, code, message="", *, status="failed", **fields):
+        self.code, self.status, self.fields = code, status, fields
+        super().__init__(message or code.replace("_", " "))
+
+
+@dataclass(frozen=True)
+class Token:
+    text: str
+    start: int
+    end: int
+    quoted: bool = False
+    parameter: tuple = ()
+
+    @property
+    def key(self):
+        return None if self.quoted else self.text.casefold()
+
+
+@dataclass(frozen=True)
+class Step:
+    spec: object
+    args: dict
+    link: str
+    span: tuple
+    spelling: str
+
+    @property
+    def name(self):
+        return self.spec.name
+
+    def typed(self):
+        return {"id": self.spec.id, "args": self.args, "link": self.link}
+
+
+def tokens(text, partial=False):
+    if not isinstance(text, str) or "\0" in text or len(text) > 8192:
+        raise Fault("invalid_text")
+    i, n = 0, len(text)
+    while i < n:
+        start = i
+        c = text[i]
+        if c in ";\n":
+            yield Token(";", i, i + 1)
+            i += 1
+        elif c.isspace():
+            i += 1
+        elif c in "'\"":
+            data = []
+            i += 1
+            while i < n:
+                if text[i] == c:
+                    if i + 1 == n or text[i + 1] != c:
+                        i += 1
+                        break
+                    i += 1
+                data.append(text[i])
+                i += 1
+            else:
+                if not partial:
+                    raise Fault("invalid_quotation", "Close the quoted value.", span=[start, n])
+            if i < n and not text[i].isspace() and text[i] != ";":
+                raise Fault("invalid_quotation", "Separate quoted values with spaces.", span=[start, i + 1])
+            yield Token("".join(data), start, i, True)
+        else:
+            while i < n and not text[i].isspace() and text[i] != ";":
+                i += 1
+            word = text[start:i]
+            if any(op in word for op in ("&&", "|", '"', "\x60")) or word in ("&", ">", ">>", "<"):
+                raise Fault(
+                    "unsupported_operator", "Use then to chain steps or quote a literal.", span=[start, i]
+                )
+            yield Token(word, start, i)
+
+
+OPERATORS = (
+    "is not",
+    "starts with",
+    "ends with",
+    "is below",
+    "is after",
+    "is before",
+    "is",
+    "contains",
+    "matches",
+    "exceeds",
+)
+VECTORS = {"words", "fields", "paths"}
+VARIABLE = VECTORS | {"path", "glob", "text", "field"}
+IDENTIFIER = re.compile(r"[A-Za-z_][A-Za-z0-9_]{0,63}\Z")
+
+
+def validate_syntax(kind, value):
+    if kind in ("int", "natural"):
+        return type(value) is int and int(kind == "int") <= value <= 2**31 - 1
+    if kind == "true":
+        return value is True
+    if kind in VECTORS:
+        return (
+            isinstance(value, list)
+            and 0 < len(value) <= 128
+            and all(validate_syntax("word" if kind == "words" else "path", x) for x in value)
+        )
+    if not isinstance(value, str) or "\0" in value or len(value) > 8192:
+        return False
+    if kind == "name":
+        return IDENTIFIER.fullmatch(value) is not None
+    if kind == "operator":
+        return value in OPERATORS
+    return bool(value) or kind == "word"
+
+
+def value_of(kind, words):
+    if kind == "words":
+        return [w.text for w in words]
+    if kind in ("paths", "fields"):
+        fields, part = [], []
+        for w in words:
+            if w.key == "and":
+                fields.append(" ".join(part))
+                part = []
+            else:
+                part.append(w.text)
+        return fields + [" ".join(part)]
+    text = " ".join(w.text for w in words)
+    if kind in ("int", "natural"):
+        return int(text) if not words[0].quoted and re.fullmatch(r"[0-9]{1,10}", text) else None
+    if kind == "operator":
+        return text.casefold() if all(not x.quoted for x in words) else None
+    return text
+
+
+@lru_cache(maxsize=512)
+def file_words(rules, clauses):
+    """Keep an unfinished connector out of a path, including in a shorter legacy form."""
+    return frozenset(
+        token
+        for rule in rules
+        for token in parts(rule)
+        if isinstance(token, str) and token in ("to", "from", "with", "in", "as")
+    ) | frozenset(parts(c)[0] for c in clauses if c and isinstance(parts(c)[0], str))
+
+
+def match(rule, words, reserved=(), *, whole_source=False):
+    """Bounded backtracking only at a declared connective. Never ask the disk."""
+    pattern = parts(rule)
+    answers = []
+    budget = 1024
+
+    def walk(index, offset, fields):
+        nonlocal budget
+        budget -= 1
+        if budget < 0:
+            raise Fault("ambiguous_arguments", "Quote operands containing connector words.")
+        if index == len(pattern):
+            if offset == len(words):
+                answers.append(fields)
+            return
+        p = pattern[index]
+        if isinstance(p, str):
+            if p.startswith("@"):
+                walk(index + 1, offset, {**fields, p[1:]: True})
+            elif offset < len(words) and p == words[offset].key:
+                walk(index + 1, offset + 1, fields)
+            return
+        if offset >= len(words):
+            return
+        key, kind = p
+        if kind == "glob" and key == "source" and "to" not in pattern and not whole_source:
+            # The legacy positional forms require a single source token,
+            # with the same quote-sensitive expansion as the longer form.
+            ends = (offset + 1,)
+        elif kind in VARIABLE:
+            nxt = pattern[index + 1] if index + 1 < len(pattern) else ""
+            if not nxt or isinstance(nxt, str) and nxt.startswith("@"):
+                ends = (len(words),)
+            else:
+                ends = (
+                    j for j in range(offset + 1, len(words)) if isinstance(nxt, list) or words[j].key == nxt
+                )
+        elif kind == "operator":
+            ends = range(min(offset + 2, len(words)), offset, -1)
+        else:
+            ends = (offset + 1,)
+        for end in ends:
+            chunk = words[offset:end]
+            if (
+                reserved
+                and (
+                    kind in ("glob", "path", "paths")
+                    and key != "topic"
+                    or kind == "word"
+                    and key in ("left", "right", "source", "destination", "path")
+                    or kind == "words"
+                    and key == "arguments"
+                )
+                and any(word.key in reserved for word in chunk)
+            ):
+                continue
+            extra = {}
+            if len(chunk) == 1 and chunk[0].parameter:
+                parameter, declared = chunk[0].parameter
+                if kind in ("path", "glob") and declared in ("tier", "file"):
+                    val = "target"
+                elif kind in ("int", "natural") and declared == "number":
+                    val = 2**31 - 1 if key in ("to", "end") else 1
+                elif kind in ("word", "text") and declared in ("text", "number"):
+                    val = "literal"
+                else:
+                    continue
+                extra["@parameter:" + key] = (parameter, kind)
+            else:
+                if len(chunk) > 1 and any(w.parameter for w in chunk):
+                    continue
+                val = value_of(kind, chunk)
+            if not validate_syntax(kind, val):
+                continue
+            if kind == "glob" and any(not w.quoted and any(c in w.text for c in "*?[") for w in chunk):
+                extra["wildcard"] = True
+            if kind == "path" and key == "path" and len(chunk) == 1 and chunk[0].key == "each":
+                extra["each"] = True
+            if kind in ("path", "glob") and len(chunk) == 2 and chunk[0].key == "value":
+                extra["reference"] = key
+                val = chunk[1].text
+            if kind == "column" and chunk[0].quoted:
+                extra[key + "_literal"] = True
+            if kind == "field" and len(chunk) == 1 and chunk[0].quoted:
+                extra["literal"] = True
+            if kind == "fields" and key == "fields":
+                literals = [w.text for w in chunk if w.quoted and w.text in val]
+                if literals:
+                    extra["literal_fields"] = literals
+            if kind == "text" and key == "value" and len(chunk) == 1 and chunk[0].quoted:
+                extra["quoted_value"] = True
+            if key in ("target", "path") and chunk[0].key == "it" and len(chunk) == 1:
+                extra["it"] = True
+            walk(index + 1, end, {**fields, key: val, **extra})
+            if len(answers) > 1:
+                raise Fault("ambiguous_arguments", "Quote each operand containing connector words.")
+            if kind == "operator" and answers:
+                break
+
+    walk(0, 0, {})
+    return answers[0] if answers else None
+
+
+def shape(rule):
+    result = {}
+    for p in parts(rule):
+        if isinstance(p, list):
+            result[p[0]] = p[1]
+        elif p.startswith("@"):
+            result[p[1:]] = "true"
+    return result
+
+
+def bind(spec, args):
+    if not isinstance(args, dict):
+        raise Fault("invalid_arguments")
+    if spec.legacy and "arguments" in args and not validate_syntax("words", args["arguments"]):
+        raise Fault("invalid_arguments")
+    if spec.legacy and not legacy_accepts(spec.legacy, args.get("arguments", [])):
+        raise Fault("invalid_arguments", spec.legacy["usages"][0])
+    for rule in spec.rules:
+        required = shape(rule)
+        if not required.keys() <= args.keys():
+            continue
+        slots = dict(required)
+        for clause in spec.clauses:
+            extra = shape(clause)
+            if extra.keys() <= args.keys():
+                slots.update(extra)
+        if spec.name == "copy" and required.get("destination") == "word":
+            slots["positional"] = "true"
+        if "glob" in slots.values():
+            slots["wildcard"] = "true"
+        if "path" in slots.values() or "glob" in slots.values():
+            slots["reference"] = "name"
+        if "field" in slots.values():
+            slots["literal"] = "true"
+        for key, kind in tuple(slots.items()):
+            if kind == "column":
+                slots[key + "_literal"] = "true"
+        if "fields" in slots:
+            slots["literal_fields"] = "fields"
+        if slots.get("value") == "text":
+            slots["quoted_value"] = "true"
+        if "path" in slots:
+            slots["each"] = "true"
+        if "path" in slots or "target" in slots:
+            slots["it"] = "true"
+        if all(k in slots and validate_syntax(slots[k], v) for k, v in args.items()):
+            if "reference" in args and (
+                args["reference"] not in required or required[args["reference"]] not in ("path", "glob")
+            ):
+                continue
+            break
+    else:
+        raise Fault("invalid_arguments", "Check the arguments for " + spec.name + ".")
+    for keys in EXCLUSIVE:
+        if sum(k in args for k in keys) > 1:
+            raise Fault("conflicting_clauses")
+    if args.get("from", 0) > args.get("to", 2**31) or args.get("byte", 0) > args.get("end", 2**31):
+        raise Fault("invalid_range")
+    if "format" in args and args["format"].casefold() not in (
+        "text",
+        "bytes",
+        "json",
+        "records",
+        "jsonl",
+        "csv",
+        "tsv",
+        "toml",
+    ):
+        raise Fault("invalid_format")
+    if any(k in args for k in ("kilobytes", "byte")) and any(
+        k in args for k in ("numbers", "lines", "table")
+    ):
+        raise Fault("conflicting_clauses")
+    if "fields" in args and (
+        len(set(args["fields"])) != len(args["fields"])
+        or not set(args.get("literal_fields", ())) <= set(args["fields"])
+    ):
+        raise Fault("invalid_field")
+    if args.get("each") and (spec.name != "read" or args.get("path") != "each"):
+        raise Fault("incompatible_input")
+    if args.get("it") and (args.get("target") != "it" or spec.family != "jobs"):
+        raise Fault("incompatible_input")
+    if args.get("context", 0) > 100 or args.get("depth", 0) > 128:
+        raise Fault("limit_exceeded")
+    if spec.name in ("watch", "follow", "watch system performance") and not (
+        "seconds" in args or "minutes" in args
+    ):
+        raise Fault("duration_required")
+    if spec.name in ("run", "replace", "copy", "move", "rename") and any(
+        args.get(k) == "" for k in ("old", "path", "source", "destination")
+    ):
+        raise Fault("invalid_arguments")
+    if spec.name == "run" and args.get("behind") and ("output" in args or "errors" in args):
+        raise Fault("conflicting_clauses", "Use a foreground run to save captured output.")
+    if spec.name == "save recipe" and not args.get("recipe"):
+        raise Fault("invalid_recipe_name")
+    if spec.name == "split text at" and not args.get("separator"):
+        raise Fault("invalid_arguments", "The separator cannot be empty.")
+    if spec.name in (
+        "total",
+        "add field",
+        "extract words",
+        "extract columns",
+        "summarize by",
+        "treat",
+        "highest",
+        "lowest",
+        "count where",
+    ):
+
+        check(spec.name, args)
+    return args
+
+
+def parse_args(spec, rest):
+    args, upper = {}, len(spec.clauses)
+    while rest and spec.clauses:
+        options = []
+        for index, clause in enumerate(spec.clauses):
+            length = sum(not isinstance(p, str) or not p.startswith("@") for p in parts(clause))
+            if length <= len(rest):
+                value = match(clause, rest[-length:])
+                if value is not None:
+                    options.append((length, -index, value))
+        if not options:
+            break
+        length, negative, value = max(options)
+        if -negative >= upper or value.keys() & args.keys():
+            raise Fault("conflicting_clauses", "Check clause order and repetitions.")
+        upper = -negative
+        args.update(value)
+        rest = rest[:-length]
+    reserved = file_words(spec.rules, spec.clauses)
+    for rule in spec.rules:
+        fields = match(rule, rest, reserved, whole_source=spec.name == "copy" and rule == "{source:glob}")
+        if fields is None:
+            continue
+        if fields.keys() & args.keys():
+            raise Fault("conflicting_clauses")
+        if spec.name == "replace" and "with" not in rule and any(w.key == "with" for w in rest):
+            raise Fault("invalid_arguments", "Use replace old with new in path.")
+        values = {**fields, **args}
+        # Keep parsing independent of the filesystem. Only an unquoted
+        # positional pair is ambiguous with a single existing filename.
+        if (
+            spec.name == "copy"
+            and len(rest) == 2
+            and "destination" in fields
+            and not fields.get("wildcard")
+            and all(not w.quoted and not w.parameter for w in rest)
+        ):
+            values["positional"] = True
+        references = {k[11:]: values.pop(k) for k in tuple(values) if k.startswith("@parameter:")}
+        bound = bind(spec, values)
+        # Only the recipe compiler can supply parameter tokens. Ordinary
+        # typed callers cannot submit an internal slot through bind().
+        if references:
+            bound["_parameters"] = references
+        return bound
+    if any(word.key in reserved for word in rest):
+        raise Fault(
+            "invalid_arguments",
+            "Complete the clause or quote the whole path. Try " + spec.name + " " + usage(spec.rules[0]),
+        )
+    raise Fault("invalid_arguments", "Try " + spec.name + " " + usage(spec.rules[0]))
+
+
+LINKS = ("then", "also", "otherwise", ";")
+
+
+class Language:
+    links = LINKS
+
+    def __init__(self, original=(), services=()):
+        self.specs = entries(original)
+        self.services = {}
+        if services:
+
+            self.services = register(self, services)
+        self.by_id, self.by_name, self.trie = {}, {}, {}
+        for spec in self.specs.values():
+            if spec.id in self.by_id:
+                raise ValueError("duplicate directive ID")
+            self.by_id[spec.id] = spec
+            for name in (spec.name, *spec.aliases):
+                key = name.casefold()
+                if key in self.by_name:
+                    raise ValueError("duplicate name " + key)
+                self.by_name[key] = spec
+                node = self.trie
+                for word in key.split():
+                    node = node.setdefault(word, {})
+                node[""] = spec
+
+        for service in self.services.values():
+            for spec in service.directives:
+                for example in spec.examples:
+                    if self.parse(example)[-1].spec is not spec:
+                        raise ValueError("service example resolves to a different directive")
+
+    @cached_property
+    def digest(self):
+        entries = [s.describe() for s in self.specs.values()]
+        entries.append({"links": LINKS})
+        if self.services:
+            entries.append({"services": {k: v.version for k, v in self.services.items()}})
+        return hashlib.sha256(json.dumps(entries, sort_keys=True).encode()).hexdigest()
+
+    def head(self, words):
+        node, answer = self.trie, (None, 0)
+        for i, word in enumerate(words):
+            if not word.key or word.key not in node:
+                break
+            node = node[word.key]
+            if "" in node:
+                answer = node[""], i + 1
+        return answer
+
+    def complete(self, text):
+        words = list(tokens(text, partial=True))
+        last = max((i for i, w in enumerate(words) if w.key in LINKS), default=-1)
+        prefix = text[words[last].end if last >= 0 else 0 :].casefold().lstrip()
+        if prefix.startswith(("help ", "show requirements for ")):
+            head = "help " if prefix.startswith("help ") else "show requirements for "
+            names=list(self.by_name)
+            if head=="help ":names.extend(("queries","from"))
+            return [head + k for k in names if k.startswith(prefix[len(head) :])]
+        if prefix.startswith("from ") and len(prefix.split(" ", 2)) == 3:
+            begin, name, suffix = prefix.split(" ", 2)
+            return [
+                f"{begin} {name} {k}"
+                for k, v in self.by_name.items()
+                if k.startswith(suffix) and "records" in v.accepts and v.effect == "read"
+            ]
+        proposals = [k for k in self.by_name if k.startswith(prefix)]
+        words = words[last + 1 :]
+        spec, length = self.head(words)
+        if spec and len(words) > length:
+            # Try a representative suffix with the real binder. This omits
+            # repeats, out-of-order clauses and contradictory options.
+            for clause in spec.clauses:
+                sample = " ".join(
+                    p if isinstance(p, str) else "1" if p[1] in ("int", "natural") else "text"
+                    for p in parts(clause)
+                    if not isinstance(p, str) or not p.startswith("@")
+                )
+                suffix = list(tokens(sample))
+                for used in range(min(len(suffix) - 1, len(words) - length - 1), -1, -1):
+                    if used and (
+                        any(w.quoted for w in words[-used:])
+                        or not sample.startswith(" ".join(w.key for w in words[-used:]))
+                    ):
+                        continue
+                    rest = words[length : len(words) - used]
+                    try:
+                        parse_args(spec, rest)
+                        parse_args(spec, rest + suffix)
+                    except Fault:
+                        continue
+                    proposals.append(usage(clause))
+                    break
+        return list(dict.fromkeys(proposals))
+
+    def parse(self, text, *, parameters=None):
+        result, words, link = [], [], "start"
+        for token in [*tokens(text), Token(";", len(text), len(text))]:
+            if token.key not in LINKS:
+                words.append(token)
+                if len(words) > 256:
+                    raise Fault("limit_exceeded")
+                continue
+            if not words:
+                if token.key != ";" or link in ("then", "also", "otherwise"):
+                    raise Fault("missing_step", span=[token.start, token.end])
+                continue
+            if words[0].key == "from" and len(words) >= 3:
+                if link not in ("start", "also", ";") or words[1].parameter:
+                    raise Fault("invalid_arguments")
+                source = self.by_name["show value"]
+                result.append(
+                    Step(
+                        source,
+                        bind(source, {"name": words[1].text}),
+                        link,
+                        (words[0].start, words[1].end),
+                        "show value",
+                    )
+                )
+                words = words[2:]
+                spec, _ = self.head(words)
+                if not spec or "records" not in spec.accepts or spec.effect != "read":
+                    raise Fault("incompatible_input")
+                link = "then"
+            spec, n = self.head(words)
+            span = (words[0].start, words[-1].end)
+            if not spec:
+                raise Fault("unknown_directive", span=span)
+            try:
+                rest = words[n:]
+                if parameters:
+                    rest = parameter_tokens(rest, parameters)
+                args = parse_args(spec, rest)
+            except Fault as error:
+                error.fields.setdefault("span", span)
+                raise
+            result.append(Step(spec, args, link, span, text[span[0] : words[n - 1].end]))
+            link, words = token.key, []
+        return self.check(result)
+
+    def call(self, data):
+        steps = []
+        calls = data.get("steps") if isinstance(data, dict) and set(data) == {"steps"} else [data]
+        if not isinstance(calls, list):
+            raise Fault("invalid_call")
+        for index, item in enumerate(calls):
+            if (
+                not isinstance(item, dict)
+                or set(item) - {"id", "args", "link"}
+                or not isinstance(item.get("id"), str)
+            ):
+                raise Fault("invalid_call")
+            spec = self.by_id.get(item["id"])
+            if not spec:
+                raise Fault("unknown_directive")
+            args = bind(spec, item.get("args", {}))
+            link = item.get("link", "then" if index else "start")
+            steps.append(Step(spec, args, link, (), spec.name))
+        return self.check(steps)
+
+    @staticmethod
+    def check(steps):
+        if not steps or len(steps) > 64:
+            raise Fault("invalid_chain")
+        previous = None
+        together = any(step.link == "also" for step in steps)
+        for step in steps:
+            if together and (step.link in ("otherwise", ";") or step.spec.effect != "read"):
+                raise Fault(
+                    "independent_reads_only",
+                    "Use also between read-only chains. Use then for a dependent change.",
+                    span=step.span,
+                )
+            if step.link not in (("start",) if previous is None else LINKS):
+                raise Fault("invalid_chain", span=step.span)
+            if step.link == "otherwise" and previous.link == "otherwise":
+                raise Fault("invalid_chain", span=step.span)
+            need = step.spec.accepts
+            if step.args.get("it"):
+                need = ("operation",)
+            if step.args.get("each"):
+                need = ("path",)
+            if need:
+                if step.link != "then":
+                    raise Fault("input_required", span=step.span)
+                kind = previous.spec.returns
+                if not (kind in need or "records" in need and kind not in ("change", "legacy")):
+                    raise Fault("incompatible_input", span=step.span)
+            previous = step
+        return steps
+
+
+def parameter_tokens(words, parameters):
+    """Bind a declared recipe input to one slot. Never parse its run-time value."""
+    output = []
+    index = 0
+    while index < len(words):
+        word = words[index]
+        if (
+            word.key == "value"
+            and index + 1 < len(words)
+            and not words[index + 1].quoted
+            and words[index + 1].text in parameters
+        ):
+            name = words[index + 1].text
+            output.append(Token(name, word.start, words[index + 1].end, True, (name, parameters[name])))
+            index += 2
+        else:
+            output.append(word)
+            index += 1
+    return output
+
+
+# Explicit per-session state and target resolution, including test-only rooted filesystems.
+
+MIB = 1024 * 1024
+LIMITS = {
+    "frame": 16 * 1024,
+    "event": 32 * 1024,
+    "page": 64 * 1024,
+    "page_rows": 200,
+    "steps": 64,
+    "rows": 100000,
+    "file": 16 * MIB,
+    "total": 64 * MIB,
+    "output": 32 * MIB,
+    "values": 8 * MIB,
+    "selection": 4096,
+    "changes": 1024,
+    "seconds": 600,
+    "input": 8 * MIB,
+    "retention": 300,
+    "arguments": 6,
+    "argument_bytes": 256,
+    "context": 100,
+    "cursors": 16,
+    "plans": 32,
+    "plan_seconds": 120,
+    "receipt_keys": 1024,
+    "receipts": 128,
+    "requests": 8192,
+    "journal_bytes": 96 * MIB,
+    "journal_changes": 128,
+    "text_characters": 8192,
+    "tokens_per_step": 256,
+    "uploads": 4,
+    "queue": 16,
+}
+
+
+def encode(value):
+    return json.dumps(value, ensure_ascii=False, allow_nan=False, separators=(",", ":"), default=str).encode()
+
+
+def digest(data):
+    return hashlib.sha256(data).hexdigest()
+
+
+def ident(prefix):
+    return prefix + uuid.uuid4().hex[:16]
+
+
+def inside(path, root):
+    return (path if isinstance(path, Path) else Path(path)).is_relative_to(root)
+
+
+def statkey(st):
+    return (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns if os.name == "posix" else 0)
+
+
+def stamp(path):
+    try:
+        return statkey(os.stat(path, follow_symlinks=False))
+    except FileNotFoundError:
+        return None
+
+
+def revision(key):
+    return "-".join(format(x, "x") for x in key) if key else None
+
+
+def seconds(args, default=30):
+    value = args.get("seconds", args.get("minutes", 0) * 60 or default)
+    if value > LIMITS["seconds"]:
+        raise Fault("limit_exceeded", "The maximum duration is 10 minutes.")
+    return value
+
+
+@dataclass
+class Result:
+    items: object = field(default_factory=list)
+    code: str = "done"
+    status: str = "ok"
+    data: dict = field(default_factory=dict)
+    predicate: bool = True
+    schema: str = "record"
+    versions: dict = field(default_factory=dict)
+
+
+def result(items=(), code="done", *, status="ok", predicate=True, schema="record", **data):
+    return Result(items, code, status, data, predicate, schema)
+
+
+def failure(error):
+    if isinstance(error, Fault):
+        return result(code=error.code, status=error.status, message=str(error), **error.fields)
+    if isinstance(error, PermissionError):
+        return result(code="permission_denied", status="denied", message="Permission denied.")
+    if isinstance(error, FileNotFoundError):
+        code = "not_found"
+    elif isinstance(error, FileExistsError):
+        code = "already_exists"
+    elif isinstance(error, NotADirectoryError):
+        code = "not_a_tier"
+    elif isinstance(error, IsADirectoryError):
+        code = "not_a_file"
+    elif isinstance(error, UnicodeError):
+        code = "invalid_encoding"
+    elif isinstance(error, OSError):
+        code = "io_error"
+    elif isinstance(error, (ValueError, ArithmeticError, RecursionError)):
+        code = "invalid_data"
+    else:
+        code = "internal_error"
+    if isinstance(error, OSError):
+        message = error.strerror or code.replace("_", " ")
+    else:
+        message = str(error)[:256] or code.replace("_", " ")
+    return result(code=code, status="failed", message=message)
+
+
+class Context:
+    """A host adapter supplies authenticated T1OS services. Tests must supply a root."""
+
+    def __init__(self, *, root=None, host=None, gui=False, language=None):
+        if host is None and root is None:
+            raise ValueError("Brick needs a service adapter or an explicit test root")
+        self.host, self.gui = host, gui
+        self.session = ident("S")
+        self.root = Path(root or "/").resolve(strict=True)
+        self.cwd = Path.cwd() if host else self.root
+        self.language = language or Language(host.DIRECTIVESPECS if host else ())
+        self.previous = None
+        self.saved = {}
+        self.environment = {}
+        self.values = {}
+        self.value_schemas = {}
+        self.incoming_schema = None
+        self.path_fields = None
+        self.plans = OrderedDict()
+        self.receipts = OrderedDict()
+        self.cursors = OrderedDict()
+        self.uploads = {}
+        self.runs = {}
+        self.jobs = {}
+        self.deleted = []
+        self.last = None
+        self.variables = {}
+        self.errors = []
+        self.failures = []
+        self.outputs = []
+        self.cancel = threading.Event()
+        self.stop = threading.Event()
+        self.input = None
+        self.id = None
+        self.principal = self.identity()
+        self.state_parent = Path(host.HISTFILE).parent if host else self.root
+        self.state = self.state_parent / (".brick2-" + self.principal[0])
+        self.drives = {}
+        self.refresh()
+        self.begin()
+
+    def identity(self):
+        if not self.host:
+            return ("test", 0)
+        try:
+            api = self.host.rubbishapi
+            return (api.getusername(), stamp(api.SESSIONIDENTITYFILE))
+        except (OSError, RuntimeError):
+            return ("signed-out", None)
+
+    def verify(self):
+        if self.identity() != self.principal or self.principal[1] is None:
+            raise Fault("session_required", status="denied")
+
+    def refresh(self):
+        if self.host:
+            self.host.loaddrives()
+            self.drives = {i: Path(v["root"]) for i, v in self.host.DRIVES.items()}
+        else:
+            self.drives = {1: self.root}
+        self.drive_order = sorted(self.drives, key=lambda i: len(self.drives[i].parts), reverse=True)
+
+    def begin(self):
+        self.bytes = self.entries = 0
+        self.versions = {}
+        self.links = {}
+        self.started = time.monotonic()
+        self.deadline = self.started + LIMITS["seconds"]
+
+    def tick(self, size=0, count=0):
+        if self.cancel.is_set() or self.stop.is_set():
+            raise Fault("cancelled", status="cancelled")
+        if time.monotonic() > self.deadline:
+            raise Fault("timed_out", status="timed_out")
+        self.bytes += size
+        self.entries += count
+        if self.bytes > LIMITS["total"] or self.entries > LIMITS["rows"]:
+            raise Fault("limit_exceeded")
+
+    def pause(self, delay):
+        self.cancel.wait(max(0, delay))
+        self.tick()
+
+    def drive(self, path):
+        for number in self.drive_order:
+            if inside(path, self.drives[number]):
+                return number
+        raise Fault("outside_drive", status="denied")
+
+    def display(self, path=None):
+        target = self.cwd if path is None else path if isinstance(path, Path) else Path(path)
+        number = self.drive(target)
+        relative = target.relative_to(self.drives[number]).as_posix()
+        return str(number) + "/" + (relative if relative != "." else "")
+
+    def resolve(self, name, *, write=False, links=True):
+        if not isinstance(name, str) or not name or "\0" in name:
+            raise Fault("invalid_path")
+        number = self.drive(self.cwd)
+        match = re.match(r"^([0-9]+)/", name)
+        if match:
+            number = int(match[1])
+            name = "/" + name[match.end() :]
+        root = self.drives.get(number)
+        if root is None:
+            raise Fault("drive_unavailable", drive=number)
+        target = root if name.startswith("/") else self.cwd
+        for part in name.split("/"):
+            if part in ("", "."):
+                continue
+            if part == "..":
+                if target == root:
+                    raise Fault("outside_drive", status="denied")
+                target = target.parent
+                continue
+            if os.name == "nt" and ("\\" in part or ":" in part or os.path.isreserved(part)):
+                raise Fault("invalid_path")
+            target /= part
+        self.authorize(target, write)
+        if links and self.host and "\\" not in str(target) and str(target) == str(target).strip():
+            effective, error = self.host.resolvearraylink(str(target))
+            if error:
+                raise Fault("invalid_link", str(error))
+            if Path(effective) != target:
+                if write:
+                    raise Fault("link_target_required", "Name the effective target explicitly.")
+                self.record(target)
+                self.links[self.display(target)] = self.display(effective)
+                target = Path(effective)
+                self.authorize(target)
+        return target
+
+    def private(self, target):
+        """A journal is never a normal shell target, including another login's state."""
+        parent = self.state_parent
+        if not inside(target, parent):
+            return False
+        parts = target.relative_to(parent).parts
+        return bool(parts and parts[0].casefold().startswith(".brick2-"))
+
+    def _scope(self, target, write=False):
+        """Check the path and drive before looking up any final entry."""
+        if ".." in target.parts or not target.is_absolute() or self.private(target):
+            raise Fault("protected_target", status="denied")
+        drive = self.drive(target)
+        if hasattr(self, "workspace") and not inside(target, self.workspace):
+            raise Fault("outside_workspace", status="denied")
+        if not self.host:
+            if target.resolve(strict=False) != target or not inside(target, self.root):
+                raise Fault("outside_drive", status="denied")
+        elif write or hasattr(self, "workspace"):
+            self.check_components(target)
+        return drive
+
+    def check_components(self, target):
+        if target.resolve(strict=False) != target:
+            raise Fault("link_target_required", status="denied")
+
+    def metadata(self, path):
+        """Use one non-following lookup for both link policy and revision data."""
+        self._scope(path)
+        info = path.stat(follow_symlinks=False)
+        if stat.S_ISLNK(info.st_mode):
+            raise Fault("link_target_required", status="denied")
+        return info
+
+    def authorize(self, target, write=False):
+        if not isinstance(target, Path):
+            target = Path(target)
+        drive = self._scope(target, write)
+        if self.host and target.is_symlink():
+            raise Fault("link_target_required", status="denied")
+        if write:
+            self.verify()
+            if target in self.drives.values() or inside(self.state, target):
+                raise Fault("protected_target", status="denied")
+            if self.host:
+                if self.host.DRIVES[drive].get("read_only"):
+                    raise Fault("read_only_drive", status="denied")
+                if not self.host.bricklsmmutationallowed(str(target)):
+                    raise Fault("permission_denied", status="denied")
+                # Recheck the exact spelling as the original resolver normalises
+                # whitespace and backslashes.
+                if not self.host.arch.check(str(target)):
+                    raise Fault("permission_denied", status="denied")
+        return target
+
+    def record(self, path, key=None):
+        if not isinstance(path, Path):
+            path = Path(path)
+        key = stamp(path) if key is None else key
+        if self.versions.setdefault(path, key) != key:
+            raise Fault("stale_revision", path=self.display(path))
+        return key
+
+    def recheck(self, versions, code="stale_revision"):
+        for path, key in versions.items():
+            try:
+                current = statkey(self.metadata(path))
+            except FileNotFoundError:
+                current = None
+            if current != key:
+                raise Fault(code, path=self.display(path))
+
+    def open(self, path, *, observed=None):
+        try:
+            info = self.metadata(path) if observed is None or not hasattr(self, "open_observed") else observed
+        except FileNotFoundError:
+            raise Fault("not_found", path=self.display(path)) from None
+        if not stat.S_ISREG(info.st_mode):
+            raise Fault("not_a_file", path=self.display(path))
+        key = self.record(path, statkey(info))
+        if observed is not None and hasattr(self, "open_observed"):
+            fd = self.open_observed(path)
+        else:
+            fd = os.open(path, os.O_RDONLY | getattr(os, "O_BINARY", 0) | getattr(os, "O_NOFOLLOW", 0))
+        if statkey(os.fstat(fd)) != key:
+            os.close(fd)
+            raise Fault("stale_revision", path=self.display(path))
+        return os.fdopen(fd, "rb")
+
+    def read(self, path, maximum=LIMITS["file"]):
+        data = bytearray()
+        with self.open(path) as f:
+            while chunk := f.read(65536):
+                if len(data) + len(chunk) > maximum:
+                    raise Fault("file_too_large", path=self.display(path))
+                self.tick(len(chunk))
+                data.extend(chunk)
+        self.record(path)
+        return bytes(data)
+
+    def keep(self, name, rows):
+        if name not in self.values and len(self.values) >= 128:
+            raise Fault("limit_exceeded")
+        size = sum(len(encode(v)) for k, v in self.values.items() if k != name)
+        if size + len(encode(rows)) > LIMITS["values"]:
+            raise Fault("limit_exceeded")
+        self.values[name] = tuple(rows)
+        self.value_schemas[name] = self.incoming_schema
+
+
+# Shared ZIP/tar name checks for Brick and Array. No extraction or GUI imports.
+
+class Members:
+    def __init__(self, max_files, max_size, max_total, max_ratio):
+        self.max_files, self.max_size = max_files, max_size
+        self.max_total, self.max_ratio = max_total, max_ratio
+        self.entries, self.directories = {}, {}
+        self.total = 0
+
+    def add(self, name, tier, size, compressed=None):
+        if not isinstance(name, str) or len(name.encode()) > 4096 or "\\" in name or "\0" in name:
+            raise ValueError("invalid archive member")
+        if tier:
+            name = name.removesuffix("/")
+        bits = name.split("/")
+        if (
+            len(bits) > 128
+            or re.match(r"^[a-zA-Z]:", name)
+            or any(
+                s in ("", ".", "..") or len(s.encode()) > 255 or any(ord(ch) < 32 for ch in s) for s in bits
+            )
+        ):
+            raise ValueError("unsafe archive path")
+        if (
+            len(self.entries) >= self.max_files
+            or not 0 <= size <= self.max_size
+            or self.total + size > self.max_total
+            or tier
+            and size
+            or compressed is not None
+            and size > max(65536, compressed * self.max_ratio)
+        ):
+            raise ValueError("archive expansion limit")
+        for index in range(len(bits)):
+            spelling = "/".join(bits[: index + 1])
+            key = unicodedata.normalize("NFC", spelling).casefold()
+            folder = index < len(bits) - 1 or tier
+            if key in self.entries and (index == len(bits) - 1 or not self.entries[key]):
+                raise ValueError("archive name collision")
+            if key in self.directories and (not folder or self.directories[key] != spelling):
+                raise ValueError("archive name collision")
+            if folder:
+                self.directories[key] = spelling
+        self.entries[key] = tier
+        self.total += size
+        return name
+
+    def zip(self, info):
+        mode = stat.S_IFMT(info.external_attr >> 16)
+        if (
+            info.flag_bits & 1
+            or mode not in (0, stat.S_IFDIR, stat.S_IFREG)
+            or info.orig_filename != info.filename
+        ):
+            raise ValueError("unsupported archive member")
+        return self.add(info.filename, info.is_dir(), info.file_size, info.compress_size)
+
+
+# Local publication capabilities and bounded I/O workers shared by Brick and Lintel.
+
+_pool = None
+_owner = None
+_guard = threading.Lock()
+
+
+def io_workers():
+    global _pool, _owner
+    with _guard:
+        if _owner != os.getpid() or _pool is None:
+            _pool = ThreadPoolExecutor(max_workers=8, thread_name_prefix="brick-sync")
+            _owner = os.getpid()
+        return _pool
+
+
+def join_workers(futures):
+    """Every submitted descriptor must be released before compensation starts."""
+    wait(futures)
+    for future in futures:
+        future.result()
+
+
+def supports_local_journal(ctx, parents):
+    """Only tested local Linux filesystems with the same device as private state."""
+    if not sys.platform.startswith("linux"):
+        return False
+    if ctx.host and ctx.host.DRIVES[1].get("overlay"):
+        return False
+    if any(ctx.drive(path) != 1 for path in parents):
+        return False
+    device = ctx.drives[1].stat().st_dev
+    if any(path.stat().st_dev != device for path in (*parents, ctx.state)):
+        return False
+    return ext_filesystem(ctx.state)
+
+
+def ext_filesystem(path):
+    if not sys.platform.startswith("linux"):
+        return False
+    try:
+        import ctypes
+
+        libc = ctypes.CDLL(None, use_errno=True)
+        buf = ctypes.create_string_buffer(512)
+        if libc.statfs(os.fsencode(path), ctypes.byref(buf)) != 0:
+            return False
+        return ctypes.c_long.from_buffer(buf).value == 0xEF53
+    except (AttributeError, ImportError, OSError):
+        return False
+
+
+def sync_parent(path):
+    fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
+# One bounded append-only segment per local change. No shared tail or writable index.
+
+SEGMENT_PREFIX = b"BRICK3 "
+SEGMENT_LIMIT = LIMITS["journal_bytes"]
+
+
+def invalid_segment():
+    raise Fault("invalid_journal")
+
+
+def segment_frame(sequence, previous, cid, phase, data):
+    payload = encode([sequence, previous, cid, phase, data])
+    checksum = digest(payload)
+    return SEGMENT_PREFIX + checksum.encode("ascii") + b" " + payload + b"\n", checksum
+
+
+def apply_frame(doc, phase, data):
+    entries = doc["entries"]
+    tree = doc.get("tree")
+    if phase == "owned":
+        if tree is None or "identity" in tree or not isinstance(data, list) or len(data) != 2:
+            invalid_segment()
+        tree["identity"] = data
+        return
+    if not isinstance(data, list) or len(data) != len(entries):
+        invalid_segment()
+    if phase == "prepared":
+        if tree is not None:
+            if "identity" not in tree:
+                invalid_segment()
+            tree["ready"] = True
+        for entry, item in zip(entries, data):
+            if not isinstance(item, list) or len(item) != 2:
+                invalid_segment()
+            staged, attrs = item
+            if (
+                not valid_stamp(staged)
+                or not isinstance(attrs, list)
+                or len(attrs) != 4
+                or not all(type(x) is int for x in attrs)
+            ):
+                invalid_segment()
+            entry.update(state="publishing", staged=staged, attributes=attrs)
+    elif phase == "committed":
+        for entry, rev in zip(entries, data):
+            if not valid_stamp(rev) or rev[:4] != entry["staged"][:4]:
+                invalid_segment()
+            entry.update(state="committed", revision=rev)
+        doc["state"] = "committed"
+    else:
+        invalid_segment()
+
+
+def valid_stamp(stamp):
+    return (
+        isinstance(stamp, list)
+        and len(stamp) == 5
+        and type(stamp[0]) in (int, str)
+        and all(type(x) is int for x in stamp[1:])
+    )
+
+
+def load_segment(raw, cid, active):
+    """A torn final append is recoverable only while the active marker exists."""
+    if not raw.startswith(SEGMENT_PREFIX):
+        return json.loads(raw), False
+    if len(raw) > SEGMENT_LIMIT:
+        invalid_segment()
+    doc = None
+    previous = ""
+    expected = "intent"
+    for index, line in enumerate(raw.splitlines(keepends=True)):
+        if not line.endswith(b"\n"):
+            if not active or doc is None or expected is None:
+                invalid_segment()
+            break
+        if not line.startswith(SEGMENT_PREFIX):
+            invalid_segment()
+        checksum, _, payload = line[len(SEGMENT_PREFIX) : -1].partition(b" ")
+        if checksum != digest(payload).encode("ascii"):
+            invalid_segment()
+        record = json.loads(payload)
+        if not isinstance(record, list) or len(record) != 5 or record[:4] != [index, previous, cid, expected]:
+            invalid_segment()
+        previous = checksum.decode("ascii")
+        data = record[4]
+        if expected == "intent":
+            doc = data
+            if (
+                not isinstance(doc, dict)
+                or doc.get("state") != "pending"
+                or doc.get("id") != cid
+                or not isinstance(doc.get("entries"), list)
+                or not doc["entries"]
+                or not all(isinstance(v, dict) and v.get("state") == "unchanged" for v in doc["entries"])
+            ):
+                invalid_segment()
+            expected = "owned" if "tree" in doc else "prepared"
+        elif expected:
+            apply_frame(doc, expected, data)
+            expected = {"owned": "prepared", "prepared": "committed", "committed": None}[expected]
+        else:
+            invalid_segment()
+    if not doc or (expected is not None and not active):
+        invalid_segment()
+    return doc, True
+
+
+class Segment:
+    """Append deltas to a durably installed intent. Before-images occur only once."""
+
+    def __init__(self, path, doc, install):
+        self.path = path
+        self.cid = doc["id"]
+        raw, self.last = segment_frame(0, "", self.cid, "intent", doc)
+        self.position = len(raw)
+        self.number = 1
+        self.uncertain = False
+        install(path, raw)
+        self.inode = path.stat(follow_symlinks=False).st_ino
+
+    def append(self, phase, values):
+        raw, checksum = segment_frame(self.number, self.last, self.cid, phase, values)
+        if self.position + len(raw) > SEGMENT_LIMIT:
+            raise Fault("journal_full")
+        fd = os.open(self.path, os.O_WRONLY | os.O_APPEND | os.O_NOFOLLOW)
+        try:
+            info = os.fstat(fd)
+            if (
+                not stat.S_ISREG(info.st_mode)
+                or info.st_ino != self.inode
+                or info.st_size != self.position
+                or info.st_nlink != 1
+                or info.st_uid != os.geteuid()
+                or info.st_mode & 0o077
+            ):
+                invalid_segment()
+            self.uncertain = phase == "committed"
+            view = memoryview(raw)
+            while view:
+                n = os.write(fd, view)
+                if not n:
+                    raise OSError("short journal write")
+                view = view[n:]
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+        self.last = checksum
+        self.position += len(raw)
+        self.number += 1
+        self.uncertain = False
+
+    def prepare(self, doc):
+        self.append("prepared", [[e["staged"], e["attributes"]] for e in doc["entries"]])
+
+    def commit(self, doc):
+        self.append("committed", [e["revision"] for e in doc["entries"]])
+
+
+# Revision-bound plans, same-tier publication and compensating change sets.
+
+LOCK = threading.RLock()
+DIRECTORY = object()
+CHANGES = LIMITS["journal_changes"]
+QUOTA = LIMITS["journal_bytes"]
+
+
+def syncdir(path):
+    if os.name == "nt":
+        return
+    fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        try:
+            os.fsync(fd)
+        except OSError as error:
+            if error.errno not in (errno.EINVAL, errno.ENOTSUP) or ext_filesystem(path):
+                raise
+    finally:
+        os.close(fd)
+
+
+def state_dir(ctx):
+    ctx.verify()
+    if ctx.host and not ctx.host.bricklsmmutationallowed(str(ctx.state)):
+        raise Fault("permission_denied", status="denied")
+    try:
+        ctx.state.mkdir(mode=0o700)
+    except FileExistsError:
+        pass
+    else:
+        syncdir(ctx.state.parent)
+    info = ctx.state.lstat()
+    if not stat.S_ISDIR(info.st_mode) or (
+        os.name != "nt" and (info.st_mode & 0o077 or info.st_uid != os.geteuid())
+    ):
+        raise Fault("unsafe_journal", status="denied")
+    return ctx.state
+
+
+@contextlib.contextmanager
+def locked(ctx):
+    with LOCK:
+        folder = state_dir(ctx)
+        fd = os.open(
+            folder / "writer.lock",
+            os.O_RDWR | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0),
+            0o600,
+        )
+        try:
+            if os.name == "posix":
+                import fcntl
+
+                while True:
+                    try:
+                        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                        break
+                    except BlockingIOError:
+                        ctx.pause(0.025)
+            elif os.name == "nt":
+                import msvcrt
+
+                while True:
+                    try:
+                        msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
+                        break
+                    except OSError as error:
+                        if error.errno not in (errno.EACCES, errno.EDEADLK):
+                            raise
+                        ctx.pause(0.025)
+            yield
+        finally:
+            os.close(fd)
+
+
+def stage(path, data, mode, *, temporary=None, during_sync=None):
+    temporary = temporary or path.with_name(".brick-" + ident("T"))
+    with open(temporary, "xb", opener=lambda name, flags: os.open(name, flags, 0o600)) as stream:
+        try:
+            stream.write(data)
+            stream.flush()
+            if hasattr(os, "fchmod"):
+                os.fchmod(stream.fileno(), mode & 0o777)
+            if during_sync is None:
+                os.fsync(stream.fileno())
+            else:
+                # Both barriers must complete before we return a publishable name.
+                data_sync = io_workers().submit(os.fsync, stream.fileno())
+                try:
+                    during_sync(temporary)
+                finally:
+                    data_sync.result()
+        except BaseException:
+            stream.close()
+            temporary.unlink(missing_ok=True)
+            raise
+    return temporary
+
+
+def persist(path, record):
+    persist_after(path, record, None)
+
+
+def persist_after(path, record, parent):
+    # Installing the terminal record must follow both the data directory
+    # flush and the record's own file sync. They may run concurrently.
+    fence = None if parent is None else lambda _: syncdir(parent)
+    tmp = stage(path, encode(record), 0o600, during_sync=fence)
+    try:
+        os.replace(tmp, path)
+        syncdir(path.parent)
+    finally:
+        tmp.unlink(missing_ok=True)
+
+
+def publish_new(temp, path):
+    rename_exclusive(temp, path)
+
+
+def rename_exclusive(temp, path):
+    if os.name == "nt":
+        os.rename(temp, path)
+        return
+    # Linux provides an atomic no-clobber rename even on filesystems where
+    # hard links are unavailable. Fall back only to an exclusive hard link.
+    import ctypes
+
+    libc = ctypes.CDLL(None, use_errno=True)
+    if hasattr(libc, "renameat2"):
+        if libc.renameat2(-100, os.fsencode(temp), -100, os.fsencode(path), 1) == 0:
+            return
+        error = ctypes.get_errno()
+        if error not in (errno.ENOSYS, errno.EINVAL, errno.ENOTSUP):
+            raise OSError(error, os.strerror(error), str(path))
+    os.link(temp, path, follow_symlinks=False)
+    temp.unlink()
+
+
+def fingerprint(value):
+    return None if value is None else "tier" if value is DIRECTORY else digest(value)
+
+
+def snapshot(ctx, path):
+    key = stamp(path)
+    if key is None:
+        return None
+    if path.is_dir():
+        return DIRECTORY
+    return ctx.read(path)
+
+
+def step_log(ctx, change):
+    return ctx.state / (change + ".active")
+
+
+def prepared_path(path, change, number):
+    return path.with_name(f".brick-{change}-{number}.tmp")
+
+
+def progress(log, number, entry):
+    """Append one short state transition rather than rewriting every before-image."""
+    row = [
+        number,
+        entry["state"],
+        entry.get("staged"),
+        entry.get("revision"),
+        entry.get("attributes"),
+    ]
+    log.write(encode(row) + b"\n")
+    log.flush()
+    os.fsync(log.fileno())
+
+
+def replay_log(ctx, doc):
+    path = step_log(ctx, doc["id"])
+    if doc["state"] != "pending" or not path.exists():
+        return
+    if path.is_symlink() or path.stat().st_size > 1024 * 1024:
+        raise Fault("invalid_journal")
+    for line in path.read_bytes().splitlines(keepends=True):
+        if not line.endswith(b"\n"):
+            break  # a torn trailing record never authorises another publish
+        index, state, temp, published, *attributes = json.loads(line)
+        if (
+            type(index) is not int
+            or not 0 <= index < len(doc["entries"])
+            or state not in ("publishing", "committed")
+        ):
+            raise Fault("invalid_journal")
+        doc["entries"][index].update(
+            state=state,
+            staged=temp,
+            revision=published,
+            attributes=attributes[0] if attributes else None,
+        )
+
+
+def pending(ctx):
+    """Detect interrupted changes without letting a read request modify user files."""
+    if not ctx.state.is_dir():
+        return []
+    keys = [path.stem for path in ctx.state.glob("C*.active")]
+    if not keys:
+        return []
+    found = []
+    with locked(ctx):
+        # Old failed reservations can leave orphan markers. Only real
+        # pending records count against the retention bound.
+        for key in keys:
+            path = step_log(ctx, key)
+            if path.exists() and path.with_suffix(".json").is_file():
+                doc = read_record(ctx, key)
+                if doc["state"] in ("pending", "recovery_required"):
+                    found.append(key)
+                    if len(found) == CHANGES:
+                        break
+    return found
+
+
+def read_record(ctx, change):
+    ctx.verify()
+    if not re.fullmatch("C[0-9a-f]{16}", change):
+        raise Fault("invalid_change")
+    path = state_dir(ctx) / (change + ".json")
+    if path.is_symlink() or path.stat().st_size > QUOTA:
+        raise Fault("invalid_journal")
+    doc, segmented = load_segment(path.read_bytes(), change, step_log(ctx, change).exists())
+    if (
+        not isinstance(doc, dict)
+        or doc.get("user") != ctx.principal[0]
+        or doc.get("id") != change
+        or doc.get("v") not in (1, 2)
+        or doc.get("state") not in ("pending", "recovery_required", "committed", "rolled_back")
+        or not isinstance(doc.get("entries"), list)
+        or len(doc["entries"]) > LIMITS["changes"]
+        or not isinstance(doc.get("paths"), list)
+        or len(doc["paths"]) != len(doc["entries"])
+    ):
+        raise Fault("invalid_journal")
+    for entry, row in zip(doc["entries"], doc["paths"]):
+        if (
+            not isinstance(entry, dict)
+            or not isinstance(row, dict)
+            or not isinstance(entry.get("path"), str)
+            or not re.match(r"^[0-9]+/", entry["path"])
+            or any(k not in entry or entry[k] != row.get(k) for k in ("path", "before", "after"))
+            or entry.get("state")
+            not in (
+                "unchanged",
+                "publishing",
+                "committed",
+                "rolled_back",
+                "recovery_required",
+            )
+            or type(entry.get("mode")) is not int
+            or not 0 <= entry["mode"] <= 0o7777
+        ):
+            raise Fault("invalid_journal")
+    if "tree" in doc or doc["v"] == 2:
+        tree = doc.get("tree")
+        if (
+            doc["v"] != 2
+            or doc.get("directive") != "unpack"
+            or not doc["entries"]
+            or not isinstance(tree, dict)
+            or set(tree) - {"parent", "identity", "ready"}
+            or "parent" not in tree
+            or any(
+                not isinstance(tree[key], list) or len(tree[key]) != 2 or type(tree[key][1]) is not int
+                for key in ("parent", "identity")
+                if key in tree
+            )
+            or ("ready" in tree and (tree["ready"] is not True or "identity" not in tree))
+            or (doc["state"] == "committed" and not tree.get("ready"))
+            or any(
+                entry.get("before") is not None
+                or entry.get("original") is not None
+                or (
+                    entry.get("after") != "tier"
+                    and not re.fullmatch(r"[0-9a-f]{64}", str(entry.get("after")))
+                )
+                or (
+                    tree.get("ready")
+                    and (not isinstance(entry.get("staged"), list) or len(entry["staged"]) != 5)
+                )
+                for entry in doc["entries"]
+            )
+            or doc["entries"][0].get("after") != "tier"
+        ):
+            raise Fault("invalid_journal")
+    elif not segmented:
+        replay_log(ctx, doc)
+    return doc
+
+
+def public(doc):
+    row = {k: doc[k] for k in ("id", "time", "state", "directive", "paths")}
+    if doc["state"] == "recovery_required":
+        row["conflicts"] = [
+            {"path": e["path"], "code": e["conflict"]} for e in doc["entries"] if "conflict" in e
+        ]
+    return row
+
+
+def list_records(ctx):
+    if ctx.state.exists():
+        for key in sorted(
+            state_dir(ctx).glob("C*.json"),
+            key=lambda p: p.stat().st_mtime_ns,
+            reverse=True,
+        ):
+            yield read_record(ctx, key.stem)
+
+
+def checkpoint(ctx):
+    """Flatten completed segments before a downgrade, with the writer quiescent.
+
+    Each change is its own segment. Atomic replacement leaves either a
+    verifiable segment or an equivalent legacy record after interruption.
+    """
+    with locked(ctx):
+        paths = sorted(ctx.state.glob("C*.json"))
+        for path in paths:
+            doc = read_record(ctx, path.stem)
+            if doc["state"] in ("pending", "recovery_required"):
+                raise Fault("recovery_required", change=path.stem)
+        for path in paths:
+            with path.open("rb") as stream:
+                if stream.read(len(SEGMENT_PREFIX)) != SEGMENT_PREFIX:
+                    continue
+            doc = read_record(ctx, path.stem)
+            persist(path, doc)
+            if read_record(ctx, path.stem) != doc:
+                raise Fault("invalid_journal")
+            step_log(ctx, path.stem).unlink(missing_ok=True)
+        syncdir(ctx.state)
+
+
+def space(ctx, required):
+    with os.scandir(ctx.state) as scan:
+        records = [
+            (e.stat(follow_symlinks=False).st_mtime_ns, e.name, e.stat(follow_symlinks=False).st_size)
+            for e in scan
+            if e.name.startswith("C") and e.name.endswith(".json")
+        ]
+    total = sum(v[2] for v in records)
+    count = len(records)
+    if total + required <= QUOTA and count < CHANGES:
+        return
+    for _, name, size in sorted(records):
+        path = ctx.state / name
+        if total + required <= QUOTA and count < CHANGES:
+            return
+        doc = read_record(ctx, path.stem)
+        if doc["state"] in ("pending", "recovery_required"):
+            continue
+        total -= size
+        path.unlink()
+        count -= 1
+    if required + total > QUOTA or count >= CHANGES:
+        raise Fault("journal_full")
+
+
+def boot_id(ctx):
+    if ctx.host:
+        try:
+            with open("/the one/drivers/processes/sys/kernel/random/boot_id", encoding="ascii") as stream:
+                return str(uuid.UUID(stream.read(128).strip()))
+        except (OSError, ValueError):
+            pass
+    return None
+
+
+def attributes(path):
+    info = path.stat(follow_symlinks=False)
+    return [info.st_uid, info.st_gid, stat.S_IMODE(info.st_mode), info.st_nlink]
+
+
+def journal_stamp(ctx, path):
+    """Keep every revision field but allow a stable volume ID for private mounts."""
+    value = stamp(path)
+    device = getattr(ctx, "journal_device", None)
+    if value and device:
+        return (device(path), *value[1:])
+    return value
+
+
+def revision_matches(path, entry, live, after_boot, field="revision"):
+    # T1OS touches ctime when restoring the user's file ownership at login.
+    # Only a *verified* new boot may ignore ctime, and only for an unchanged
+    # post-image, inode, length, mtime, owner, group, mode and link count.
+    post = tuple(entry.get(field) or ())
+    return live == post or bool(
+        after_boot and post and live[:4] == post[:4] and entry.get("attributes") == attributes(path)
+    )
+
+
+def restore_one(ctx, path, entry, after_boot=False):
+    """Compensate only a verified post-image. Do not overwrite a newer edit."""
+    ctx.authorize(path, write=True)
+    ctx.versions.pop(path, None)
+    current = snapshot(ctx, path)
+    actual = fingerprint(current)
+    if actual == entry["before"]:
+        return "unchanged"
+    if actual != entry["after"]:
+        raise Fault("recovery_required", path=ctx.display(path))
+    live = journal_stamp(ctx, path) or ()
+    post = tuple(entry.get("revision") or ())
+    if post and (
+        live[:2] != post[:2] if current is DIRECTORY else not revision_matches(path, entry, live, after_boot)
+    ):
+        raise Fault("stale_revision", path=ctx.display(path))
+    if (
+        not post
+        and entry.get("staged")
+        and (
+            live[:4] != tuple(entry["staged"])[:4]
+            or entry.get("attributes")
+            and entry["attributes"] != attributes(path)
+        )
+    ):
+        raise Fault("stale_revision", path=ctx.display(path))
+    if entry["before"] is None:
+        path.rmdir() if current is DIRECTORY else path.unlink()
+    elif entry["before"] == "tier":
+        path.mkdir(mode=entry["mode"])
+    else:
+        data = base64.b64decode(entry["original"], validate=True)
+        if digest(data) != entry["before"]:
+            raise Fault("invalid_journal")
+        tmp = stage(path, data, entry["mode"])
+        try:
+            if current is None:
+                publish_new(tmp, path)
+            else:
+                ctx.recheck({path: ctx.versions[path]})
+                os.replace(tmp, path)
+        finally:
+            tmp.unlink(missing_ok=True)
+    syncdir(path.parent)
+    ctx.versions.pop(path, None)
+    return "rolled_back"
+
+
+def tree_candidate(tx):
+    """Only publish an entire new local tree. A directory has no link fallback."""
+    if tx.name != "unpack" or not sys.platform.startswith("linux"):
+        return False
+    root = next(iter(tx.changes))
+    if tx.ctx.drive(root) != 1 or tx.changes[root]["new"] is not DIRECTORY:
+        return False
+    info = tx.ctx.host.DRIVES[1] if tx.ctx.host else {}
+    if info.get("overlay") or root.parent.stat().st_dev != tx.ctx.drives[1].stat().st_dev:
+        return False
+    if not all(v["old"] is None and inside(p, root) for p, v in tx.changes.items()):
+        return False
+    import ctypes
+
+    lib = ctypes.CDLL(None, use_errno=True)
+    if not hasattr(lib, "renameat2"):
+        return False
+    # Probe RENAME_NOREPLACE on this mount without changing a directory entry.
+    path = os.fsencode(root.parent)
+    return lib.renameat2(-100, path, -100, path, 1) == -1 and ctypes.get_errno() == errno.EEXIST
+
+
+def tree_temp(root, cid):
+    return root.with_name(".brick-" + cid + ".tree")
+
+
+def tree_check(ctx, doc, *, undo=False):
+    """Validate the whole manifest before removing anything, including extra children."""
+    entries = doc["entries"]
+    dest = ctx.resolve(entries[0]["path"], write=True, links=False)
+    scratch = tree_temp(dest, doc["id"])
+    tree = doc["tree"]
+    if list(journal_stamp(ctx, dest.parent)[:2]) != tree["parent"]:
+        raise Fault("stale_revision")
+    root = dest if undo or not os.path.lexists(scratch) else scratch
+    if not undo and root == dest and not tree.get("ready"):
+        return []
+    if not os.path.lexists(root):
+        if undo:
+            raise Fault("stale_revision")
+        return []
+    if not tree.get("identity") or list(journal_stamp(ctx, root)[:2]) != tree["identity"]:
+        raise Fault("stale_revision")
+    members = {}
+    children = {}
+    for entry in entries:
+        target = ctx.resolve(entry["path"], write=True, links=False)
+        if not inside(target, dest) or drive_id(ctx, target) != entry["drive"] or entry["before"] is not None:
+            raise Fault("invalid_journal")
+        p = root / target.relative_to(dest)
+        ctx.authorize(p, write=True)
+        if p in members or p != root and p.parent not in children:
+            raise Fault("invalid_journal")
+        if p != root:
+            children[p.parent].add(p.name)
+        if entry["after"] == "tier":
+            children[p] = set()
+        members[p] = entry
+    verified = []
+    for p, entry in members.items():
+        ctx.tick()
+        live = journal_stamp(ctx, p)
+        if not live and not undo:
+            continue
+        if not live or p.is_symlink():
+            raise Fault("stale_revision")
+        staged = entry.get("staged")
+        if staged and tuple(staged[:2]) != live[:2]:
+            raise Fault("stale_revision")
+        if p in children:
+            if not p.is_dir():
+                raise Fault("stale_revision")
+            names = set(os.listdir(p))
+            if names - children[p] or (undo and names != children[p]):
+                raise Fault("stale_revision")
+        else:
+            if not p.is_file() or p.stat().st_nlink != 1 or digest(ctx.read(p)) != entry["after"]:
+                raise Fault("stale_revision")
+            if staged and tuple(staged[:4]) != live[:4]:
+                raise Fault("stale_revision")
+        verified.append((p, live, p in children))
+    return verified
+
+
+def rollback_tree(ctx, doc):
+    try:
+        for path, live, folder in reversed(tree_check(ctx, doc)):
+            current = journal_stamp(ctx, path)
+            if not current or (current[:2] != live[:2] if folder else current != live):
+                raise Fault("stale_revision")
+            if folder:
+                path.rmdir()
+            else:
+                path.unlink()
+            syncdir(path.parent)
+        for entry in doc["entries"]:
+            entry.pop("conflict", None)
+            entry["state"] = "rolled_back"
+        return True
+    except (OSError, ValueError, Fault) as exc:
+        doc["entries"][0]["conflict"] = getattr(exc, "code", "recovery_error")
+        return False
+
+
+def publish_tree(tx, doc, record, segment=None):
+    ctx = tx.ctx
+    root = next(iter(tx.changes))
+    temp = tree_temp(root, doc["id"])
+    ctx.authorize(temp, write=True)
+    tree = doc["tree"]
+    temp.mkdir(mode=0o700)
+    tree["identity"] = list(journal_stamp(ctx, temp)[:2])
+    if segment:
+        segment.append("owned", tree["identity"])
+    else:
+        persist(record, doc)
+    dirs = []
+    files = []
+    for (path, change), entry in zip(tx.changes.items(), doc["entries"]):
+        ctx.tick()
+        ctx.authorize(path, write=True)
+        p = temp / path.relative_to(root)
+        ctx.authorize(p, write=True)
+        if change["new"] is DIRECTORY:
+            if p != temp:
+                p.mkdir(mode=change["mode"])
+            dirs.append(p)
+        else:
+            files.append((p, change))
+        entry["state"] = "publishing"
+    # Only independent, private file syncs overlap. No worker touches the session.
+    for start in range(0, len(files), 8):
+        ctx.tick()
+        pending = []
+        try:
+            for p, change in files[start : start + 8]:
+                ctx.authorize(p, write=True)
+                pending.append(io_workers().submit(stage, p, change["new"], change["mode"], temporary=p))
+        finally:
+            join_workers(pending)
+    # Directories at the same depth are independent. Descendants must finish first.
+    levels = {}
+    for directory in dirs:
+        levels.setdefault(len(directory.parts), []).append(directory)
+    for depth in sorted(levels, reverse=True):
+        level = levels[depth]
+        if len(level) == 1:
+            syncdir(level[0])
+        else:
+            pending = []
+            try:
+                for directory in level:
+                    pending.append(io_workers().submit(syncdir, directory))
+            finally:
+                join_workers(pending)
+    for path, entry in zip(tx.changes, doc["entries"]):
+        p = temp / path.relative_to(root)
+        entry["staged"] = journal_stamp(ctx, p)
+        entry["attributes"] = attributes(p)
+    tree["ready"] = True
+    if segment:
+        segment.prepare(doc)
+    else:
+        persist(record, doc)
+    ctx.tick()
+    ctx.recheck(tx.guards)
+    if list(journal_stamp(ctx, root.parent)[:2]) != tree["parent"] or drive_id(ctx, root) != tx.volumes[root]:
+        raise Fault("stale_revision")
+    if len(tree_check(ctx, doc)) != len(tx.changes):
+        raise Fault("stale_revision")
+    ctx.recheck(tx.guards)
+    publish_new(temp, root)
+    syncdir(root.parent)
+    for path, entry in zip(tx.changes, doc["entries"]):
+        live = journal_stamp(ctx, path)
+        if not live or live[:4] != entry["staged"][:4]:
+            raise Fault("stale_revision")
+        entry["revision"] = live
+        entry["state"] = "committed"
+
+
+def recover(ctx, doc):
+    failed = False
+    boot = boot_id(ctx)
+    after_boot = boot and doc.get("boot") and boot != doc["boot"]
+    saved = ctx.cancel, ctx.stop, ctx.deadline, ctx.bytes
+    # Cancellation must not strand a partially applied plan.
+    ctx.cancel, ctx.stop = threading.Event(), threading.Event()
+    ctx.deadline, ctx.bytes = time.monotonic() + 60, 0
+    try:
+        if "tree" in doc:
+            failed = not rollback_tree(ctx, doc)
+        for index in reversed(range(0 if "tree" in doc else len(doc["entries"]))):
+            entry = doc["entries"][index]
+            entry.pop("conflict", None)
+            try:
+                path = ctx.resolve(entry["path"], write=True, links=False)
+                if entry.get("drive") != drive_id(ctx, path):
+                    raise Fault("drive_changed")
+                if "parent" in entry and list(journal_stamp(ctx, path.parent)[:2]) != entry["parent"]:
+                    raise Fault("stale_revision")
+                temporary = prepared_path(path, doc["id"], index)
+                if temporary.exists():
+                    if entry.get("staged") and not revision_matches(
+                        temporary, entry, journal_stamp(ctx, temporary) or (), after_boot, "staged"
+                    ):
+                        raise Fault("stale_revision")
+                    if (
+                        entry["after"] in (None, "tier")
+                        or not temporary.is_file()
+                        or fingerprint(ctx.read(temporary)) != entry["after"]
+                    ):
+                        raise Fault("temporary_changed")
+                    temporary.unlink()
+                    ctx.versions.pop(temporary, None)
+                if entry["state"] in ("publishing", "committed", "recovery_required"):
+                    entry["state"] = restore_one(ctx, path, entry, after_boot)
+            except (OSError, ValueError, Fault) as error:
+                entry["conflict"] = error.code if isinstance(error, Fault) else "recovery_error"
+                failed = True
+        doc["state"] = "recovery_required" if failed else "rolled_back"
+        persist(ctx.state / (doc["id"] + ".json"), doc)
+        if not failed:
+            step_log(ctx, doc["id"]).unlink(missing_ok=True)
+            syncdir(ctx.state)
+    finally:
+        ctx.cancel, ctx.stop, ctx.deadline, ctx.bytes = saved
+    return not failed
+
+
+def drive_id(ctx, path):
+    number = ctx.drive(path)
+    volume = ctx.host.DRIVES[number] if ctx.host else {}
+    device = getattr(ctx, "journal_device", None)
+    return [
+        number,
+        str(ctx.drives[number]),
+        volume.get("uuid", ""),
+        device(path) if device else ctx.drives[number].stat().st_dev,
+    ]
+
+
+def journal_siblings(ctx):
+    """Identify the journal parent and every entry except our own private directory."""
+    folder = ctx.state.parent
+    ctx.authorize(folder)
+    info = folder.stat(follow_symlinks=False)
+    siblings = {}
+    with os.scandir(folder) as scan:
+        for entry in scan:
+            if entry.name != ctx.state.name:
+                ctx.tick(count=1)
+                siblings[entry.name] = entry.inode()
+    return info.st_dev, info.st_ino, info.st_uid, info.st_gid, info.st_mode, siblings
+
+
+def folded_names(parent):
+    names = set()
+    with os.scandir(parent) as scan:
+        for entry in scan:
+            if len(names) >= LIMITS["selection"]:
+                return None
+            names.add(entry.name.casefold())
+    return names
+
+
+def install_intent(path, raw):
+    temporary = stage(path, raw, 0o600)
+    try:
+        # The One OS forbids hard links outside the ephemeral tier.
+        rename_exclusive(temporary, path)
+        sync_parent(path.parent)
+    finally:
+        temporary.unlink(missing_ok=True)
+
+
+class Change:
+    def __init__(self, ctx, directive):
+        self.ctx, self.name = ctx, directive
+        self.changes = {}
+        self.keys = set()
+        self.sources = {}
+        self.volumes = {}
+        self.guards = {}
+        self.size = 0
+        self.unchanged = []
+        self.directory_names = {}
+        self.id = ident("P")
+        self.created = time.monotonic()
+        self.owner = ctx.principal, ctx.session, ctx.cwd
+
+    def put(self, path, data, *, replace=False, mode=None, source=None, matches=None, observed=None):
+        ctx = self.ctx
+        ctx.tick()
+        path = ctx.authorize(path, write=True)
+        if ctx.host and ctx.host.isarraylink(str(path)):
+            raise Fault("link_target_required", path=ctx.display(path))
+        key = ctx.display(path).casefold()
+        if key in self.keys:
+            raise Fault("duplicate_destination", path=ctx.display(path))
+        self.keys.add(key)
+        self.volumes[path] = drive_id(ctx, path)
+        if len(self.changes) >= LIMITS["changes"]:
+            raise Fault("selection_too_large")
+        existing_parent = path.parent.is_dir()
+        if not existing_parent and self.changes.get(path.parent, {}).get("new") is not DIRECTORY:
+            raise Fault("missing_parent", path=ctx.display(path.parent))
+        if existing_parent:
+            if not os.access(path.parent, os.W_OK):
+                raise PermissionError()
+            if not path.exists():
+                if path.parent not in self.directory_names:
+                    if len(self.directory_names) >= 8:
+                        self.directory_names.clear()
+                    self.directory_names[path.parent] = folded_names(path.parent)
+                names = self.directory_names[path.parent]
+                if names is None:
+                    collision = any(n.casefold() == path.name.casefold() for n in os.listdir(path.parent))
+                else:
+                    collision = path.name.casefold() in names
+                if collision:
+                    raise Fault("name_collision", path=ctx.display(path))
+        # An editor can hand back the immutable bytes read under this
+        # request's version guard. Revalidate that guard before reusing them.
+        if observed is not None and (not isinstance(observed, bytes) or not ctx.versions.get(path)):
+            raise Fault("stale_revision")
+        before = ctx.record(path)
+        if before and not replace:
+            raise Fault("already_exists", path=ctx.display(path))
+        if before and data is not None and path.is_dir() != (data is DIRECTORY):
+            raise Fault("type_mismatch", path=ctx.display(path))
+        if before and not path.is_dir() and path.stat().st_nlink != 1:
+            raise Fault("multiple_links", path=ctx.display(path))
+        original = observed if observed is not None else snapshot(ctx, path) if before else None
+        if data == original:
+            self.unchanged.append(ctx.display(path))
+            return
+        if data is None and inside(ctx.cwd, path):
+            raise Fault("active_tier")
+        if isinstance(data, bytes) and len(data) > LIMITS["file"]:
+            raise Fault("file_too_large")
+        self.size += sum(len(x) for x in (data, original) if isinstance(x, bytes))
+        if self.size > LIMITS["output"]:
+            raise Fault("change_too_large")
+        previous_mode = stat.S_IMODE(path.stat().st_mode) if before else 0o700 if data is DIRECTORY else 0o600
+        self.changes[path] = {
+            "new": data,
+            "old": original,
+            "before": fingerprint(original),
+            "after": fingerprint(data),
+            "mode": mode if mode is not None else previous_mode,
+            "original_mode": previous_mode,
+            "matches": matches,
+        }
+        if source is not None:
+            self.sources[path] = ctx.display(source)
+
+    def describe(self, diff=False):
+        for path, change in self.changes.items():
+            old, new = change["old"], change["new"]
+            action = "create" if old is None else "remove" if new is None else "replace"
+            row = {
+                "path": self.ctx.display(path),
+                "action": action,
+                "before": change["before"],
+                "after": change["after"],
+            }
+            if path in self.sources:
+                row["source"] = self.sources[path]
+            if change["matches"] is not None:
+                row["matches"] = change["matches"]
+            if diff and isinstance(old, bytes) and isinstance(new, bytes):
+                if len(old) + len(new) <= 262144:
+                    try:
+                        row["diff"] = "".join(
+                            difflib.unified_diff(
+                                old.decode().splitlines(True),
+                                new.decode().splitlines(True),
+                                row["path"],
+                                row["path"],
+                            )
+                        )
+                    except UnicodeError:
+                        row["binary"] = True
+                else:
+                    row["diff_omitted"] = "over_256_kib"
+            yield row
+
+    def finish(self, preview=False):
+        ctx = self.ctx
+        self.directory_names.clear()
+        self.guards = dict(ctx.versions)
+        if not self.changes:
+            return result(
+                [{"path": p, "action": "unchanged"} for p in self.unchanged],
+                "unchanged",
+                changed=0,
+            )
+        checked = set()
+        for path in self.changes:
+            parent = path.parent
+            while not parent.exists():
+                parent = parent.parent
+            volume = parent.stat().st_dev
+            if volume in checked:
+                continue
+            checked.add(volume)
+            if shutil.disk_usage(parent).free < self.size:
+                raise Fault("insufficient_space")
+        ctx.recheck(self.guards)
+        if preview:
+            used = sum(plan.size for plan in ctx.plans.values())
+            if len(ctx.plans) >= LIMITS["plans"] or used + self.size > LIMITS["total"]:
+                raise Fault("plan_limit")
+            self.digest = digest(
+                encode(
+                    [
+                        self.name,
+                        list(self.describe()),
+                        [(str(k), v) for k, v in self.guards.items()],
+                    ]
+                )
+            )
+            ctx.plans[self.id] = self
+            return result(
+                list(self.describe(True)),
+                "preview",
+                plan=self.id,
+                digest=self.digest,
+                changed=0,
+                targets=len(self.changes),
+                expires_in=LIMITS["plan_seconds"],
+                reversible=True,
+            )
+        return self.apply()
+
+    def apply(self):
+        ctx = self.ctx
+        if (
+            self.owner != (ctx.principal, ctx.session, ctx.cwd)
+            or time.monotonic() - self.created > LIMITS["plan_seconds"]
+        ):
+            raise Fault("expired_plan", status="denied")
+        if any(drive_id(ctx, path) != key for path, key in self.volumes.items()):
+            raise Fault("drive_changed", status="denied")
+        # The first lock can create the private journal in a tier that was
+        # itself scanned. Compare the complete sibling set across this one
+        # transition. A preview never has to create its journal in advance.
+        parent = ctx.state.parent
+        before = journal_siblings(ctx) if parent in self.guards and not ctx.state.exists() else None
+        ctx.recheck(self.guards)
+        # The global lock serialises Brick writers. Unrelated editors are checked
+        # once more at each publish boundary.
+        with locked(ctx):
+            if self.name in ("create", "create tier") and getattr(self, "missing", False):
+                target = next(reversed(self.changes))
+                if stamp(target) and (target.is_dir() if self.name == "create tier" else target.is_file()):
+                    return result([{"path": ctx.display(target)}], "unchanged", changed=0)
+            guards = self.guards
+            if before is not None:
+                key = stamp(parent)
+                if before != journal_siblings(ctx):
+                    raise Fault("stale_revision", path=ctx.display(parent))
+                guards = {**guards, parent: key}
+            ctx.recheck(guards)
+            return self._commit()
+
+    def _publish_files(self, doc, temps, cid, log):
+        ctx = self.ctx
+        overlap = (
+            len(self.changes) == 1
+            and sys.platform.startswith("linux")
+            and isinstance(next(iter(self.changes.values()))["new"], bytes)
+        )
+
+        def log_intent(tmp):
+            entry = doc["entries"][0]
+            entry.update(state="publishing", staged=journal_stamp(ctx, tmp), attributes=attributes(tmp))
+            progress(log, 0, entry)
+
+        for index, (path, change) in enumerate(self.changes.items()):
+            if isinstance(change["new"], bytes) and path.parent.is_dir():
+                temps[path] = stage(
+                    path,
+                    change["new"],
+                    change["mode"],
+                    temporary=prepared_path(path, cid, index),
+                    during_sync=log_intent if overlap else None,
+                )
+        for index, (path, change) in enumerate(self.changes.items()):
+            ctx.tick()
+            ctx.authorize(path, write=True)
+            entry = doc["entries"][index]
+            data = change["new"]
+            if isinstance(data, bytes) and path not in temps:
+                temps[path] = stage(
+                    path,
+                    data,
+                    change["mode"],
+                    temporary=prepared_path(path, cid, index),
+                )
+            if overlap and (not entry.get("staged") or entry["staged"] != journal_stamp(ctx, temps[path])):
+                raise Fault("stale_revision")
+            if path in temps:
+                entry["staged"] = journal_stamp(ctx, temps[path])
+                entry["attributes"] = attributes(temps[path])
+            if path in self.sources:
+                source = ctx.resolve(self.sources[path], links=False)
+                if source.is_file() and source in self.guards:
+                    ctx.recheck({source: self.guards[source]})
+            if change["old"] is DIRECTORY:
+                # Prior child removals legitimately change this timestamp.
+                if not stamp(path) or stamp(path)[:2] != self.guards[path][:2]:
+                    raise Fault("stale_revision", path=ctx.display(path))
+            else:
+                ctx.recheck({path: self.guards[path]})
+            if not overlap:
+                entry["state"] = "publishing"
+                progress(log, index, entry)
+            try:
+                if data is DIRECTORY:
+                    path.mkdir(mode=change["mode"])
+                elif data is None:
+                    path.rmdir() if change["old"] is DIRECTORY else path.unlink()
+                elif change["old"] is None:
+                    publish_new(temps[path], path)
+                else:
+                    ctx.recheck({path: self.guards[path]})
+                    os.replace(temps[path], path)
+            except (FileExistsError, Fault):
+                entry["state"] = "unchanged"
+                raise
+            entry["state"] = "committed"
+            entry["revision"] = journal_stamp(ctx, path)
+            if overlap:
+                return path.parent
+            syncdir(path.parent)
+            if len(self.changes) > 1:
+                progress(log, index, entry)
+
+    def _publish_batch(self, doc, segment):
+        """Commit independent byte destinations under the existing writer lock."""
+        ctx = self.ctx
+        entries = doc["entries"]
+        items = list(self.changes.items())
+        paths = list(self.changes)
+        temps = [prepared_path(path, doc["id"], i) for i, path in enumerate(paths)]
+
+        def prepared():
+            for (path, change), tmp, e in zip(items, temps, entries):
+                e.update(state="publishing", staged=journal_stamp(ctx, tmp), attributes=attributes(tmp))
+                if not e["staged"] or e["attributes"][-1] != 1:
+                    raise Fault("stale_revision")
+            segment.prepare(doc)
+
+        if len(items) == 1:
+            path, change = items[0]
+            stage(path, change["new"], change["mode"], temporary=temps[0], during_sync=lambda _: prepared())
+        else:
+            for start in range(0, len(items), 8):
+                ctx.tick()
+                futures = []
+                try:
+                    for i in range(start, min(start + 8, len(items))):
+                        path, change = items[i]
+                        ctx.authorize(path, write=True)
+                        futures.append(
+                            io_workers().submit(
+                                stage, path, change["new"], change["mode"], temporary=temps[i]
+                            )
+                        )
+                finally:
+                    join_workers(futures)
+            prepared()
+
+        parents = {}
+        for path, e in zip(paths, entries):
+            if path.parent not in parents:
+                parents[path.parent] = (
+                    folded_names(path.parent) if e["before"] is None and len(parents) < 8 else None
+                )
+        dirty = set()
+        for index, (path, tmp, e) in enumerate(zip(paths, temps, entries), 1):
+            ctx.tick()
+            ctx.authorize(path, write=True)
+            if (
+                drive_id(ctx, path) != self.volumes[path]
+                or list(journal_stamp(ctx, path.parent)[:2]) != e["parent"]
+            ):
+                raise Fault("drive_changed")
+            if e["staged"] != journal_stamp(ctx, tmp) or e["attributes"] != attributes(tmp):
+                raise Fault("stale_revision")
+            if path in self.sources:
+                src = ctx.resolve(self.sources[path], links=False)
+                if self.name == "pack":
+                    ctx.recheck({p: key for p, key in self.guards.items() if inside(p, src)})
+                elif src in self.guards:
+                    ctx.recheck({src: self.guards[src]})
+            ctx.recheck({path: self.guards[path]})
+            if e["before"] is None:
+                names = parents[path.parent]
+                if (
+                    path.name.casefold() in names
+                    if names is not None
+                    else any(path.name.casefold() == n.casefold() for n in os.listdir(path.parent))
+                ):
+                    raise Fault("name_collision", path=ctx.display(path))
+                try:
+                    publish_new(tmp, path)
+                except FileExistsError:
+                    e["state"] = "unchanged"
+                    raise
+            else:
+                os.replace(tmp, path)
+            live = journal_stamp(ctx, path)
+            if not live or live[:4] != e["staged"][:4] or attributes(path) != e["attributes"]:
+                raise Fault("stale_revision")
+            e.update(state="committed", revision=live)
+            dirty.add(path.parent)
+            # Limit the unsynced namespace of a large batch. Every group
+            # remains covered by the same durable prepared manifest.
+            if index % 64 == 0 or index == len(paths):
+                for parent in dirty:
+                    syncdir(parent)
+                dirty.clear()
+
+    def _commit(self):
+        ctx, cid = self.ctx, ident("C")
+        record_path = ctx.state / (cid + ".json")
+        doc = {
+            "v": 1,
+            "id": cid,
+            "directive": self.name,
+            "user": ctx.principal[0],
+            "time": time.time(),
+            "state": "pending",
+            "paths": list(self.describe()),
+            "entries": [],
+            "boot": boot_id(ctx),
+        }
+        temps = {}
+        for path, change in self.changes.items():
+            old = change["old"]
+            doc["entries"].append(
+                {
+                    "path": ctx.display(path),
+                    "state": "unchanged",
+                    "before": change["before"],
+                    "after": change["after"],
+                    "drive": self.volumes[path],
+                    "mode": change["original_mode"],
+                    "original": base64.b64encode(old).decode() if isinstance(old, bytes) else None,
+                }
+            )
+        if tree_candidate(self):
+            root = next(iter(self.changes))
+            doc.update(v=2, tree={"parent": list(journal_stamp(ctx, root.parent)[:2])})
+        tree = "tree" in doc
+        parents = {next(iter(self.changes)).parent} if tree else {p.parent for p in self.changes}
+        eligible = (
+            tree or all(isinstance(c["new"], bytes) for c in self.changes.values())
+        ) and supports_local_journal(ctx, parents)
+        if eligible and not tree:
+            for path, e in zip(self.changes, doc["entries"]):
+                e["parent"] = list(journal_stamp(ctx, path.parent)[:2])
+        space(ctx, len(encode(doc)) + 4096 + (768 if eligible else 512) * len(self.changes))
+        marker = step_log(ctx, cid)
+        with marker.open("xb") as log:
+            segment = None
+            try:
+                if eligible:
+                    segment = Segment(record_path, doc, install_intent)
+                else:
+                    persist(record_path, doc)
+            except BaseException:
+                log.close()
+                # An intent may already exist if the directory sync failed.
+                # In that case leave both names for the recovery reader.
+                with contextlib.suppress(OSError):
+                    try:
+                        record_path.lstat()
+                    except FileNotFoundError:
+                        marker.unlink(missing_ok=True)
+                raise
+            try:
+                parent = None
+                if tree:
+                    publish_tree(self, doc, record_path, segment)
+                elif segment:
+                    self._publish_batch(doc, segment)
+                else:
+                    parent = self._publish_files(doc, temps, cid, log)
+                doc["state"] = "committed"
+                if segment:
+                    segment.commit(doc)
+                elif parent is None:
+                    persist(record_path, doc)
+                else:
+                    persist_after(record_path, doc, parent)
+            except (Exception, KeyboardInterrupt) as error:
+                log.close()
+                if segment and segment.uncertain:
+                    # The commit might be durable. Never compensate a possibly
+                    # committed effect or let a keyed request run it twice.
+                    raise Fault("outcome_unknown", change=cid, status="partial") from error
+                if not recover(ctx, doc):
+                    raise Fault("recovery_required", change=cid, status="partial") from error
+                if isinstance(error, Fault):
+                    error.fields.update(change=cid, rolled_back=True)
+                    raise
+                if isinstance(error, FileExistsError):
+                    raise Fault("already_exists", change=cid, rolled_back=True) from error
+                raise Fault("publish_failed", change=cid, rolled_back=True) from error
+        # The terminal record already owns the outcome. Cleanup failure cannot
+        # turn a committed change into a request the caller should repeat.
+        with contextlib.suppress(OSError):
+            # A leftover marker for a durable terminal record is ignored by pending().
+            marker.unlink(missing_ok=True)
+        rows = doc["paths"]
+        for path, row in zip(self.changes, rows):
+            row["revision"] = revision(stamp(path))
+        ctx.versions.clear()
+        return result(rows, "committed", change=cid, changed=len(rows), reversible=True)
+
+
+def control(ctx, name, a):
+    key = a.get("target")
+    if name in ("show changes in plan", "apply plan", "discard plan"):
+        plan = ctx.plans.get(key)
+        if not plan:
+            raise Fault("plan_not_found")
+        if name == "show changes in plan":
+            return result(list(plan.describe(True)), "preview", plan=key, digest=plan.digest)
+        del ctx.plans[key]
+        if name != "apply plan":
+            return result(code="discarded")
+        receipt = plan.apply()
+        if hasattr(plan, "rubbish"):
+            receipt.data["rubbish"] = plan.rubbish
+            ctx.deleted = [r["id"] for r in plan.rubbish]
+        return receipt
+    if name == "show change":
+        return result([public(read_record(ctx, key))])
+    if name == "list changes":
+        root = ctx.resolve(a["path"]) if "path" in a else None
+        return result(
+            [
+                public(doc)
+                for doc in list_records(ctx)
+                if (not a.get("yesterday") or doc["time"] > time.time() - 86400)
+                and (not root or any(inside(ctx.resolve(p["path"]), root) for p in doc["paths"]))
+            ]
+        )
+    if name == "recover changes":
+        with locked(ctx):
+            rows = []
+            for doc in list_records(ctx):
+                if doc["state"] in ("pending", "recovery_required"):
+                    recover(ctx, doc)
+                    rows.append(public(doc))
+            ok = all(v["state"] == "rolled_back" for v in rows)
+            return result(
+                rows,
+                "recovered" if ok else "recovery_required",
+                status="ok" if ok else "partial",
+            )
+    if name == "undo change":
+        doc = read_record(ctx, key)
+        if doc["state"] != "committed":
+            raise Fault("cannot_undo")
+        boot = boot_id(ctx)
+        after_boot = boot and doc.get("boot") and boot != doc["boot"]
+        if "tree" in doc:
+            tree_check(ctx, doc, undo=True)
+        tx = Change(ctx, "undo change")
+        for entry in reversed(doc["entries"]):
+            path = ctx.resolve(entry["path"], write=True, links=False)
+            if entry.get("drive") != drive_id(ctx, path):
+                raise Fault("drive_changed", status="denied")
+            actual = snapshot(ctx, path)
+            if fingerprint(actual) != entry["after"] or (
+                actual is not DIRECTORY
+                and not revision_matches(path, entry, journal_stamp(ctx, path) or (), after_boot)
+            ):
+                raise Fault("stale_revision", path=entry["path"])
+            old = entry["before"]
+            data = (
+                None
+                if old is None
+                else DIRECTORY
+                if old == "tier"
+                else base64.b64decode(entry["original"], validate=True)
+            )
+            if fingerprint(data) != old:
+                raise Fault("invalid_journal")
+            tx.put(path, data, replace=True, mode=entry["mode"])
+        return tx.finish()
+    raise Fault("unknown_directive")
+
+
+# Tiers, exact byte/line windows, search, metadata and comparisons.
+
+def sorted_entries(ctx, root):
+    ctx.authorize(root)
+    ctx.record(root)
+    children = []
+    omit = getattr(ctx, "omit_entry", None)
+    with os.scandir(root) as scan:
+        for entry in scan:
+            ctx.tick(count=1)
+            if omit and omit(root, entry):
+                continue
+            if root != ctx.state_parent or not ctx.private(root / entry.name):
+                children.append(entry.name)
+    return sorted(children, key=lambda s: (s.casefold(), s))
+
+
+def walk(ctx, root, args, *, recursive=False, kind=None, fold_names=False):
+    """One bounded, stable traversal shared by all providers."""
+    depth = args.get("depth", 128 if recursive or args.get("recursive") else 1)
+    if depth == 0:
+        return
+    hidden = args.get("hidden", False)
+    include, exclude = args.get("matching"), args.get("except")
+    if fold_names and include:
+        include = include.casefold()
+    stack = [(root, 0)]
+    while stack:
+        folder, level = stack.pop()
+        children = []
+        for name in sorted_entries(ctx, folder):
+            if not hidden and name.startswith("."):
+                continue
+            child = folder / name
+            rel = child.relative_to(root).as_posix() if exclude or include and "/" in include else name
+            if exclude and (fnmatch.fnmatchcase(rel, exclude) or fnmatch.fnmatchcase(rel + "/", exclude)):
+                continue
+            info = ctx.metadata(child)
+            if stat.S_ISDIR(info.st_mode):
+                item_kind = "tier"
+                if level + 1 < depth:
+                    children.append((child, level + 1))
+                elif depth == 128 and not args.get("depth"):
+                    raise Fault("limit_exceeded", "Tier nesting exceeds 128 levels.")
+            elif stat.S_ISREG(info.st_mode):
+                item_kind = "file"
+            else:
+                item_kind = "special"
+            if kind and item_kind != kind:
+                continue
+            if include:
+                subject = rel if "/" in include else name
+                if not fnmatch.fnmatchcase(subject.casefold() if fold_names else subject, include):
+                    continue
+            yield child, item_kind, level + 1, info
+        stack.extend(reversed(children))
+
+
+def path_row(ctx, path, kind=None, depth=0, info=None, *, fields=None):
+    info = info or path.stat(follow_symlinks=False)
+    key = ctx.record(path, statkey(info))
+    if not kind:
+        kind = "tier" if stat.S_ISDIR(info.st_mode) else "file" if stat.S_ISREG(info.st_mode) else "special"
+    # Keep the same version guards even for a zero-column count. This only
+    # skips formatting values the very next consumer cannot observe.
+    if fields is not None and not fields:
+        return {}
+    row = {}
+    if fields is None or "path" in fields:
+        row["path"] = ctx.display(path)
+    if fields is None or "name" in fields:
+        row["name"] = path.name
+    if fields is None or "kind" in fields:
+        row["kind"] = kind
+    if fields is None or "depth" in fields:
+        row["depth"] = depth
+    if fields is None or "size" in fields:
+        row["size"] = info.st_size if kind == "file" else 0
+    if fields is None or "modified" in fields:
+        row["modified"] = FileDateTime.fromtimestamp(info.st_mtime, UTC).isoformat()
+    if fields is None or "hidden" in fields:
+        row["hidden"] = path.name.startswith(".")
+    if fields is None or "revision" in fields:
+        row["revision"] = revision(key)
+    return row
+
+
+def filehash(ctx, path, observed=None):
+    h = hashlib.sha256()
+    with ctx.open(path, observed=observed) as stream:
+        while block := stream.read(131072):
+            ctx.tick(len(block))
+            h.update(block)
+    ctx.record(path)
+    return h.hexdigest()
+
+
+def file_manifest(ctx, root, hidden):
+    return {
+        p.relative_to(root).as_posix(): filehash(ctx, p, info) if k == "file" else k
+        for p, k, _, info in walk(ctx, root, {"hidden": hidden}, recursive=True)
+    }
+
+
+def compare_files(ctx, a):
+    left, right = (ctx.resolve(a[k]) for k in ("left", "right"))
+    for p in (left, right):
+        if not ctx.record(p):
+            raise Fault("not_found", path=ctx.display(p))
+    if left.is_dir() != right.is_dir():
+        raise Fault("type_mismatch")
+    rows = []
+    if left.is_dir():
+        x, y = file_manifest(ctx, left, True), file_manifest(ctx, right, True)
+        for path in sorted(x.keys() | y.keys()):
+            if x.get(path) != y.get(path):
+                rows.append(
+                    {
+                        "path": path,
+                        "state": "added" if path not in x else "removed" if path not in y else "changed",
+                    }
+                )
+    else:
+        if a.get("json"):
+
+            equal = json_equal(
+                parse_json(ctx.read(left).decode("utf-8-sig")),
+                parse_json(ctx.read(right).decode("utf-8-sig")),
+            )
+        else:
+            equal = filehash(ctx, left) == filehash(ctx, right)
+        if not equal:
+            entry = {"path": ctx.display(left), "right": ctx.display(right), "state": "changed"}
+            if not a.get("names") and not a.get("summary"):
+                if max(left.stat().st_size, right.stat().st_size) <= 256 * 1024:
+                    try:
+                        x, y = (ctx.read(p).decode().splitlines(True) for p in (left, right))
+                        entry["diff"] = "".join(difflib.unified_diff(x, y, entry["path"], entry["right"]))
+                    except UnicodeError:
+                        entry["binary"] = True
+                else:
+                    entry["diff_omitted"] = "over_256_kib"
+            rows.append(entry)
+    return result(
+        [] if a.get("summary") else rows,
+        "different" if rows else "equal",
+        status="failed" if rows else "ok",
+        kind="tiers" if left.is_dir() else "files",
+        equal=not rows,
+        differences=len(rows),
+        schema="difference",
+    )
+
+
+BLOCK_SIZE = 65536
+
+
+class LineOffsets:
+    """Per-revision counts at fixed byte boundaries. No file content is retained."""
+
+    def __init__(self, version):
+        self.version = version
+        self.counts = [0]
+        self.unterminated = 0
+        self.exact = {}
+
+    def locate(self, ctx, source, skip, tail):
+        size = self.version[2]
+        blocks = (size + BLOCK_SIZE - 1) // BLOCK_SIZE
+        current = len(self.counts) - 1
+        chunk = b""
+
+        def block(number):
+            first = (number - 1) * BLOCK_SIZE
+            source.seek(first)
+            take = min(BLOCK_SIZE, size - first)
+            data = source.read(take)
+            if len(data) != take:
+                raise Fault("stale_revision")
+            ctx.tick(take)
+            return data
+
+        # A range needs only the prefix through its first line. A numbered
+        # tail needs the total, including a possible unterminated final line.
+        while current < blocks and (tail or self.counts[-1] < skip):
+            current += 1
+            chunk = block(current)
+            count = chunk.count(b"\n")
+            first = chunk.find(b"\n") + 1
+            if self.unterminated + (first or len(chunk)) > LIMITS["file"]:
+                raise Fault("line_too_long", line=self.counts[-1] + 1)
+            self.unterminated = (
+                len(chunk) - 1 - chunk.rfind(b"\n") if count else self.unterminated + len(chunk)
+            )
+            self.counts.append(self.counts[-1] + count)
+        if tail:
+            skip = max(0, self.counts[-1] + int(bool(self.unterminated)) - tail)
+        if not skip:
+            source.seek(0)
+        elif skip > self.counts[-1]:
+            source.seek(size)
+        elif skip in self.exact:
+            source.seek(self.exact[skip])
+        else:
+            number = bisect_left(self.counts, skip)
+            if not chunk or number != current:
+                chunk = block(number)
+            # Find the byte immediately after the required LF, even when
+            # another block starts in the middle of a UTF-8 code point.
+            remaining = skip - self.counts[number - 1]
+            left, right = 1, len(chunk)
+            while left < right:
+                mid = (left + right) // 2
+                if chunk.count(b"\n", 0, mid) < remaining:
+                    left = mid + 1
+                else:
+                    right = mid
+            if len(self.exact) >= 32:
+                self.exact.pop(next(iter(self.exact)))
+            self.exact[skip] = (number - 1) * BLOCK_SIZE + left
+            source.seek(self.exact[skip])
+        return skip
+
+
+def line_index(ctx, path):
+    version = ctx.versions[path]
+    # Reuse only the local POSIX drive with a full change timestamp. Other
+    # volumes and host fixtures still get the single-pass block lookup.
+    if (
+        os.name != "posix"
+        or ctx.drive(path) != 1
+        or not version[4]
+        or not version[1]
+        or version[2] > LIMITS["total"]
+    ):
+        return LineOffsets(version)
+    if not hasattr(ctx, "offsets"):
+        ctx.offsets = OrderedDict()
+    entry = ctx.offsets.pop(path, None)
+    if entry is None or entry.version != version:
+        entry = LineOffsets(version)
+    ctx.offsets[path] = entry
+    while len(ctx.offsets) > 16:
+        ctx.offsets.popitem(last=False)
+    return entry
+
+
+def text_lines(ctx, path, start=1, end=None, tail=None):
+    """Yield absolute line numbers, preserving text and removing only the terminator."""
+    with ctx.open(path) as source:
+        offset = 0
+        if start > 512 or tail and ctx.versions[path][2] > 4096:
+            offset = line_index(ctx, path).locate(ctx, source, start - 1, tail)
+            tail = None
+
+        def generate():
+            num = offset
+            while end is None or num < end:
+                line = source.readline(LIMITS["file"] + 1)
+                if not line:
+                    break
+                if len(line) > LIMITS["file"]:
+                    raise Fault("line_too_long", line=num + 1)
+                ctx.tick(len(line))
+                num += 1
+                if num < start:
+                    continue
+                if b"\0" in line:
+                    raise Fault("binary_file", "Use read as bytes.", line=num)
+                try:
+                    text = line.decode("utf-8-sig" if num == 1 else "utf-8")
+                except UnicodeDecodeError as error:
+                    raise Fault("invalid_encoding", line=num, byte=error.start + 1) from None
+                if text.endswith("\n"):
+                    text = text[:-1].removesuffix("\r")
+                yield num, text
+
+        yield from deque(generate(), maxlen=tail) if tail else generate()
+    ctx.record(path)
+
+
+def read_file(ctx, a, incoming):
+
+    fmt = a.get("format", "table" if a.get("table") else "").casefold()
+    byte_window = "byte" in a or "kilobytes" in a or fmt == "bytes"
+    if a.get("each"):
+
+        def each():
+            for row in incoming:
+                if row.get("kind") != "file":
+                    raise Fault("not_a_file")
+                yield from read_file(ctx, {**a, "path": row["path"], "each": False}, ()).items
+
+        return result(each(), "read", schema="bytes" if byte_window else fmt or "line")
+    path = ctx.resolve(a["path"])
+    version = ctx.record(path)
+    if not version:
+        raise Fault("not_found", path=ctx.display(path))
+    meta = {"path": ctx.display(path), "revision": revision(version)}
+    if byte_window:
+        count = a.get("kilobytes", 0) * 1024
+        start = max(version[2] - count, 0) if count else a.get("byte", 1) - 1
+        size = max(0, a.get("end", version[2]) - start)
+        if size > LIMITS["file"]:
+            raise Fault("limit_exceeded")
+        with ctx.open(path) as source:
+            source.seek(start)
+            data = source.read(size)
+            ctx.tick(len(data))
+        ctx.record(path)
+        return result(
+            [{"base64": base64.b64encode(data).decode("ascii"), "byte": start + 1, "length": len(data)}],
+            "read",
+            schema="bytes",
+            **meta,
+        )
+    if fmt:
+        data = ctx.read(path)
+        return result(parse_data(data, fmt, path), "read", schema=fmt, encoding="utf8", **meta)
+    pairs = text_lines(ctx, path, a.get("from", 1), a.get("to", a.get("first")), a.get("last"))
+    rows = ({"line": n, "text": text, "name": path.name} for n, text in pairs)
+    return result(rows, "read", schema="line", encoding="utf8", numbered=bool(a.get("numbers")), **meta)
+
+
+def pattern(text, case=False):
+    """Fixed-width Unicode regex subset. No backreferences or unbounded repetition."""
+    if len(text) > 256 or not text:
+        raise Fault("invalid_pattern")
+    try:
+        # Each input position tests at most 256 atoms. Character classes, anchors,
+        # literal escapes and '.' are allowed. No groups or repetition.
+        escaped = in_class = False
+        for i, char in enumerate(text):
+            if escaped:
+                if char.isdigit():
+                    raise Fault("invalid_pattern", column=i + 1)
+                escaped = False
+            elif char == "\\":
+                escaped = True
+            elif in_class:
+                in_class = char != "]"
+            elif char == "[":
+                in_class = True
+            elif char in "()|?*+{}":
+                raise Fault("invalid_pattern", "Use a fixed-width pattern.", column=i + 1)
+        return re.compile(text, 0 if case else re.IGNORECASE)
+    except re.error as error:
+        raise Fault("invalid_pattern", str(error), column=(error.pos or 0) + 1) from None
+
+
+def literal_matches(ctx, path, expressions, context, source, counters):
+    """Search the entire bounded text in C. Touch individual lines only for hits."""
+    raw = ctx.read(path)
+    if b"\0" in raw:
+        raise Fault("binary_file")
+    try:
+        text = raw.decode("utf-8-sig")
+    except UnicodeDecodeError as e:
+        raise Fault("invalid_encoding", byte=e.start + 1) from None
+    lines = text.count("\n") + int(bool(text) and not text.endswith("\n"))
+    counters["lines"] += lines
+    offset = 0
+    number = 1
+    last = -1
+    for first in expressions[0].finditer(text):
+        if first.start() < last:
+            continue
+        ctx.tick()
+        left = text.rfind("\n", offset, first.start()) + 1
+        left = max(offset, left)
+        right = text.find("\n", first.end())
+        if right == -1:
+            right = len(text)
+        last = right + 1
+        number += text.count("\n", offset, left)
+        offset = left
+        line = text[left:right].removesuffix("\r")
+        hits = [expr.search(line) for expr in expressions]
+        if not all(hits):
+            continue
+        start = min(hit.start() for hit in hits)
+        end = max(hit.end() for hit in hits)
+        before, after = [], []
+        previous = left
+        following = right + 1
+        for _ in range(context):
+            if previous:
+                prior = text.rfind("\n", 0, previous - 1) + 1
+                before.append(text[prior : previous - 1].removesuffix("\r"))
+                previous = prior
+            if following < len(text):
+                nxt = text.find("\n", following)
+                if nxt == -1:
+                    nxt = len(text)
+                after.append(text[following:nxt].removesuffix("\r"))
+                following = nxt + 1
+        counters["matches"] += 1
+        yield dict(
+            source,
+            line=number,
+            text=line,
+            column=start + 1,
+            end_column=end + 1,
+            matched=line[start:end],
+            before=before[::-1],
+            after=after,
+        )
+
+
+def search_files(ctx, a):
+    root = ctx.resolve(a.get("path", "."))
+    if "path" not in a:
+        needle = a["term"].casefold()
+        rows = (
+            path_row(ctx, *entry)
+            for entry in walk(ctx, root, a, recursive=True)
+            if needle in entry[0].name.casefold()
+        )
+        return result(rows, "found", schema="path")
+    flags = 0 if a.get("case") else re.IGNORECASE
+    terms = a["terms"] if a.get("all") else [a["term"]]
+    expressions = []
+    for term in terms:
+        if not term:
+            raise Fault("empty_search")
+        if a.get("pattern"):
+            expressions.append(pattern(term, a.get("case")))
+        else:
+            escaped = re.escape(term)
+            expressions.append(re.compile(r"\b" + escaped + r"\b" if a.get("whole") else escaped, flags))
+    context = a.get("context", 0)
+    out = result(code="searched", schema="match", scanned=0, lines=0, matches=0, skipped=[])
+
+    def matches():
+        paths = (p for p, *_ in walk(ctx, root, a, recursive=True, kind="file")) if root.is_dir() else (root,)
+        for path in paths:
+            out.data["scanned"] += 1
+            key = ctx.record(path)
+            if not key:
+                raise Fault("not_found", path=ctx.display(path))
+            source = {
+                "path": ctx.display(path),
+                "file": ctx.display(path),
+                "name": path.name,
+                "revision": revision(key),
+            }
+            if (
+                key[2] <= LIMITS["file"]
+                and not a.get("pattern")
+                and all("\n" not in s and "\r" not in s for s in terms)
+            ):
+                try:
+                    for row in literal_matches(ctx, path, expressions, context, source, out.data):
+                        yield row
+                        if out.data["matches"] == a.get("limit"):
+                            out.data["limited"] = True
+                            return
+                except Fault as error:
+                    if error.code not in ("invalid_encoding", "binary_file") or path == root:
+                        raise
+                    out.data["skipped"].append({"path": source["path"], "reason": error.code})
+                    out.status = "partial"
+                continue
+            before = deque(maxlen=context)
+            lines = text_lines(ctx, path)
+            try:
+                ahead = deque(islice(lines, context + 1))
+                while ahead:
+                    n, text = ahead.popleft()
+                    out.data["lines"] += 1
+                    hits = [expr.search(text) for expr in expressions]
+                    if all(hits):
+                        start = min(hit.start() for hit in hits)
+                        end = max(hit.end() for hit in hits)
+                        out.data["matches"] += 1
+                        yield dict(
+                            source,
+                            line=n,
+                            text=text,
+                            column=start + 1,
+                            end_column=end + 1,
+                            matched=text[start:end],
+                            before=list(before),
+                            after=[s for _, s in ahead],
+                        )
+                        if out.data["matches"] == a.get("limit"):
+                            out.data["limited"] = True
+                            return
+                    before.append(text)
+                    ahead.extend(islice(lines, 1))
+            except Fault as error:
+                if error.code not in ("invalid_encoding", "binary_file") or path == root:
+                    raise
+                out.data["skipped"].append({"path": source["path"], "reason": error.code})
+                out.status = "partial"
+            finally:
+                lines.close()
+
+    out.items = matches()
+    return out
+
+
+def observe(ctx, name, a):
+    path = ctx.resolve(a["path"])
+    end = time.monotonic() + seconds(a)
+    prior = stamp(path)
+    offset = prior[2] if prior else 0
+
+    def changes():
+        nonlocal prior, offset
+        while time.monotonic() < end:
+            ctx.pause(min(0.1, end - time.monotonic()))
+            key = stamp(path)
+            if key == prior:
+                continue
+            if name == "watch" or not key:
+                yield {"path": ctx.display(path), "revision": revision(key), "exists": bool(key)}
+            else:
+                if not prior or key[:2] != prior[:2] or key[2] < offset:
+                    offset = 0
+                ctx.versions.pop(path, None)
+                with ctx.open(path) as stream:
+                    stream.seek(offset)
+                    data = stream.read(LIMITS["file"] + 1)
+                    ctx.tick(len(data))
+                    offset += len(data)
+                    yield {"text": data.decode(), "revision": revision(key)}
+            prior = key
+
+    return result(changes(), "observed")
+
+
+def perform_files(ctx, name, a, incoming):
+    if name == "read":
+        return read_file(ctx, a, incoming)
+    if name == "search":
+        return search_files(ctx, a)
+    if name in ("watch", "follow"):
+        return observe(ctx, name, a)
+    if name == "compare":
+        return compare_files(ctx, a)
+    if name == "tier":
+        return result([{"path": ctx.display()}], "location")
+    if name == "remember this tier as":
+        ctx.saved[a["name"]] = ctx.cwd
+        return result(code="remembered")
+    if name == "show saved tiers":
+        return result([{"name": k, "path": ctx.display(p)} for k, p in ctx.saved.items()])
+    if name == "forget saved tier":
+        if ctx.saved.pop(a["name"], None) is None:
+            raise Fault("not_found")
+        return result(code="forgotten")
+    if name in ("change tier", "return to previous tier"):
+        if name == "return to previous tier":
+            path = ctx.previous
+        elif a.get("saved"):
+            path = ctx.saved.get(a["name"])
+        else:
+            path = ctx.resolve(a["path"])
+        if path is None or not stamp(path):
+            raise Fault("not_found", path=a.get("path"))
+        ctx.authorize(path)
+        if not path.is_dir():
+            raise Fault("not_a_tier")
+        if not os.access(path, os.X_OK):
+            raise PermissionError()
+        ctx.previous, ctx.cwd = ctx.cwd, path
+        return result([{"path": ctx.display()}], "changed_tier")
+    path = ctx.resolve(a.get("path", "."), write=bool(a.get("writing")))
+    if name.startswith("check "):
+        try:
+            info = path.stat(follow_symlinks=False)
+        except FileNotFoundError:
+            exists = False
+        else:
+            if not os.access(path, os.R_OK):
+                raise PermissionError()
+            exists = {
+                "check file": stat.S_ISREG(info.st_mode),
+                "check tier": stat.S_ISDIR(info.st_mode),
+                "check path": True,
+            }[name]
+        if a.get("writing") and not os.access(path if exists else path.parent, os.W_OK):
+            raise PermissionError()
+        return result([{"path": ctx.display(path), "exists": exists}], "checked", predicate=exists)
+    if name.startswith(("open ", "expose ", "list ", "search ")):
+        kind = {
+            "list files": "file",
+            "list tiers": "tier",
+            "search files": "file",
+            "search tiers": "tier",
+        }.get(name)
+        search_names = name.startswith("search ")
+        revealed = getattr(ctx, "revealed", False) or getattr(ctx.host, "SHOWHIDDEN", False)
+        options = dict(a, hidden=a.get("hidden") or revealed or name.startswith("expose "))
+        needle = None
+        if search_names and not any(c in options["matching"] for c in "*?["):
+            needle = options.pop("matching").casefold()
+        entries = walk(
+            ctx,
+            path,
+            options,
+            recursive=name in ("open tiers", "expose tiers") or search_names,
+            kind=kind,
+            fold_names=search_names,
+        )
+        if needle:
+            entries = (e for e in entries if needle in e[0].name.casefold())
+        fields = ctx.path_fields
+        return result((path_row(ctx, *row, fields=fields) for row in entries), "listed", schema="path")
+    if name == "show details":
+        row = path_row(ctx, path)
+        if row["kind"] == "tier" and not a.get("shallow"):
+            row.update(files=0, tiers=0)
+            for _, kind, _, info in walk(ctx, path, {"hidden": True}, recursive=True):
+                if kind == "file":
+                    row["files"] += 1
+                    row["size"] += info.st_size
+                elif kind == "tier":
+                    row["tiers"] += 1
+        elif row["kind"] == "file":
+            row["sha256"] = filehash(ctx, path)
+        return result([row], "details")
+    if name == "hash":
+        if path.is_dir() and a.get("recursive"):
+            return result(
+                [
+                    {"path": k, "sha256": v if v != "tier" else None}
+                    for k, v in file_manifest(ctx, path, a.get("hidden")).items()
+                ],
+                "hashed",
+            )
+        return result([{"path": ctx.display(path), "sha256": filehash(ctx, path)}], "hashed")
+    raise Fault("provider_unavailable")
+
+
+# Data-only codecs and composable, schema-preserving operations on rows.
+
+def unique(pairs):
+    out = {}
+    for key, value in pairs:
+        if key in out:
+            raise Fault("duplicate_key", field=key)
+        out[key] = value
+    return out
+
+
+def invalid_number(value):
+    raise Fault("invalid_number", "Non-finite numbers are unsupported.")
+
+
+def parse_json(text):
+    try:
+        return json.loads(text, object_pairs_hook=unique, parse_constant=invalid_number, parse_float=Decimal)
+    except json.JSONDecodeError as error:
+        raise Fault("invalid_json", error.msg, line=error.lineno, column=error.colno) from None
+    except (ValueError, RecursionError):
+        raise Fault("invalid_json") from None
+
+
+def json_equal(left, right):
+    """JSON has distinct boolean and number types. Numeric spelling is immaterial."""
+    if isinstance(left, bool) or isinstance(right, bool):
+        return left is right
+    if isinstance(left, dict):
+        return (
+            isinstance(right, dict)
+            and left.keys() == right.keys()
+            and all(json_equal(value, right[key]) for key, value in left.items())
+        )
+    if isinstance(left, list):
+        return (
+            isinstance(right, list)
+            and len(left) == len(right)
+            and all(json_equal(x, y) for x, y in zip(left, right))
+        )
+    return left == right
+
+
+def json_text(value, pretty=False):
+    """Represent decimal numbers without converting to binary floating point."""
+    if isinstance(value, Decimal):
+        return str(value)
+    if isinstance(value, (list, tuple, dict)):
+        obj = isinstance(value, dict)
+        parts = (
+            [
+                (json.dumps(k, ensure_ascii=False) + (": " if pretty else ":") + json_text(v, pretty))
+                for k, v in value.items()
+            ]
+            if obj
+            else [json_text(v, pretty) for v in value]
+        )
+        body = ",".join(parts)
+        if pretty and parts:
+            body = "\n  " + ",\n".join(parts).replace("\n", "\n  ") + "\n"
+        return ("{" + body + "}") if obj else ("[" + body + "]")
+    return json.dumps(value, ensure_ascii=False, allow_nan=False, default=str)
+
+
+def parse_data(data, fmt, path):
+    text = data.decode("utf-8" if fmt == "text" else "utf-8-sig")
+    if fmt == "text":
+        yield {"text": text}
+    elif fmt in ("csv", "tsv", "table"):
+        delimiter = "\t" if fmt == "tsv" or fmt == "table" and path and path.suffix.lower() == ".tsv" else ","
+        reader = csv.reader(io.StringIO(text, newline=""), delimiter=delimiter, strict=True)
+        try:
+            header = next(reader, [])
+            if not header or "" in header or len(header) != len(set(header)):
+                raise Fault("invalid_header", line=1)
+            for fields in reader:
+                if len(fields) != len(header):
+                    raise Fault("invalid_row", line=reader.line_num)
+                yield dict(zip(header, fields))
+        except csv.Error as error:
+            raise Fault("invalid_csv", str(error), line=reader.line_num) from None
+    elif fmt in ("records", "jsonl"):
+        for line, raw in enumerate(io.StringIO(text), 1):
+            try:
+                row = parse_json(raw)
+            except Fault as error:
+                error.fields["line"] = line
+                raise
+            if not isinstance(row, dict):
+                raise Fault("record_required", line=line)
+            yield row
+    elif fmt in ("json", "toml"):
+        if fmt == "toml":
+            import tomllib
+
+            value = tomllib.loads(text, parse_float=Decimal)
+        else:
+            value = parse_json(text)
+        for entry in value if isinstance(value, list) else (value,):
+            yield entry if isinstance(entry, dict) else {"value": entry}
+    else:
+        raise Fault("invalid_format")
+
+
+def single(row):
+    if not isinstance(row, dict):
+        return row
+    if len(row) == 1:
+        return next(iter(row.values()))
+    if "text" in row:
+        return row["text"]
+    raise Fault("projection_required", "Select a single field first.")
+
+
+def serialize(rows, suffix, *, schema=None, existing=b""):
+    """Keep explicit text/byte streams exact. Infer a record codec only for tables."""
+    if schema == "bytes":
+        return existing + b"".join(base64.b64decode(r["base64"], validate=True) for r in rows)
+    if schema == "text":
+        return existing + "".join(r["text"] for r in rows).encode()
+    ext = suffix.casefold()
+    if ext == ".json":
+        if existing:
+            old = parse_json(existing.decode("utf-8-sig"))
+            if not isinstance(old, list):
+                raise Fault("array_required")
+            rows = old + list(rows)
+            existing = b""
+        data = json_text(rows) + "\n"
+    elif ext in (".jsonl", ".ndjson"):
+        if existing:
+            for _ in parse_data(existing, "records", None):
+                pass
+            if not existing.endswith(b"\n"):
+                existing += b"\n"
+        data = "".join(json_text(row) + "\n" for row in rows)
+    elif ext in (".csv", ".tsv"):
+        stream = io.StringIO(newline="")
+        delimiter = "\t" if ext == ".tsv" else ","
+        writer = csv.writer(stream, delimiter=delimiter, lineterminator="\n")
+        if rows:
+            if existing:
+                for _ in parse_data(existing, ext[1:], None):
+                    pass
+                header = next(
+                    csv.reader(io.StringIO(existing.decode("utf-8-sig"), newline=""), delimiter=delimiter)
+                )
+                if not existing.endswith(b"\n"):
+                    existing += b"\n"
+            else:
+                header = list(rows[0])
+                if not header or "" in header:
+                    raise Fault("invalid_header")
+                writer.writerow(header)
+            keys = set(header)
+            for row in rows:
+                if row.keys() != keys:
+                    raise Fault("inconsistent_fields")
+                writer.writerow([row[key] for key in header])
+        data = stream.getvalue()
+    else:
+        data = "".join(str(single(row)) + "\n" for row in rows)
+    return existing + data.encode()
+
+
+def field_value(row, field, literal=False):
+    if field == "first word" and not literal and "text" in row:
+        words = row["text"].split(None, 1)
+        return words[0] if words else ""
+    value = row
+    for key in [field] if literal else field.split("."):
+        if isinstance(value, dict) and key in value:
+            value = value[key]
+        elif isinstance(value, list) and key.isdecimal() and int(key) < len(value):
+            value = value[int(key)]
+        else:
+            raise Fault("missing_field", field=field)
+    return value
+
+
+def numeric(value, row=None):
+    if isinstance(value, bool) or not isinstance(value, (str, int, float, Decimal)):
+        raise Fault("invalid_number", row=row)
+    try:
+        number = Decimal(str(value))
+        if not number.is_finite() or abs(number.adjusted()) > 500 or len(number.as_tuple().digits) > 512:
+            raise Fault("invalid_number", row=row)
+        return number
+    except DecimalException:
+        raise Fault("invalid_number", row=row) from None
+
+
+def measure(text):
+    m = re.fullmatch(
+        r"([+-]?\d+(?:\.\d+)?)\s*(bytes?|kilobytes?|megabytes?|gigabytes?|seconds?|minutes?|hours?)?",
+        text,
+        re.IGNORECASE,
+    )
+    if not m:
+        return numeric(text)
+    unit = (m[2] or "byte").casefold().rstrip("s")
+    # Decimal multiplication otherwise inherits the default precision of 28.
+    with localcontext() as decimal:
+        decimal.prec = 544
+        decimal.traps[Inexact] = True
+        return (
+            numeric(m[1])
+            * {
+                "byte": 1,
+                "kilobyte": 1024,
+                "megabyte": 1024**2,
+                "gigabyte": 1024**3,
+                "second": 1,
+                "minute": 60,
+                "hour": 3600,
+            }[unit]
+        )
+
+
+def satisfies(row, a):
+    if "lhs" in a:
+
+        left, right = cell(row, a, "lhs"), cell(row, a, "rhs")
+        if (
+            left is not None
+            and right is not None
+            and type(left) != type(right)
+            and not (type(left) in (int, Decimal, float) and type(right) in (int, Decimal, float))
+        ):
+            raise Fault("incompatible_fields")
+        equal = json_equal(left, right)
+        return equal if a.get("equal") else not equal
+    field, op, other = a["field"], a["operator"], a["value"]
+    try:
+        value = field_value(row, field, a.get("literal"))
+    except Fault:
+        if op in ("is", "is not") and other == "missing" and not a.get("quoted_value"):
+            return op == "is"
+        raise
+    if op in ("is", "is not"):
+        if other == "missing" and not a.get("quoted_value"):
+            return op == "is not"
+        if isinstance(value, bool) or value is None:
+            equal = other.casefold() == json.dumps(value)
+        elif isinstance(value, (int, float, Decimal)):
+            equal = numeric(value) == measure(other)
+        else:
+            equal = value == other
+        return equal if op == "is" else not equal
+    if op in ("exceeds", "is below"):
+        number, threshold = numeric(value), measure(other)
+        return number > threshold if op == "exceeds" else number < threshold
+    if not isinstance(value, str):
+        raise Fault("incompatible_input")
+    if op in ("is after", "is before"):
+        x, y = FileDateTime.fromisoformat(value), FileDateTime.fromisoformat(other)
+        if not x.tzinfo or not y.tzinfo:
+            raise Fault("timezone_required")
+        return x > y if op == "is after" else x < y
+    if op == "starts with":
+        return value.startswith(other)
+    if op == "ends with":
+        return value.endswith(other)
+    if op == "contains":
+        return other in value
+    if op == "matches":
+        return pattern(other, True).search(value) is not None
+    raise Fault("invalid_operator")
+
+
+def key(value):
+    return (type(value).__name__, json_text(value))
+
+
+def perform_records(ctx, name, a, incoming):
+
+    if name in QUERY_NAMES:
+        return perform_queries(ctx, name, a, incoming)
+    field = a.get("field")
+    value = lambda row: field_value(row, field, a.get("literal"))
+    if name == "check json":
+        parse_json(ctx.read(ctx.resolve(a["path"])).decode("utf-8-sig"))
+        return result([{"valid": True}], "valid")
+    if name == "remember as":
+        ctx.keep(a["name"], incoming)
+        return result(incoming, "remembered", value=a["name"], schema=ctx.incoming_schema)
+    if name in ("show value", "forget value", "join with value", "combine with value"):
+        saved = ctx.values.get(a["name"])
+        if saved is None:
+            raise Fault("unknown_value")
+        if name == "show value":
+            return result(
+                saved * (2 if a.get("twice") else 1),
+                "value",
+                schema=ctx.value_schemas.get(a["name"]) or "record",
+            )
+        if name == "forget value":
+            del ctx.values[a["name"]]
+            ctx.value_schemas.pop(a["name"], None)
+            return result(code="forgotten")
+        if name == "combine with value":
+            return result((*incoming, *saved))
+        index = {}
+        for row in saved:
+            k = key(value(row))
+            if k in index:
+                raise Fault("duplicate_join_key", field=field)
+            index[k] = row
+        rows = []
+        for row in incoming:
+            other = index.get(key(value(row)))
+            if other is not None:
+                if (other.keys() & row.keys()) - {field}:
+                    raise Fault("duplicate_field")
+                rows.append({**row, **other})
+        return result(rows, "joined")
+    if name in ("count", "group by"):
+        if not field:
+            return result([{"count": sum(1 for _ in incoming)}])
+        if field == "count" or field == "items" and name == "group by":
+            raise Fault("duplicate_field", "Rename this field before grouping.", field=field)
+        groups = {}
+        for row in incoming:
+            v = value(row)
+            group = groups.setdefault(key(v), {field: v, "count": 0})
+            group["count"] += 1
+            if name == "group by":
+                group.setdefault("items", []).append(row)
+        return result(groups.values(), "grouped")
+    if name in ("sum", "average", "minimum", "maximum"):
+        with localcontext() as decimal:
+            decimal.prec = 2048
+            decimal.traps[Inexact] = True
+            answer, seen = 0, 0
+            for seen, row in enumerate(incoming, 1):
+                cell = numeric(value(row), seen)
+                if name in ("sum", "average"):
+                    answer += cell
+                elif seen == 1 or (cell < answer if name == "minimum" else cell > answer):
+                    answer = cell
+            if not seen and name != "sum":
+                return result([{name: None}], "empty")
+            if name == "average":
+                try:
+                    answer /= seen
+                except Inexact:
+                    return result([{"numerator": str(answer), "denominator": seen}], "exact_ratio")
+            return result([{name: int(answer) if answer == int(answer) else answer}], "aggregated")
+    if name == "sort by":
+        try:
+            if getattr(ctx, "demand", None) is not None:
+                rank = heapq.nlargest if a.get("descending") else heapq.nsmallest
+                return result(
+                    rank(ctx.demand, (row for row in incoming), key=value), "sorted", top=ctx.demand
+                )
+            return result(sorted(incoming, key=value, reverse=a.get("descending", False)), "sorted")
+        except TypeError:
+            raise Fault("incompatible_fields", field=field) from None
+    if name == "reverse order":
+        return result(reversed(incoming))
+    if name == "take":
+        return result(islice(incoming, a["count"]))
+    if name == "skip":
+        return result(islice(incoming, a["count"], None))
+    if name == "join lines with":
+        if len(a["separator"].encode()) * len(incoming) > LIMITS["output"]:
+            raise Fault("limit_exceeded")
+        return result([{"text": a["separator"].join(str(single(r)) for r in incoming)}])
+    if name == "copy to clipboard":
+        if not ctx.gui or not ctx.host:
+            raise Fault("graphical_only")
+        ctx.host.exset(serialize(incoming, ".txt").decode())
+        return result(code="copied")
+
+    def transformed():
+        seen = set()
+        for i, row in enumerate(incoming, 1):
+            if name == "where":
+                if satisfies(row, a):
+                    yield row
+            elif name == "get":
+                selected = value(row)
+                yield selected if isinstance(selected, dict) else {field: selected}
+            elif name == "keep":
+                yield {f: field_value(row, f, f in a.get("literal_fields", ())) for f in a["fields"]}
+            elif name == "omit":
+                omitted = set(a["fields"])
+                if not omitted <= row.keys():
+                    raise Fault("missing_field")
+                yield {k: v for k, v in row.items() if k not in omitted}
+            elif name == "rename field":
+                if field not in row or a["new"] in row:
+                    raise Fault("invalid_field")
+                yield {a["new"] if k == field else k: v for k, v in row.items()}
+            elif name == "remove duplicates":
+                v = value(row) if field else row.get("text", row)
+                marker = key(v)
+                if marker not in seen:
+                    seen.add(marker)
+                    yield row
+            elif name == "number lines":
+                if "number" in row:
+                    raise Fault("duplicate_field", "Rename the existing number field first.", field="number")
+                yield {**row, "number": i}
+            elif name == "trim spaces":
+                yield {**row, "text": str(single(row)).strip()}
+            elif name == "split text at":
+                for part in str(single(row)).split(a["separator"]):
+                    yield {**row, "text": part}
+            else:
+                raise Fault("provider_unavailable")
+
+    return result(transformed(), "transformed")
+
+
+# Bounded calculations and reductions on record streams.
+
+QUERY_NAMES = frozenset(
+    (
+        "total",
+        "add field",
+        "extract words",
+        "extract columns",
+        "summarize by",
+        "treat",
+        "highest",
+        "lowest",
+        "count where",
+        "sort numerically by",
+    )
+)
+
+
+def measures(a):
+    if "metrics" not in a:
+        return [("sum", None, "sum")]
+    seen = {a["group"]}
+    out = []
+    for entry in a["metrics"]:
+        op, _, field = entry.partition(" ")
+        op = op.lower()
+        if not (entry.lower() == "count" or op in ("total", "average", "maximum", "minimum") and field):
+            raise Fault(
+                "invalid_arguments", "Use count, total, minimum, maximum or average followed by a field."
+            )
+        name = op + ("_" + field.replace(" ", "_") if field else "")
+        if name in seen:
+            raise Fault("duplicate_field", field=name)
+        seen.add(name)
+        out.append((op, field, name))
+    return out
+
+
+def check(name, a):
+    if a.get("places", 0) > 500:
+        raise Fault("invalid_range")
+    if "new" in a and not a["new"]:
+        raise Fault("invalid_field")
+    if "groups" in a and len(set(a["groups"])) != len(a["groups"]):
+        raise Fault("invalid_field")
+    if "constant" in a:
+        numeric(a["constant"])
+    if name == "total" and a.get("group") == "sum":
+        raise Fault("duplicate_field", field="sum")
+    if name == "summarize by":
+        measures(a)
+    if "positions" in a and (
+        len(a["names"]) != len(a["positions"])
+        or len(set(a["names"])) != len(a["names"])
+        or not a.get("separator", " ")
+        or any(not re.fullmatch("[1-9][0-9]{0,6}", x) for x in a["positions"])
+    ):
+        raise Fault("invalid_arguments")
+
+
+def cell(row, a, k):
+    return field_value(row, a[k], a.get(k + "_literal", False))
+
+
+def number(value, i, field):
+    try:
+        return numeric(value, i)
+    except Fault as e:
+        e.fields["field"] = field
+        raise
+
+
+def calculate(row, a, i):
+    x = number(cell(row, a, "left"), i, a["left"])
+    if "constant" in a:
+        y = number(a["constant"], i, "constant")
+    elif "right" in a:
+        y = number(cell(row, a, "right"), i, a["right"])
+    else:
+        if "places" not in a:
+            return x
+        y = None
+    try:
+        with localcontext() as decimal:
+            decimal.prec = 4096
+            decimal.traps[Inexact] = True
+            if y is None:
+                v = x
+            elif a.get("plus"):
+                v = x + y
+            elif a.get("minus"):
+                v = x - y
+            elif a.get("times"):
+                v = x * y
+            else:
+                if not y:
+                    raise Fault("division_by_zero", row=i)
+                if "places" in a:
+                    from fractions import Fraction
+
+                    return numeric(
+                        Decimal(round(Fraction(x) / Fraction(y) * 10 ** a["places"])).scaleb(-a["places"]), i
+                    )
+                v = x / y
+            if "places" in a:
+                decimal.traps[Inexact] = False
+                v = v.quantize(Decimal(1).scaleb(-a["places"]), rounding=ROUND_HALF_EVEN)
+            return numeric(v, i)
+    except Inexact:
+        raise Fault("inexact_division", "Specify rounded to N places.", row=i) from None
+    except DecimalException:
+        raise Fault("invalid_number", row=i) from None
+
+
+def convert(v, a, i):
+    if a.get("text"):
+        if v is None or isinstance(v, (dict, list)):
+            raise Fault("incompatible_input", row=i)
+        return v if isinstance(v, str) else json_text(v)
+    if a.get("boolean"):
+        if type(v) is bool:
+            return v
+        if isinstance(v, str) and v.casefold() in ("true", "false"):
+            return v.casefold() == "true"
+        raise Fault("invalid_boolean", row=i)
+    n = number(v, i, a["source_field"])
+    if a.get("integer") and n != int(n):
+        raise Fault("invalid_number", row=i)
+    return int(n) if n == int(n) else n
+
+
+def recast(row, parts, new):
+    key = parts[0]
+    if isinstance(row, list):
+        key = int(key)
+        out = list(row)
+    else:
+        out = dict(row)
+    out[key] = recast(row[key], parts[1:], new) if len(parts) > 1 else new
+    return out
+
+
+def transform(name, a, row, i):
+    if name == "add field":
+        if a["new"] in row:
+            raise Fault("duplicate_field", field=a["new"])
+        return {**row, a["new"]: calculate(row, a, i)}
+    if name == "treat":
+        field = a["source_field"]
+        v = convert(cell(row, a, "source_field"), a, i)
+        return recast(row, [field] if a.get("source_field_literal") else field.split("."), v)
+    text = field_value(row, "text")
+    if not isinstance(text, str):
+        raise Fault("incompatible_input")
+    if set(row).intersection(a["names"]):
+        raise Fault("duplicate_field")
+    indices = [int(x) - 1 for x in a["positions"]]
+    values = text.split(a.get("separator"), max(indices) + 1)
+    if len(values) <= max(indices):
+        raise Fault("short_record", row=i, line=row.get("line"))
+    return {**row, **{k: values[j] for k, j in zip(a["names"], indices)}}
+
+
+def group_key(v):
+    if isinstance(v, (dict, list)):
+        raise Fault("incompatible_fields")
+    if type(v) in (int, Decimal, float):
+        return ("number", numeric(v))
+    return (type(v).__name__, v)
+
+
+def grouped(ctx, a, incoming):
+    specs = measures(a)
+    groups = {}
+    budget = 0
+
+    def ensure(k):
+        nonlocal budget
+        key = group_key(k)
+        if key not in groups:
+            budget += len(json_text(k).encode()) + 128 * len(specs)
+            if budget > LIMITS["values"] or len(groups) >= LIMITS["rows"]:
+                raise Fault("limit_exceeded")
+            groups[key] = [k, 0, [None if op in ("maximum", "minimum") else 0 for op, _, _ in specs]]
+        return groups[key]
+
+    if "group" not in a:
+        ensure(None)
+    for v in a.get("groups", ()):
+        ensure(v)
+    with localcontext() as decimal:
+        decimal.prec = 2048
+        decimal.traps[Inexact] = True
+        for i, row in enumerate(incoming, 1):
+            ctx.tick()
+            try:
+                if "operator" in a and not satisfies(row, a):
+                    continue
+                k = cell(row, a, "group") if "group" in a else None
+                if "groups" in a and group_key(k) not in groups:
+                    continue
+                state = ensure(k)
+                state[1] += 1
+                vals = state[2]
+                for j, (op, field, _) in enumerate(specs):
+                    if op == "count":
+                        vals[j] += 1
+                        continue
+                    n = number(field_value(row, field), i, field) if field else calculate(row, a, i)
+                    if op in ("minimum", "maximum"):
+                        if vals[j] is None or (n < vals[j] if op == "minimum" else n > vals[j]):
+                            vals[j] = n
+                    else:
+                        vals[j] += n
+            except Fault as e:
+                e.fields.setdefault("row", i)
+                raise
+        for k, count, values in groups.values():
+            row = {a["group"]: k} if "group" in a else {}
+            for (op, _, key), val in zip(specs, values):
+                if op == "average":
+                    try:
+                        val = val / count if count else None
+                    except Inexact:
+                        val = {"numerator": str(val), "denominator": count}
+                row[key] = int(val) if isinstance(val, Decimal) and val == int(val) else val
+            yield row
+
+
+class Descending:
+    def __init__(self, x):
+        self.x = x
+
+    def __lt__(self, other):
+        return other.x < self.x
+
+    def __eq__(self, other):
+        return self.x == other.x
+
+
+def ranked(ctx, name, a, incoming):
+    sorting = name == "sort numerically by"
+    limit = ctx.demand if sorting else a["count"]
+    desc = a.get("descending") if sorting else name == "highest"
+
+    def sort_key(pair):
+        i, row = pair
+        try:
+            x = field_value(row, a["field"], a.get("literal")) if sorting else cell(row, a, "primary")
+            if sorting or a.get("numeric"):
+                x = number(x, i, a.get("field", a.get("primary")))
+            tie = cell(row, a, "tie") if "tie" in a else None
+            return (Descending(x) if desc else x, tie, i)
+        except Fault as e:
+            e.fields.setdefault("row", i)
+            raise
+
+    try:
+        rows = enumerate(incoming, 1)
+        if limit is None:
+            best = sorted(rows, key=sort_key)
+        else:
+            best = heapq.nsmallest(limit, rows, key=sort_key)
+    except TypeError:
+        raise Fault("incompatible_fields") from None
+    for _, row in best:
+        if "fields" in a:
+            yield {k: field_value(row, k, k in a.get("literal_fields", ())) for k in a["fields"]}
+        else:
+            yield row
+
+
+def perform_queries(ctx, name, a, incoming):
+    if name == "count where":
+        return result([{"count": sum(satisfies(row, a) for row in incoming)}], "counted")
+    if name in ("highest", "lowest", "sort numerically by"):
+        return result(ranked(ctx, name, a, incoming), "sorted")
+    if name in ("total", "summarize by"):
+        return result(grouped(ctx, a, incoming), "aggregated")
+
+    def generate():
+        for i, row in enumerate(incoming, 1):
+            try:
+                yield transform(name, a, row, i)
+            except Fault as e:
+                e.fields.setdefault("row", i)
+                raise
+
+    return result(generate(), "transformed")
+
+
+# Pull records through contiguous read-only steps. Writers never see a partial stream.
+
+# Consumers in this set accept a single pass over their input without indexing it.
+CONSUMERS = QUERY_NAMES | frozenset(
+    (
+        "where",
+        "keep",
+        "omit",
+        "get",
+        "rename field",
+        "remove duplicates",
+        "number lines",
+        "trim spaces",
+        "split text at",
+        "take",
+        "skip",
+        "count",
+        "sum",
+        "average",
+        "minimum",
+        "maximum",
+        "group by",
+        "sort by",
+    )
+)
+SOURCES = (
+    frozenset(
+        (
+            "read",
+            "search",
+            "list files",
+            "list tiers",
+            "search files",
+            "search names",
+            "search tiers",
+            "open tier",
+            "open tiers",
+            "expose tier",
+            "expose tiers",
+        )
+    )
+    | CONSUMERS
+)
+
+
+def can_pipe(step, following):
+    return (
+        following
+        and step.name in SOURCES
+        and following.link == "then"
+        and following.name in CONSUMERS
+        and step.spec.effect == "read"
+    )
+
+
+class UpstreamError(Exception):
+    """The failure belongs to an earlier step. Remaining consumers are skipped."""
+
+
+class Stream:
+    def __init__(self, ctx, answer, receipt, start, incoming):
+        self.ctx = ctx
+        self.answer, self.receipt = answer, receipt
+        self.start, self.incoming = start, incoming
+        self.source = iter(answer.items)
+        self.rows, self.size = 0, 0
+        self.done = self.broken = False
+        self.first = None
+
+    def __len__(self):
+        # The receipt uses the actual consumption count only after reading ends.
+        return self.rows
+
+    def __iter__(self):
+        return self
+
+    def __next__(self):
+        try:
+            row = next(self.source)
+            if not self.rows % 128:
+                self.ctx.tick()
+            if not self.rows:
+                self.first = round(1000 * (time.perf_counter() - self.start), 3)
+            self.size += len(encode(row))
+            self.rows += 1
+            if self.rows > LIMITS["rows"] or self.size > LIMITS["total"]:
+                raise Fault("limit_exceeded", limit="stream")
+            return row
+        except StopIteration:
+            self.done = True
+            if self.answer.status != "ok":
+                self.broken = True
+                raise UpstreamError() from None
+            raise
+        except UpstreamError:
+            raise
+        except Exception as error:
+            self.answer = failure(error)
+            self.broken = True
+            raise UpstreamError() from error
+
+    def finish(self, skipped):
+        if hasattr(self.source, "close"):
+            self.source.close()
+        if skipped:
+            self.receipt.update(status="skipped", code="dependency_failed")
+            return
+        self.receipt.update(self.answer.data)
+        self.receipt.update(
+            status=self.answer.status,
+            code=self.answer.code,
+            input_rows=len(self.incoming),
+            rows=self.rows,
+            streamed=True,
+            exhausted=self.done,
+            elapsed_ms=round(1000 * (time.perf_counter() - self.start), 3),
+        )
+        if self.first is not None:
+            self.receipt["first_item_ms"] = self.first
+
+
+def settle(streams):
+    failure = None
+    for producer in streams:
+        producer.finish(failure is not None)
+        if producer.broken or producer.answer.status != "ok":
+            failure = failure or producer.answer
+    streams.clear()
+    return failure
+
+
+# Operations Server side of Brick's private, catalogue-only Runner channel.
+
+ENVIRONMENT = ("BRICK_STUDY", "BRICK_PROJECT", "BRICK_TEST", "BRICK_DATA", "BRICK_MODE")
+MAX_INPUT = 32768
+MAX_LOG = 256 * 1024
+MAX_JOBS = 64
+MAX_LIVE = 8
+RETENTION = 300
+INTERNAL = {"action", "op", "_peer_checked", "_peer", "_peer_pid", "_peer_uid", "_peer_gid", "method"}
+FIELDS = {
+    "start": {"arguments", "input", "cwd", "environment", "duration"},
+    "get": {"job", "wait_ms"},
+    "log": {"job", "stream", "offset"},
+    "stop": {"job"},
+    "list": set(),
+}
+
+
+def scope(server):
+    username = server.vmtestsessionidentity()
+    st = os.stat(server.SESSIONIDENTITYFILE, follow_symlinks=False)
+    return (username, st.st_dev, st.st_ino, st.st_ctime_ns)
+
+
+class Supervisor:
+    def __init__(self, server):
+        self.server = server
+        self.headless = {}
+        self.jobs = {}
+        self.lock = threading.Lock()
+
+    def bind(self, process):
+        """Called by Operations immediately after it launches a test-only Brick."""
+        server = self.server
+        if not server.vmtestenabled():
+            return
+        try:
+            record = server.processstat(process.pid)
+            if not record or server.processdomain(process.pid) != "brick":
+                return
+            owner = (process.pid, int(record["started"]))
+            login = scope(server)
+        except (OSError, ValueError, KeyError):
+            return
+        with self.lock:
+            self.headless[owner] = login
+
+    def release(self, process):
+        with self.lock:
+            for owner in list(self.headless):
+                if owner[0] == process.pid:
+                    del self.headless[owner]
+                    for job in self.jobs.values():
+                        if job["owner"][:2] == owner:
+                            job["stop"].set()
+
+    def owner(self, peer):
+        server = self.server
+        if not server.peerstillvalid(peer) or peer["domain"] != "brick":
+            raise PermissionError("peer denied")
+        key = (peer["pid"], peer["started"])
+        login = scope(server)
+        with self.lock:
+            bound = self.headless.get(key)
+        if bound is not None:
+            if not server.vmtestenabled() or login != bound:
+                raise PermissionError("session ownership unavailable")
+        else:
+            with server.STATELOCK:
+                record = dict(server.OPMETA.get(str(key[0]), {}))
+            if record and record.get("_process_identity") != f"{key[0]}:{key[1]}":
+                raise PermissionError("session ownership unavailable")
+            if not server.sessionidentityfor(key[0]):
+                raise PermissionError("session ownership unavailable")
+        return (*key, login)
+
+    @staticmethod
+    def summary(job):
+        return {
+            **job["record"],
+            "stdout_bytes": len(job["stdout"]),
+            "stderr_bytes": len(job["stderr"]),
+            "dropped": dict(job["dropped"]),
+        }
+
+    def request(self, request):
+        correlation = os.urandom(8).hex()
+        try:
+            method = request.get("method")
+            if method not in FIELDS or set(request) - INTERNAL - FIELDS[method]:
+                raise ValueError("unexpected job field")
+            owner = self.owner(request["_peer"])
+            with self.lock:
+                now = time.monotonic()
+                for key in list(self.jobs):
+                    if self.jobs[key].get("expires", now + 1) < now:
+                        del self.jobs[key]
+                if method == "start":
+                    if (
+                        len(self.jobs) >= MAX_JOBS
+                        or sum(not j["done"].is_set() for j in self.jobs.values()) >= MAX_LIVE
+                    ):
+                        raise ValueError("job limit")
+                    job = self.start(request, owner)
+                    self.jobs[job["record"]["id"]] = job
+                elif method == "list":
+                    return {
+                        "status": "ok",
+                        "jobs": [self.summary(j) for j in self.jobs.values() if j["owner"] == owner],
+                    }
+                else:
+                    job = self.jobs.get(request.get("job"))
+                    if not job or job["owner"] != owner:
+                        raise PermissionError("job unavailable")
+                    if method == "stop":
+                        job["stop"].set()
+                    elif method == "log":
+                        stream, offset = request.get("stream"), request.get("offset")
+                        if (
+                            stream not in ("stdout", "stderr")
+                            or type(offset) is not int
+                            or not 0 <= offset <= MAX_LOG
+                        ):
+                            raise ValueError("invalid log range")
+                        raw = job[stream][offset : offset + 24576]
+                        return {
+                            "status": "ok",
+                            "data": base64.b64encode(raw).decode("ascii"),
+                            "job": self.summary(job),
+                            "offset": offset,
+                        }
+            if method == "get":
+                wait = request.get("wait_ms", 0)
+                if type(wait) is not int or not 0 <= wait <= 500:
+                    raise ValueError("invalid wait")
+                job["done"].wait(wait / 1000)
+            with self.lock:
+                return {"status": "ok", "job": self.summary(job), "correlation": correlation}
+        except PermissionError as e:
+            return {
+                "status": "error",
+                "code": "permission_denied",
+                "message": e.strerror or str(e),
+                "correlation": correlation,
+            }
+        except (TypeError, ValueError, KeyError) as e:
+            return {
+                "status": "error",
+                "code": "invalid_job",
+                "message": str(e)[:160],
+                "correlation": correlation,
+            }
+        except OSError as e:
+            return {
+                "status": "error",
+                "code": "launch_failed",
+                "message": e.strerror,
+                "correlation": correlation,
+            }
+        except Exception:  # noqa: BLE001 - fail closed and reap any owned child
+            return {
+                "status": "error",
+                "code": "job_unavailable",
+                "message": "job unavailable",
+                "correlation": correlation,
+            }
+
+    def start(self, request, owner):
+        server = self.server
+        program = server.PYTHONRUNNER
+        policy = server.APPLICATIONCATALOGUE[program]
+        if policy["profile"] != "runner" or policy["arguments"] != "python":
+            raise PermissionError("runner policy unavailable")
+        args = request["arguments"]
+        if not isinstance(args, list) or any(not isinstance(x, str) for x in args):
+            raise ValueError("invalid arguments")
+        args = server.cataloguearguments("python", args)
+        if not stat.S_ISREG(os.stat(args[0], follow_symlinks=False).st_mode):
+            raise ValueError("regular Python file required")
+        cwd = server.userpath(request["cwd"])
+        if not (
+            cwd == "/"
+            or any(
+                cwd == p or cwd.startswith(p + "/") for p in ("/master", "/software", "/.ephemeral/volumes")
+            )
+        ):
+            raise PermissionError("working tier denied")
+        if not stat.S_ISDIR(os.stat(cwd, follow_symlinks=False).st_mode):
+            raise ValueError("working tier required")
+        limits = {**policy, "environment": {k: None for k in ENVIRONMENT}}
+        environment = server.applicationenvironment(request.get("environment", {}), limits)
+        data = base64.b64decode(request.get("input", ""), validate=True)
+        duration = request.get("duration", 600)
+        if type(duration) is not int or not 1 <= duration <= 600 or len(data) > MAX_INPUT:
+            raise ValueError("job limits exceeded")
+        if not server.peerstillvalid(request["_peer"]) or scope(server) != owner[2]:
+            raise PermissionError("session changed")
+        process = server.popensecured(
+            [program, *args],
+            softwarepath=program,
+            security_profile=policy["profile"],
+            preexec_fn=server.dropsandboxidentity,
+            start_new_session=True,
+            cwd=cwd,
+            env=environment,
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            bufsize=0,
+        )
+        try:
+            identity = server.processrecord(process.pid)
+            if not identity:
+                raise RuntimeError("launch identity lost")
+            job_id = "J" + os.urandom(12).hex()
+            job = {
+                "owner": owner,
+                "process": process,
+                "done": threading.Event(),
+                "stop": threading.Event(),
+                "stdout": bytearray(),
+                "stderr": bytearray(),
+                "dropped": {"stdout": 0, "stderr": 0},
+                "deadline": time.monotonic() + duration,
+                "peer": dict(request["_peer"]),
+                "record": {
+                    "id": job_id,
+                    "pid": process.pid,
+                    "name": os.path.basename(args[0]),
+                    "started": time.time(),
+                    "state": "running",
+                    "exit": None,
+                },
+            }
+            info = {
+                "name": "runner",
+                "script": program,
+                "log": "-",
+                "user": "desktop",
+                "mode": "behind",
+                "state": "running",
+                "_broker_owned": True,
+                "_process_identity": identity["identity"],
+                "_owner_pid": owner[0],
+                "_owner_started": owner[1],
+            }
+            if not server.recordstart(process.pid, process, info, []):
+                raise RuntimeError("registration failed")
+            threading.Thread(target=self.watch, args=(job, data), daemon=True).start()
+            return job
+        except BaseException:
+            process.kill()
+            process.wait()
+            for pipe in (process.stdin, process.stdout, process.stderr):
+                pipe.close()
+            raise
+
+    @staticmethod
+    def signal(process, number):
+        try:
+            if process.poll() is None:
+                os.killpg(process.pid, number)
+        except ProcessLookupError:
+            pass
+
+    def watch(self, job, data):
+        """Drain both pipes concurrently even after the retention budget is full."""
+        process = job["process"]
+        pipes = {process.stdout: "stdout", process.stderr: "stderr"}
+        state, terminating, checked, exited = "exited", None, 0, None
+        try:
+            for pipe in (*pipes, process.stdin):
+                os.set_blocking(pipe.fileno(), False)
+            while True:
+                now = time.monotonic()
+                if process.poll() is not None:
+                    exited = exited or now
+                    if not pipes or now - exited > 1:
+                        break
+                elif terminating is None:
+                    if now - checked > 0.5:
+                        checked = now
+                        try:
+                            if self.owner(job["peer"]) != job["owner"]:
+                                job["stop"].set()
+                        except (PermissionError, OSError, ValueError):
+                            job["stop"].set()
+                    if job["stop"].is_set() or now >= job["deadline"]:
+                        state = "cancelled" if job["stop"].is_set() else "timed_out"
+                        terminating = now
+                        self.signal(process, signal.SIGTERM)
+                elif now - terminating > 0.5:
+                    self.signal(process, signal.SIGKILL)
+                if not data and not process.stdin.closed:
+                    process.stdin.close()
+                ready, writable, _ = select.select(list(pipes), [process.stdin] if data else [], [], 0.03)
+                if writable:
+                    try:
+                        data = data[os.write(process.stdin.fileno(), data) :]
+                    except BrokenPipeError:
+                        data = b""
+                    except BlockingIOError:
+                        pass
+                for pipe in ready:
+                    try:
+                        block = os.read(pipe.fileno(), 32768)
+                    except BlockingIOError:
+                        continue
+                    if not block:
+                        del pipes[pipe]
+                        continue
+                    stream = pipes[pipe]
+                    with self.lock:
+                        allowed = min(MAX_LOG - len(job[stream]), len(block))
+                        job[stream].extend(block[:allowed])
+                        job["dropped"][stream] += len(block) - allowed
+        except Exception:  # noqa: BLE001 - fail closed and reap any owned child
+            state = "lost"
+            self.signal(process, signal.SIGKILL)
+        finally:
+            for pipe in (process.stdin, process.stdout, process.stderr):
+                pipe.close()
+            code = process.wait()
+            with self.lock:
+                job["record"].update(state=state, exit=code, ended=time.time())
+                job["expires"] = time.monotonic() + RETENTION
+                job["done"].set()
+
+
+# Typed Runner jobs. Every private operation goes back through the broker.
+
+def job_request(ctx, method, **fields):
+    if not ctx.host:
+        raise Fault("provider_unavailable", provider="operations")
+    response = ctx.host.opsrequest(dict(op="BRICK_JOB", method=method, **fields), timeout=6.0)
+    if not response:
+        raise Fault("broker_unavailable" if method != "start" else "outcome_unknown")
+    if response.get("status") != "ok":
+        code = response.get("code", "job_unavailable")
+        raise Fault(
+            code,
+            response.get("message", ""),
+            status="denied" if code == "permission_denied" else "failed",
+            correlation=response.get("correlation"),
+        )
+    return response
+
+
+def lookup_job(ctx, key, *, following=False):
+    if key in ctx.jobs:
+        return key
+    matches = [k for k, row in ctx.jobs.items() if key in (str(row["pid"]), row["name"], row["order"])]
+    if following and not key.startswith("%") and not key.isdigit():
+        target = key.casefold()
+        names = {k: row["name"].casefold() for k, row in ctx.jobs.items()}
+        matches = [k for k, name in names.items() if target in (name, name.removesuffix(".py"))]
+        if not matches:
+            matches = [k for k, name in names.items() if target in name]
+        if len(matches) > 1:
+            running = [k for k in matches if job_request(ctx, "get", job=k)["job"]["state"] == "running"]
+            matches = running or matches
+    if len(matches) > 1:
+        raise Fault("ambiguous_operation", choices=matches)
+    if not matches:
+        raise Fault("job_unavailable")
+    return matches[0]
+
+
+def start_job(ctx, path, args, cwd, data=b"", duration=600):
+    if len(data) > MAX_INPUT:
+        raise Fault("input_too_large", maximum=MAX_INPUT)
+    if not ctx.host:
+        raise Fault("provider_unavailable", provider="operations")
+    roots = ("/master/", "/software/", "/.ephemeral/volumes/")
+    allowed = getattr(ctx, "program_allowed", None)
+    location = allowed(path) if allowed else str(path).startswith(roots)
+    if not location or not str(path).lower().endswith(".py"):
+        raise Fault("catalogue_denied", status="denied")
+    if not path.is_file():
+        raise Fault("not_found", path=ctx.display(path))
+    if len(args) > 6 or any(len(x.encode()) > 256 or "\n" in x or "\r" in x for x in args):
+        raise Fault("invalid_arguments")
+    ctx.verify()
+    response = job_request(
+        ctx,
+        "start",
+        arguments=[str(path), *args],
+        environment=ctx.environment,
+        cwd=str(cwd),
+        input=base64.b64encode(data).decode("ascii"),
+        duration=duration,
+    )
+    job = response["job"]
+    job["order"] = "%" + str(len(ctx.jobs) + 1)
+    ctx.jobs[job["id"]] = job
+    return job
+
+
+def wait_job(ctx, key, duration, *, owning=False):
+    end = time.monotonic() + duration
+    try:
+        while True:
+            ctx.tick()
+            remaining = end - time.monotonic()
+            row = job_request(ctx, "get", job=key, wait_ms=max(0, min(150, int(remaining * 1000))))["job"]
+            if row["state"] != "running":
+                return row
+            if remaining <= 0:
+                raise Fault("wait_timed_out", status="timed_out", job=key)
+    except Fault as e:
+        if owning and e.status in ("cancelled", "timed_out"):
+            job_request(ctx, "stop", job=key)
+            for _ in range(8):
+                if job_request(ctx, "get", job=key, wait_ms=150)["job"]["state"] != "running":
+                    break
+        raise
+
+
+def log(ctx, key, stream):
+    disk = bytearray()
+    while True:
+        ctx.tick()
+        response = job_request(ctx, "log", job=key, stream=stream, offset=len(disk))
+        disk.extend(base64.b64decode(response["data"], validate=True))
+        job = response["job"]
+        if len(disk) >= job[stream + "_bytes"]:
+            return bytes(disk), job
+
+
+def captured(ctx, key, last=None):
+    values, data = [], {}
+    for stream in ("stdout", "stderr"):
+        raw, job = log(ctx, key, stream)
+        data[stream] = raw
+        if not raw:
+            continue
+        try:
+            text = raw.decode()
+            if last:
+                text = "".join(text.splitlines(True)[-last:])
+            values.append({"stream": stream, "text": text})
+        except UnicodeError:
+            values.append({"stream": stream, "base64": base64.b64encode(raw).decode("ascii")})
+    return values, job, data
+
+
+def follow(ctx, key, args):
+    """Tail both owned streams from their current byte offsets, never stopping the job."""
+    job = job_request(ctx, "get", job=key)["job"]
+    streams = ("stdout", "stderr")
+    offsets = {s: job[s + "_bytes"] for s in streams}
+    console = getattr(ctx.host, "console", None)
+    live = ctx.gui or console is not None
+    errors = "replace" if live else "surrogateescape"
+    decoders = {s: codecs.getincrementaldecoder("utf8")(errors) for s in streams}
+    rows = []
+
+    def emit(stream, block, final=False):
+        text = decoders[stream].decode(block, final=final)
+        if not text:
+            return
+        if live:
+            ctx.host.guiprint(("stderr  " if stream == "stderr" else "") + text.removesuffix("\n"))
+            return
+        try:
+            text.encode("utf8")
+            row = {"stream": stream, "text": text}
+        except UnicodeEncodeError:
+            raw = text.encode("utf8", "surrogateescape")
+            row = {"stream": stream, "base64": base64.b64encode(raw).decode("ascii")}
+        rows.append(row)
+        if getattr(ctx, "emit_log", None):
+            ctx.emit_log(row)
+
+    end = time.monotonic() + seconds(args, 600)
+    if live and (ctx.gui or console.terminal):
+        ctx.host.guiprint(f"> following {key}, press ctrl-s to stop")
+    control = console.follow_keys() if console else contextlib.nullcontext()
+    with control as stop:
+        while True:
+            ctx.tick()
+            if (stop and stop()) or (ctx.gui and not console and ctx.host.followstop()):
+                break
+            for stream in streams:
+                # Read only up to this poll's snapshot. A write during a read
+                # must not advance either cursor past the other stream's final poll.
+                available = job[stream + "_bytes"]
+                while offsets[stream] < available:
+                    ctx.tick()
+                    reply = job_request(ctx, "log", job=key, stream=stream, offset=offsets[stream])
+                    block = base64.b64decode(reply["data"], validate=True)[: available - offsets[stream]]
+                    if not block:
+                        raise Fault("log_unavailable")
+                    offsets[stream] += len(block)
+                    ctx.tick(size=len(block))
+                    emit(stream, block)
+            remaining = end - time.monotonic()
+            if job["state"] != "running" or remaining <= 0:
+                break
+            job = job_request(ctx, "get", job=key, wait_ms=max(1, min(80, int(remaining * 1000))))["job"]
+    for stream in streams:
+        emit(stream, b"", final=True)
+    return result(
+        rows,
+        "log",
+        job=key,
+        exit=job["exit"],
+        dropped=job["dropped"],
+        status="partial" if any(job["dropped"].values()) else "ok",
+        schema="log",
+    )
+
+
+def completion(job, rows=None):
+    state, code = job["state"], job.get("exit")
+    status = {"cancelled": "cancelled", "timed_out": "timed_out", "lost": "failed"}.get(state)
+    status = status or ("failed" if code else "ok")
+    if any(job["dropped"].values()) and rows is not None and status == "ok":
+        status = "partial"
+    return result(
+        [job] if rows is None else rows,
+        state if not code or state != "exited" else "nonzero_exit",
+        status=status,
+        job=job["id"],
+        exit=code,
+        dropped=job["dropped"],
+        schema="operation",
+    )
+
+
+def run_job(ctx, a):
+    if ctx.host and a["path"] in ctx.host.RUNAPPLICATIONALIASES:
+        if len(a.get("arguments", ())) > 8 or set(a) - {"path", "arguments", "front", "behind"}:
+            raise Fault("invalid_arguments")
+        return ctx.legacy("run", [a["path"], *a.get("arguments", []), "behind"])
+    path = ctx.resolve(a["path"])
+    if ctx.gui and not a.get("behind") and not set(a) - {"path", "front", "arguments"}:
+        if not ctx.host:
+            raise Fault("graphical_only")
+        if not path.is_file():
+            raise Fault("not_found")
+        # A change tier earlier in this chain has only moved the context.
+        ctx.verify()
+        with contextlib.chdir(ctx.cwd):
+            pid = ctx.host.startconsole(
+                str(path), a.get("arguments", []), path.name, "-", ctx.principal[0], str(path)
+            )
+        return result([{"pid": pid, "name": path.name, "state": "interactive"}], "console_opened")
+    cwd = ctx.resolve(a["cwd"]) if "cwd" in a else ctx.cwd
+    input_data = ctx.read(ctx.resolve(a["input"]), MAX_INPUT) if "input" in a else b""
+    targets = {k: ctx.resolve(a[k], write=True) for k in ("output", "errors") if k in a}
+    if len(set(targets.values())) != len(targets):
+        raise Fault("duplicate_destination")
+    for target in targets.values():
+        if ctx.record(target):
+            raise Fault("already_exists")
+    duration = seconds(a, 600 if a.get("behind") else 30)
+    job = start_job(ctx, path, a.get("arguments", []), cwd, input_data, duration)
+    key = job["id"]
+    if a.get("behind"):
+        return result([job], "launched", job=key, pid=job["pid"], schema="operation")
+    wait_job(ctx, key, duration + 2, owning=True)
+    rows, job, data = captured(ctx, key)
+    receipt = completion(job, rows)
+    if targets and not any(job["dropped"].values()):
+
+        tx = Change(ctx, "run")
+        for k, target in targets.items():
+            tx.put(target, data["stdout" if k == "output" else "stderr"])
+        receipt.data["saved"] = tx.finish().data
+    return receipt
+
+
+def perform_jobs(ctx, name, a, incoming):
+    if name.endswith("environment"):
+        key = a["name"]
+        if key not in ENVIRONMENT:
+            raise Fault("environment_denied", status="denied")
+        if name == "set environment":
+            value = a["value"]
+            if len(value.encode()) > 256 or "\n" in value or "\r" in value:
+                raise Fault("invalid_environment")
+            ctx.environment[key] = value
+            return result(code="set")
+        if key not in ctx.environment:
+            raise Fault("unknown_variable")
+        if name == "forget environment":
+            del ctx.environment[key]
+            return result(code="forgotten")
+        return result([{"name": key, "value": ctx.environment[key]}], "environment")
+    if name == "run":
+        return run_job(ctx, a)
+    if name in ("list operations", "session operations"):
+        if a.get("here") or name == "session operations":
+            return result(job_request(ctx, "list")["jobs"], "operations")
+        if not ctx.host:
+            raise Fault("provider_unavailable")
+        response = ctx.host.opslistrequest()
+        if not response:
+            raise Fault("broker_unavailable")
+        selected = a.get("filter")
+        table = response["completed" if selected == "completed" else "operations"]
+        rows = [
+            {
+                "id": row.get("identity") or str(pid),
+                "pid": int(pid),
+                "name": row.get("name"),
+                "state": row.get("state"),
+                "mode": row.get("mode"),
+                "exit": row.get("exitcode"),
+            }
+            for pid, row in table.items()
+            if not selected or selected in ("completed", row.get("name"), row.get("mode"))
+        ]
+        return result(rows, "operations")
+    if name == "cancel request":
+        raise Fault("control_frame_required", "Send a cancel control frame while the request is active.")
+    if a.get("it") or name == "read its log":
+        if len(incoming) != 1 or "id" not in incoming[0]:
+            raise Fault("operation_required")
+        key = lookup_job(ctx, incoming[0]["id"])
+    else:
+        try:
+            key = lookup_job(ctx, a["target"], following=name == "follow log")
+        except Fault as e:
+            if (
+                name == "follow log"
+                and e.code == "job_unavailable"
+                and ctx.gui
+                and hasattr(ctx.host, "followlog")
+            ):
+                # Desktop operations created outside this shell use the native
+                # operation registry. Keep that lookup off the headless channel.
+                end = time.monotonic() + seconds(a, 600)
+
+                def stop():
+                    ctx.tick()
+                    return time.monotonic() >= end or ctx.host.followstop()
+
+                code = ctx.host.followlog([a["target"]], stop=stop)
+                return result(
+                    code="log" if not code else "job_unavailable", status="failed" if code else "ok"
+                )
+            if ctx.host and name == "operation details" and e.code == "job_unavailable":
+                return ctx.legacy(name, [a["target"]])
+            raise
+    if name == "wait for":
+        return completion(wait_job(ctx, key, seconds(a)))
+    if name == "stop operation":
+        job_request(ctx, "stop", job=key)
+        job = wait_job(ctx, key, 2)
+        return result([job], "stopped", job=key, exit=job["exit"])
+    if name == "follow log":
+        return follow(ctx, key, a)
+    if name in ("read its log", "read log"):
+        rows, job, _ = captured(ctx, key, a.get("last"))
+        return result(
+            rows,
+            "log",
+            job=key,
+            exit=job["exit"],
+            dropped=job["dropped"],
+            status="partial" if any(job["dropped"].values()) else "ok",
+            schema="log",
+        )
+    return result([job_request(ctx, "get", job=key)["job"]], "operation")
+
+
+# In-memory, size-bounded local TAR and ZIP. Never invoke external archivers.
+
+def members():
+    return Members(LIMITS["changes"] - 1, LIMITS["file"], LIMITS["output"], 200)
+
+
+def extension(path):
+    ext = path.suffix.casefold()
+    if ext not in (".zip", ".tar"):
+        raise Fault("invalid_format", "Choose a .zip or .tar archive.")
+    return ext
+
+
+def pack(ctx, source, destination, a):
+    output = io.BytesIO()
+    if inside(destination, source):
+        raise Fault("invalid_destination")
+    files = walk(ctx, source, a, recursive=True) if source.is_dir() else [(source, "file", 0, None)]
+    zip_format = extension(destination) == ".zip"
+    check = members()
+    with (
+        zipfile.ZipFile(output, "w")
+        if zip_format
+        else tarfile.open(fileobj=output, mode="w", format=tarfile.PAX_FORMAT)
+    ) as archive:
+        for path, kind, _, _ in files:
+            if kind not in ("tier", "file"):
+                raise Fault("unsupported_file")
+            name = path.relative_to(source).as_posix() if path != source else path.name
+            data = b"" if kind == "tier" else ctx.read(path)
+            check.add(name, kind == "tier", len(data))
+            if zip_format:
+                item = zipfile.ZipInfo(name + ("/" if kind == "tier" else ""))
+                item.external_attr = (0o40700 if kind == "tier" else 0o100600) << 16
+                item.compress_type = zipfile.ZIP_STORED
+                archive.writestr(item, data)
+            else:
+                item = tarfile.TarInfo(name)
+                item.type = tarfile.DIRTYPE if kind == "tier" else tarfile.REGTYPE
+                item.mode = 0o700 if kind == "tier" else 0o600
+                item.size = len(data)
+                archive.addfile(item, io.BytesIO(data))
+            if output.tell() > LIMITS["file"]:
+                raise Fault("file_too_large")
+    return output.getvalue()
+
+
+def contents(ctx, path):
+    raw = ctx.read(path)
+    stream = io.BytesIO(raw)
+    check = members()
+    if extension(path) == ".zip":
+        with zipfile.ZipFile(stream, "r") as archive:
+            infos = [(check.zip(entry), entry) for entry in archive.infolist()]
+            for name, entry in infos:
+                ctx.tick(entry.file_size)
+                yield name, DIRECTORY if entry.is_dir() else archive.read(entry)
+    else:
+        with tarfile.open(fileobj=stream, mode="r:") as archive:
+            for entry in archive:
+                if entry.type not in (tarfile.REGTYPE, tarfile.AREGTYPE, tarfile.DIRTYPE) or entry.sparse:
+                    raise ValueError("unsupported archive member")
+                name = check.add(entry.name, entry.isdir(), entry.size)
+                ctx.tick(entry.size)
+                if entry.isdir():
+                    yield name, DIRECTORY
+                else:
+                    with archive.extractfile(entry) as source:
+                        data = source.read(entry.size + 1)
+                    if len(data) != entry.size:
+                        raise ValueError("incomplete archive member")
+                    yield name, data
+
+
+def perform_archives(ctx, name, a, incoming):
+    try:
+        source = ctx.resolve(a.get("source", a.get("path")))
+        tx = Change(ctx, name)
+        if name == "pack":
+            dest = ctx.resolve(a["destination"], write=True)
+            tx.put(dest, pack(ctx, source, dest, a), source=source)
+            return tx.finish(a.get("preview"))
+        entries = list(contents(ctx, source))
+        if name != "unpack":
+            rows = [
+                {
+                    "path": path,
+                    "kind": "tier" if data is DIRECTORY else "file",
+                    "size": 0 if data is DIRECTORY else len(data),
+                    "sha256": None if data is DIRECTORY else digest(data),
+                }
+                for path, data in entries
+            ]
+            return result(rows, "verified", unpacked_bytes=sum(r["size"] for r in rows))
+        dest = ctx.resolve(a["destination"], write=True)
+        tx.put(dest, DIRECTORY)
+        directories = set()
+        for key, data in entries:
+            rel = Path(key)
+            if rel.is_absolute() or not inside(dest / rel, dest):
+                raise Fault("invalid_archive_path")
+            directories.update(p for p in rel.parents if p != Path("."))
+            if data is DIRECTORY:
+                directories.add(rel)
+        for folder in sorted(directories, key=lambda d: (len(d.parts), str(d))):
+            tx.put(dest / folder, DIRECTORY)
+        for key, data in entries:
+            if data is not DIRECTORY:
+                tx.put(dest / key, data, source=source)
+        return tx.finish(a.get("preview"))
+    except (
+        tarfile.TarError,
+        zipfile.BadZipFile,
+        ValueError,
+        NotImplementedError,
+        EOFError,
+    ) as error:
+        raise Fault("invalid_archive", str(error)) from None
+
+
+# Construct local changes. Validation and selection finish before publication.
+
+def attached(ctx, binary=False):
+    if ctx.input is None:
+        raise Fault("input_required")
+    if isinstance(ctx.input, bytes):
+        if not binary:
+            ctx.input.decode("utf-8")
+        return ctx.input
+    if not isinstance(ctx.input, str):
+        raise Fault("invalid_input")
+    return ctx.input.encode()
+
+
+def selection(ctx, value, wildcard, tier):
+    if wildcard:
+        directory, separator, pattern = value.rpartition("/")
+        if not pattern or any(ch in directory for ch in "*?["):
+            raise Fault("invalid_pattern", "Only the last path component can be a wildcard.")
+        root = ctx.resolve(directory + "/" if separator else ".")
+        rows = [
+            root / name
+            for name in sorted_entries(ctx, root)
+            if not name.startswith(".") and fnmatch.fnmatchcase(name, pattern)
+        ]
+        paths = [p for p in rows if p.is_dir() == tier]
+    else:
+        paths = [ctx.resolve(value, links=False)]
+    if not paths:
+        raise Fault("no_matches")
+    if len(paths) > LIMITS["selection"]:
+        raise Fault("selection_too_large")
+    for source in paths:
+        ctx.authorize(source)
+        if not ctx.record(source):
+            raise Fault("not_found", path=ctx.display(source))
+        if source.is_dir() != tier:
+            raise Fault("type_mismatch", path=ctx.display(source))
+        if not tier and not source.is_file():
+            raise Fault("not_a_file")
+    return paths
+
+
+def transfer(tx, source, target, move=False, sync=False):
+    ctx = tx.ctx
+    if source == target or inside(target, source) or move and inside(source, target):
+        raise Fault("invalid_destination")
+    if move and ctx.drive(source) != ctx.drive(target) and not getattr(ctx, "cross_drive_moves", False):
+        raise Fault("cross_drive_move")
+    entries = [(source, "tier" if source.is_dir() else "file")]
+    if source.is_dir():
+        if inside(ctx.state, source):
+            raise Fault("protected_target", status="denied")
+        entries.extend((p, k) for p, k, _, _ in walk(ctx, source, {"hidden": True}, recursive=True))
+    for path, kind in entries:
+        dst = target / path.relative_to(source)
+        ctx.authorize(path, write=move)
+        if kind == "special":
+            raise Fault("unsupported_file")
+        data = DIRECTORY if kind == "tier" else ctx.read(path)
+        tx.put(dst, data, source=path, replace=sync, mode=stat.S_IMODE(path.stat().st_mode) & 0o777)
+    if move:
+        for path, _ in reversed(entries):
+            tx.put(path, None, replace=True)
+
+
+def duplicate_target(ctx, source):
+    stem, ext = os.path.splitext(source.name)
+    number = 1
+    while True:
+        ctx.tick(count=1)
+        suffix = "" if number == 1 else f" {number}"
+        candidate = source.with_name(f"{stem} - copy{suffix}{ext}")
+        if not os.path.lexists(candidate):
+            return candidate
+        number += 1
+
+
+def copy_move(ctx, tx, name, a):
+    if name == "rename files in":
+        root = ctx.resolve(a["path"])
+        if not a["old"]:
+            raise Fault("invalid_arguments")
+        for path, *_ in walk(ctx, root, {}, kind="file"):
+            if a["old"] in path.name:
+                new = path.name.replace(a["old"], a["new"])
+                if not new or "/" in new or new in (".", ".."):
+                    raise Fault("invalid_destination")
+                transfer(tx, path, root / new, move=True)
+        return
+    is_tier = name.endswith(" tier") or name == "sync"
+    source_name, destination = a["source"], a.get("destination")
+    if name == "copy" and a.get("positional"):
+        joined = source_name + " " + destination
+        if ctx.resolve(joined, links=False).is_file():
+            source_name, destination = joined, None
+    selected = selection(ctx, source_name, a.get("wildcard"), is_tier)
+    dest = ctx.resolve(destination, write=True) if destination is not None else None
+    if len(selected) > 1 and (not dest or not dest.is_dir()):
+        raise Fault("destination_tier_required")
+    for source in selected:
+        if a.get("unchanged") and source not in ctx.bound:
+            raise Fault("revision_required")
+        target = dest
+        if target is None:
+            target = (
+                duplicate_target(ctx, source)
+                if name == "copy"
+                else source.with_name(source.stem + " copy" + source.suffix)
+            )
+        if dest and dest.is_dir() and name != "sync" and not name.startswith("rename"):
+            target = dest / source.name
+        transfer(tx, source, target, move=name.startswith(("move", "rename")), sync=name == "sync")
+
+
+def decode(raw):
+    bom = codecs.BOM_UTF8 if raw.startswith(codecs.BOM_UTF8) else b""
+    if b"\0" in raw:
+        raise Fault("binary_file")
+    return bom, raw[len(bom) :].decode("utf8")
+
+
+def replace_text(ctx, tx, a):
+    path = ctx.resolve(a["path"], write=True)
+    if path.is_dir():
+        if not a.get("matching"):
+            raise Fault("selection_required", "Choose files with matching.")
+        paths = [p for p, *_ in walk(ctx, path, a, recursive=True, kind="file")]
+    else:
+        paths = [path]
+    if not paths:
+        raise Fault("no_matches")
+    invalid, totals = [], []
+    for file in paths:
+        raw = ctx.read(file)
+        bom, text = decode(raw)
+        hits = text.count(a["old"])
+        totals.append({"path": ctx.display(file), "matches": hits})
+        if not a.get("all") and hits != a.get("matches", 1):
+            invalid.append(totals[-1])
+            continue
+        if len(text) + hits * (len(a["new"]) - len(a["old"])) > LIMITS["file"]:
+            raise Fault("file_too_large")
+        new = bom + text.replace(a["old"], a["new"]).encode()
+        if a.get("syntax") or (a.get("once") and file.suffix == ".py"):
+            try:
+                compile(new, str(file), "exec", dont_inherit=True)
+            except SyntaxError as e:
+                raise Fault(
+                    "syntax_error", e.msg, path=ctx.display(file), line=e.lineno, column=e.offset
+                ) from None
+        tx.put(file, new, replace=True, matches=hits, observed=raw)
+    if invalid:
+        return result(totals, "match_count", status="failed", changed=0, conflicts=len(invalid))
+    return tx.finish(a.get("preview"))
+
+
+def edit(ctx, tx, name, a):
+    target = ctx.resolve(a["path"], write=True)
+    raw = ctx.read(target)
+    bom, text = decode(raw)
+    eol = "\r\n" if "\r\n" in text else "\n"
+    # Match text_lines() exactly. Unicode separators and a bare CR are data.
+    lines = (
+        re.findall(r"[^\n]*\n|[^\n]+\Z", text) if name in ("insert", "replace lines", "remove lines") else []
+    )
+    if name == "insert":
+        if a["line"] > len(lines):
+            raise Fault("invalid_range")
+        value = a["text"] + eol
+        if not lines[a["line"] - 1].endswith("\n"):
+            value = eol + a["text"]
+        lines.insert(a["line"], value)
+        text = "".join(lines)
+    elif name in ("replace lines", "remove lines"):
+        if a["to"] > len(lines):
+            raise Fault("invalid_range")
+        value = attached(ctx).decode() if name == "replace lines" else ""
+        lines[a["from"] - 1 : a["to"]] = [value]
+        text = "".join(lines)
+    elif name == "format":
+        text = json_text(parse_json(text), pretty=True).replace("\n", eol) + (
+            eol if text.endswith("\n") else ""
+        )
+    elif name == "convert" and (a.get("windows") or a.get("unix")):
+        text = re.sub(r"\r\n?|\n", "\r\n" if a.get("windows") else "\n", text)
+    tx.put(target, bom + text.encode("utf8"), replace=True, observed=raw)
+
+
+def patch(ctx, tx, a):
+    """Apply exact, existing-file unified hunks. Never search for a fuzzy offset."""
+    base = ctx.resolve(a["path"])
+    lines = ctx.read(ctx.resolve(a["patch"])).decode().splitlines(True)
+    i = 0
+    while i < len(lines):
+        if not lines[i].startswith("--- ") or i + 1 >= len(lines) or not lines[i + 1].startswith("+++ "):
+            raise Fault("invalid_patch", line=i + 1)
+        old, new = [s[4:].rstrip("\r\n").split("\t", 1)[0] for s in lines[i : i + 2]]
+        if old.startswith("a/") and new.startswith("b/"):
+            old, new = old[2:], new[2:]
+        if not old or old != new or old.startswith("/") or "\\" in old or ".." in old.split("/"):
+            raise Fault("invalid_patch_path")
+        target = base / old
+        ctx.authorize(target, write=True)
+        original = ctx.read(target).decode().splitlines(True)
+        i += 2
+        cursor, output, hunks = 0, [], 0
+        while i < len(lines) and lines[i].startswith("@@"):
+            match = re.match(r"^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@", lines[i])
+            if not match:
+                raise Fault("invalid_patch", line=i + 1)
+            start, count, after, length = (int(x) if x is not None else 1 for x in match.groups())
+            offset = start - bool(count)
+            if (
+                offset < cursor
+                or offset > len(original)
+                or len(output) + offset - cursor != after - bool(length)
+            ):
+                raise Fault("patch_conflict", line=i + 1)
+            output.extend(original[cursor:offset])
+            i += 1
+            minus, plus = [], []
+            while i < len(lines) and (len(minus) < count or len(plus) < length):
+                marker, value = lines[i][:1], lines[i][1:]
+                if marker not in ("-", "+", " "):
+                    raise Fault("invalid_patch", line=i + 1)
+                i += 1
+                if i < len(lines) and lines[i].startswith("\\ No newline at end of file"):
+                    value = value.removesuffix("\n")
+                    i += 1
+                if marker != "+":
+                    minus.append(value)
+                if marker != "-":
+                    plus.append(value)
+            if len(minus) != count or len(plus) != length or original[offset : offset + count] != minus:
+                raise Fault("patch_conflict", path=ctx.display(target), line=start)
+            output.extend(plus)
+            cursor = offset + count
+            hunks += 1
+        if not hunks:
+            raise Fault("invalid_patch")
+        tx.put(target, "".join(output + original[cursor:]).encode(), replace=True)
+    if not tx.changes:
+        raise Fault("empty_patch")
+
+
+def change_rubbish(ctx, name, a):
+    folder = ctx.root / ".rubbish"
+    index = folder / "index.txt"
+    tx = Change(ctx, name)
+    if not folder.exists():
+        if ctx.host:
+            raise Fault("rubbish_unavailable")
+        tx.put(folder, DIRECTORY)
+    prior = (
+        ctx.read(index).decode() if index.exists() else "id\tname\torigpath\tisdir\tsize\tdeletedts\tuser\n"
+    )
+    rows = prior.splitlines(keepends=True)
+    receipts = []
+    if name.startswith("delete"):
+        for path in selection(ctx, a["path"], a.get("wildcard"), name == "delete tier"):
+            if inside(path, folder) or inside(folder, path) or any(c in str(path) for c in "\n\r\t"):
+                raise Fault("invalid_target")
+            rid = ctx.host.rubbishapi.makeid() if ctx.host else ident("R")
+            payload = folder / rid
+            tx.put(payload, DIRECTORY)
+            transfer(tx, path, payload / "content", move=True)
+            size = sum(
+                len(v["new"])
+                for p, v in tx.changes.items()
+                if inside(p, payload) and isinstance(v["new"], bytes)
+            )
+            rows.append(
+                f"{rid}\t{path.name}\t{path}\t{int(path.is_dir())}\t{size}\t{int(time.time())}\t{ctx.principal[0]}\n"
+            )
+            receipts.append({"id": rid, "path": ctx.display(path)})
+    else:
+        target_ids = [a["target"]] if name == "restore id" else list(ctx.deleted)
+        if not target_ids:
+            raise Fault("no_deletion")
+        for rid in target_ids:
+            if not re.fullmatch(r"[a-zA-Z0-9_-]{1,80}", rid):
+                raise Fault("invalid_id")
+            same = [row for row in rows[1:] if row.split("\t")[0] == rid]
+            if len(same) != 1:
+                raise Fault("not_found")
+            fields = same[0].rstrip("\r\n").split("\t")
+            if len(fields) != 7 or fields[6] != ctx.principal[0]:
+                raise Fault("permission_denied", status="denied")
+            path = ctx.resolve(a["destination"], write=True) if "destination" in a else Path(fields[2])
+            ctx.authorize(path, write=True)
+            if inside(path, folder):
+                raise Fault("invalid_destination")
+            transfer(tx, folder / rid / "content", path, move=True)
+            tx.put(folder / rid, None, replace=True)
+            rows.remove(same[0])
+            receipts.append({"id": rid, "path": ctx.display(path)})
+    tx.put(index, "".join(rows).encode(), replace=True)
+    answer = tx.finish(a.get("preview"))
+    answer.data["rubbish"] = receipts
+    if not a.get("preview"):
+        ctx.deleted = [x["id"] for x in receipts] if name.startswith("delete") else []
+    else:
+        tx.rubbish = receipts
+    return answer
+
+
+def irreversible(ctx, name, a):
+    if not a.get("confirmed"):
+        raise Fault("confirmation_required", "Confirm with permanently.", status="needs_approval")
+    if name == "empty":
+        if not ctx.host:
+            raise Fault("provider_unavailable")
+        if any(row["user"] != ctx.principal[0] for row in ctx.host.rubbishrecords()):
+            raise Fault("permission_denied", status="denied")
+        return ctx.legacy("empty", [])
+    paths = selection(ctx, a["path"], a.get("wildcard"), name == "destroy tier")
+    items = []
+    for path in paths:
+        if inside(ctx.cwd, path) or inside(ctx.state, path) or inside(path, ctx.root / ".rubbish"):
+            raise Fault("protected_target", status="denied")
+        if path.is_dir():
+            items.extend(reversed([p for p, *_ in walk(ctx, path, {"hidden": True}, recursive=True)]))
+        items.append(path)
+    for path in items:
+        ctx.authorize(path, write=True)
+        ctx.record(path)
+    ctx.recheck(ctx.versions)
+    deleted = []
+    try:
+        for path in items:
+            ctx.tick()
+            ctx.authorize(path, write=True)
+            if path.is_dir():
+                path.rmdir()
+            else:
+                ctx.recheck({path: ctx.versions[path]})
+                path.unlink()
+            deleted.append({"path": ctx.display(path)})
+    except (OSError, Fault):
+        if not deleted:
+            raise
+        return result(deleted, "partial_deletion", status="partial")
+    ctx.versions.clear()
+    return result(deleted, "destroyed", reversible=False)
+
+
+def perform_changes(ctx, name, a, incoming):
+    try:
+        return change(ctx, name, a, incoming)
+    except Fault as error:
+        if (
+            name not in ("create", "create tier")
+            or not a.get("missing")
+            or a.get("preview")
+            or error.code not in ("already_exists", "stale_revision", "name_collision")
+        ):
+            raise
+        # A concurrent creator may win at selection, validation, or publication.
+        # Preserve all guards on the inputs to this directive.
+        ctx.recheck(ctx.bound)
+        path = ctx.resolve(a["path"], write=True)
+        if not (path.is_dir() if name == "create tier" else path.is_file()):
+            raise
+        ctx.versions = dict(ctx.bound)
+        key = ctx.record(path)
+        return result([{"path": ctx.display(path), "revision": key}], "unchanged", changed=0)
+
+
+def change(ctx, name, a, incoming):
+    if name in ("apply plan", "undo change", "recover changes"):
+        return control(ctx, name, a)
+    if name in ("delete", "delete tier", "restore last deletion", "restore id"):
+        return change_rubbish(ctx, name, a)
+    if name in ("destroy", "destroy tier", "empty"):
+        return irreversible(ctx, name, a)
+    tx = Change(ctx, name)
+    if name in ("create", "create tier"):
+        path = ctx.resolve(a["path"], write=True)
+        tier = name == "create tier"
+        tx.missing = a.get("missing") and not a.get("preview")
+        if ctx.record(path) and a.get("missing"):
+            if not (path.is_dir() if tier else path.is_file()):
+                raise Fault("type_mismatch")
+            return result(
+                [{"path": ctx.display(path), "revision": ctx.versions[path]}], "unchanged", changed=0
+            )
+        if a.get("parents"):
+            missing = []
+            for parent in path.parents:
+                if parent.exists():
+                    break
+                missing.append(parent)
+            for parent in reversed(missing):
+                tx.put(parent, DIRECTORY)
+        tx.put(path, DIRECTORY if tier else b"")
+    elif name in (
+        "copy",
+        "rename",
+        "move",
+        "copy tier",
+        "rename tier",
+        "move tier",
+        "rename files in",
+        "sync",
+    ):
+        copy_move(ctx, tx, name, a)
+    elif name == "replace":
+        return replace_text(ctx, tx, a)
+    elif name == "apply patch":
+        patch(ctx, tx, a)
+    elif name in ("insert", "replace lines", "remove lines", "convert", "format"):
+        edit(ctx, tx, name, a)
+    elif name == "write":
+        if a.get("editor"):
+            if a.get("preview") or not ctx.gui:
+                raise Fault("graphical_only")
+            return ctx.legacy("write", [a["path"]])
+        for path in a["paths"]:
+            tx.put(ctx.resolve(path, write=True), (a["text"] + "\n").encode())
+    else:
+        path = ctx.resolve(a["path"], write=True)
+        append = name.startswith("append ") or name == "write in"
+        existing = ctx.read(path) if append and stamp(path) else b""
+        if name in ("save as", "append to"):
+            data = serialize(incoming, path.suffix, schema=ctx.incoming_schema, existing=existing)
+        elif name == "write in":
+            data = existing + (a["text"] + "\n").encode()
+        elif name.startswith(("save ", "append ")):
+            data = existing + attached(ctx, "bytes" in name)
+        else:
+            raise Fault("provider_unavailable")
+        tx.put(path, data, replace=append or a.get("replacing"))
+    return tx.finish(a.get("preview"))
+
+
+# Inspectable Python projects. Discovery and syntax checking never import project code.
+
+def sources(ctx, root, matching="*.py", *, hidden=False):
+    if root.is_file():
+        if root.suffix.casefold() != ".py":
+            raise Fault("python_source_required")
+        return [root]
+    return [
+        p
+        for p, *_ in walk(ctx, root, {"matching": matching, "hidden": hidden}, recursive=True, kind="file")
+        if p.suffix.casefold() == ".py"
+    ]
+
+
+def inspect(ctx, name, a, paths):
+    definitions = (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)
+    diagnostics, rows = [], []
+    symbol = a.get("symbol")
+    for path in paths:
+        ctx.tick()
+        location = ctx.display(path)
+        raw = ctx.read(path)
+        try:
+            if name in ("check syntax", "check project"):
+                compile(raw, str(path), "exec", dont_inherit=True)
+                continue
+            tree = ast.parse(raw, filename=location)
+        except (SyntaxError, ValueError) as error:
+            diagnostics.append(
+                {
+                    "path": location,
+                    "line": getattr(error, "lineno", None),
+                    "column": getattr(error, "offset", None),
+                    "code": "syntax_error",
+                    "message": getattr(error, "msg", str(error)),
+                }
+            )
+            continue
+        for node in ast.walk(tree):
+            label, kind = None, None
+            if name in ("show outline of", "find definition"):
+                if isinstance(node, definitions):
+                    label, kind = node.name, "class" if isinstance(node, ast.ClassDef) else "function"
+                elif (
+                    name == "find definition"
+                    and isinstance(node, ast.Name)
+                    and isinstance(node.ctx, ast.Store)
+                ):
+                    label, kind = node.id, "assignment"
+            elif name == "find references to":
+                if isinstance(node, ast.Name) and isinstance(node.ctx, ast.Load):
+                    label, kind = node.id, "name"
+                elif isinstance(node, ast.Attribute):
+                    label, kind = node.attr, "attribute"
+            elif name == "show dependencies of":
+                if isinstance(node, ast.Import):
+                    rows.extend(
+                        {"path": location, "name": entry.name, "line": node.lineno, "kind": "import"}
+                        for entry in node.names
+                    )
+                if isinstance(node, ast.ImportFrom):
+                    label, kind = "." * node.level + (node.module or ""), "from"
+            if label and (not symbol or symbol == label):
+                rows.append(
+                    {
+                        "path": location,
+                        "name": label,
+                        "line": node.lineno,
+                        "byte_column": node.col_offset + 1,
+                        "end_line": node.end_lineno,
+                        "kind": kind,
+                    }
+                )
+    rows.sort(key=lambda r: (r["path"], r["line"]))
+    return result(
+        diagnostics + rows,
+        "syntax_error" if diagnostics else "checked",
+        status="failed" if diagnostics else "ok",
+        checked=len(paths),
+        failures=len(diagnostics),
+        resolution="lexical" if symbol else "syntax",
+    )
+
+
+def format_project(ctx, paths, preview):
+    tx = Change(ctx, "format project")
+    for path in paths:
+        before = ctx.read(path)
+        endings = b"\r\n" if b"\r\n" in before else b"\n"
+        after = endings.join(s.rstrip(b" \t") for s in before.splitlines()) + (endings if before else b"")
+        try:
+            if ast.dump(ast.parse(before)) != ast.dump(ast.parse(after)):
+                raise Fault("format_would_change_program", path=ctx.display(path))
+        except SyntaxError as e:
+            raise Fault(
+                "syntax_error", e.msg, path=ctx.display(path), line=e.lineno, column=e.offset
+            ) from None
+        tx.put(path, after, replace=True)
+    return tx.finish(preview)
+
+
+def run_programs(ctx, root, paths, duration):
+
+    if not ctx.host:
+        raise Fault("provider_unavailable", provider="runner")
+    if not paths:
+        raise Fault("no_tests")
+    if len(paths) > 32:
+        raise Fault("selection_too_large")
+    end = time.monotonic() + duration
+    known = {p: ctx.record(p) for p in paths}
+    rows = []
+    for path in paths:
+        ctx.tick()
+        remaining = math.ceil(end - time.monotonic())
+        if remaining <= 0:
+            raise Fault("timed_out", status="timed_out")
+        ctx.recheck({path: known[path]})
+        output = run_job(ctx, {"path": ctx.display(path), "cwd": ctx.display(root), "seconds": remaining})
+        rows.append(
+            {
+                "path": ctx.display(path),
+                "status": output.status,
+                "job": output.data.get("job"),
+                "exit": output.data.get("exit"),
+                "output": output.items,
+            }
+        )
+    ctx.versions.clear()
+    return rows
+
+
+def perform_projects(ctx, name, a, incoming):
+    if name == "show failed tests":
+        return result(ctx.failures, "failures")
+    if name == "show build outputs":
+        return result(ctx.outputs, "outputs")
+    root = ctx.resolve(a.get("path", "."))
+    if not stamp(root):
+        raise Fault("not_found", path=ctx.display(root))
+    if name == "build project":
+        program = root / "build.py"
+        if not program.is_file():
+            raise Fault("provider_unavailable", "This project has no build.py entry point.")
+        existing = {p: stamp(p) for p, *_ in walk(ctx, root, {}, recursive=True, kind="file")}
+        rows = run_programs(ctx, root, [program], seconds(a, 120))
+        ctx.outputs = [
+            {"path": ctx.display(p), "size": info.st_size}
+            for p, _, _, info in walk(ctx, root, {}, recursive=True, kind="file")
+            if stamp(p) != existing.get(p)
+        ]
+        return result(rows, "build", status=rows[0]["status"])
+    if name in ("run tests in", "list tests in"):
+        matching = a.get("matching", "*.py")
+        if not any(ch in matching for ch in "*?["):
+            matching = "*" + matching + "*"
+        paths = [
+            p
+            for p in sources(ctx, root, matching)
+            if p.name.startswith("test") or p.name.endswith("_test.py")
+        ]
+        if name == "list tests in":
+            return result([{"path": ctx.display(p), "name": p.name, "runner": "python"} for p in paths])
+        rows = run_programs(ctx, root, paths, seconds(a, 120))
+        ctx.failures = [r for r in rows if r["status"] != "ok"]
+        return result(
+            rows,
+            "tests_failed" if ctx.failures else "tests_passed",
+            status="failed" if ctx.failures else "ok",
+        )
+    revealed = name == "check syntax" and (
+        getattr(ctx, "revealed", False) or getattr(ctx.host, "SHOWHIDDEN", False)
+    )
+    paths = sources(ctx, root, matching=None if name == "check syntax" else "*.py", hidden=revealed)
+    if name == "show project":
+        return result(
+            [
+                {
+                    "path": ctx.display(root),
+                    "language": "python" if paths else None,
+                    "sources": len(paths),
+                    "build": "build.py" if (root / "build.py").is_file() else None,
+                }
+            ]
+        )
+    if not paths:
+        raise Fault("no_python_files")
+    if name == "format project":
+        return format_project(ctx, paths, a.get("preview"))
+    return inspect(ctx, name, a, paths)
+
+
+# Read native T1OS state through existing APIs without scraping a displayed table.
+
+PYTHON = {
+    "python status": ("status", None),
+    "check python": ("check_modules", None),
+    "python history": ("history", "history"),
+    "list python modules": ("list_modules", "modules"),
+    "show python module": ("show_module", "modules"),
+    "find python module": ("find_module", None),
+    "list python updates": ("list_updates", "updates"),
+}
+
+
+def python(ctx, name, args):
+    host = ctx.host
+    operation, key = PYTHON[name]
+    fields = {"limit": 50} if operation == "history" else {}
+    if "module" in args:
+        fields["name"] = args["module"]
+    if operation == "check_modules":
+        status = host.pythoncall("status", quiet=True)
+        if not status.get("ok"):
+            raise Fault(status.get("code", "python_unavailable"), status.get("message", ""))
+    response = host.pythoncall(
+        operation, fields, timeout=120 if operation in ("check_modules", "list_updates") else 30, quiet=True
+    )
+    if not response.get("ok"):
+        raise Fault(response.get("code", "python_unavailable"), response.get("message", ""))
+    data = response.get("data", {})
+    # Keep large module lists in the paged item stream only.
+    meta = {k: v for k, v in data.items() if k != key and isinstance(v, (str, bool, int, float))}
+    return result(data.get(key, []) if key else [data], response.get("code", "ok"), data=meta)
+
+
+def read_drives(ctx, a):
+    host = ctx.host
+    host.loaddrives(force=True)
+    ctx.refresh()
+    if "drive" in a and a["drive"] not in ctx.drives:
+        raise Fault("drive_unavailable", drive=a["drive"])
+    for number, root in sorted(ctx.drives.items()):
+        if "drive" in a and a["drive"] != number:
+            continue
+        mount = host.drivemountinformation(str(root)) or {}
+        info = host.DRIVES[number]
+        total, available = host.drivespace(str(root))
+        yield {
+            "number": number,
+            "path": f"{number}/",
+            "label": info.get("label"),
+            "total": total,
+            "free": available,
+            "read_only": bool(info.get("read_only") or mount.get("read_only")),
+            "removable": bool(info.get("removable")),
+            "filesystem": mount.get("filesystem") or info.get("filesystem"),
+        }
+
+
+def native_rubbish(ctx, a):
+    ctx.verify()
+    rows = []
+    for entry in ctx.host.rubbishrecords():
+        if entry["user"] != ctx.principal[0] or ("target" in a and a["target"] != entry["id"]):
+            continue
+        where = Path(entry["origpath"])
+        ctx.authorize(where)
+        rows.append(
+            {
+                "id": entry["id"],
+                "name": entry["name"],
+                "original": ctx.display(where),
+                "size": int(entry["size"]),
+                "deleted": int(entry["deletedts"]),
+                "kind": "tier" if entry["isdir"] == "1" else "file",
+            }
+        )
+    if not rows and "target" in a:
+        raise Fault("not_found")
+    return result(rows, "rubbish")
+
+
+def drivers(ctx, a):
+    host = ctx.host
+    state = host.driverstate()
+    skipped, failed = state.get("skipped", {}), state.get("failed", {})
+    registered = set(state.get("loaded", ())) | set(skipped) | set(failed)
+    # A kernel with built-in drivers may have an empty load manifest. Its
+    # exported module tiers also include built-ins. Do not label them loaded.
+    names = registered
+    if not names:
+        import os
+        import re
+
+        with os.scandir(host.BRICKDRIVEMODULESTATE) as modules:
+            names = {
+                item.name
+                for item in modules
+                if item.is_dir(follow_symlinks=False)
+                and re.fullmatch(r"[a-zA-Z0-9_][a-zA-Z0-9_.-]*", item.name)
+            }
+    names = sorted(names, key=str.casefold)
+    if "driver" in a:
+        names = [key for key in names if key.casefold() == a["driver"].casefold()]
+    if not names:
+        raise Fault("not_found" if "driver" in a else "driver_state_unavailable")
+    for key in names:
+        ctx.tick()
+        condition = (
+            "failed"
+            if key in failed
+            else "skipped"
+            if key in skipped
+            else "loaded"
+            if registered
+            else "present"
+        )
+        devices = host.driverdevices(key, state)
+        row = {
+            "name": key,
+            "version": host.driverversion(key) or "kernel",
+            "state": condition,
+            "source": "driver_manager" if registered else "kernel",
+            "device_count": len(devices),
+            "detail": failed.get(key) or skipped.get(key),
+        }
+        if "driver" in a:
+            row["devices"] = devices
+        yield row
+
+
+def networks(host, name):
+    if name == "list network interfaces":
+        return host.networkinterfacesdata()
+    if name == "list wifi networks":
+        state = host.networkreadjson(host.BRICKWIRELESSSTATE, {"networks": []})
+        rows, seen = [], set()
+        for row in state.get("networks", []):
+            ssid = row.get("ssid") if isinstance(row, dict) else None
+            if not isinstance(ssid, str) or not ssid or ssid in seen or not ssid.isprintable():
+                continue
+            seen.add(ssid)
+            rows.append({"name": ssid, "security": row.get("security"), "signal": row.get("signal")})
+        return rows
+    config = host.networkreadconfig()
+    if name == "dns status":
+        return [{"mode": config.get("dns", "automatic"), "servers": host.networkdnsservers()}]
+    if name == "firewall status":
+        state = host.networkreadjson(host.BRICKFIREWALLSTATE)
+        return [
+            {
+                "profile": state.get("profile") or config.get("firewall", "protected"),
+                "active": bool(state.get("active")),
+            }
+        ]
+    state = host.networkreadjson(host.BRICKNETWORKSTATE)
+    summary = {
+        "connected": bool(state.get("connected")),
+        "interface": state.get("interface") or config.get("interface"),
+        "type": state.get("type"),
+        "name": state.get("name"),
+    }
+    if name == "network details":
+        summary.update({k: state.get(k) for k in ("address", "gateway", "server", "mac")})
+        summary["automatic"] = str(config.get("dhcp", "true")).casefold() == "true"
+    return [summary]
+
+
+def perform_native(ctx, name, a, incoming):
+    host = ctx.host
+    if not host:
+        raise Fault("provider_unavailable")
+    host.loadbrickservices()
+    if name in PYTHON:
+        return python(ctx, name, a)
+    if name in ("list drives", "drive details"):
+        return result(read_drives(ctx, a), "drives")
+    if name in ("list rubbish", "rubbish details"):
+        return native_rubbish(ctx, a)
+    if name in ("list system drivers", "system driver details"):
+        return result(drivers(ctx, a), "drivers")
+    if name in (
+        "network",
+        "network details",
+        "list network interfaces",
+        "dns status",
+        "firewall status",
+        "list wifi networks",
+    ):
+        return result(networks(host, name), "network")
+    if name == "version":
+        return result([{"version": host.OSVERSION}])
+    if name == "role":
+        return result([{"role": host.arch.loadrole()}])
+    if name == "terminal name":
+        return result([{"name": host.readsmallsetting(host.BRICKTERMINALNAMEFILE, "t1os")}])
+    if name == "system performance":
+        response = host.opslistrequest(resources=True)
+        if not response:
+            raise Fault("broker_unavailable")
+        return result(
+            [{**response["system"], "sampled": response["sampled"], "processes": len(response["operations"])}]
+        )
+    if name == "startup operations":
+        entries = host.startupoperations(timeout=3.0).get("operations", [])
+        return result(
+            [
+                {"order": n, "mode": row.get("mode"), "software": row.get("software")}
+                for n, row in enumerate(entries, 1)
+            ]
+        )
+    if name in ("list software", "software details"):
+        apps = host.softwarecatalogue()
+        if apps is None:
+            raise Fault("broker_unavailable")
+        if "software" in a:
+            key = a["software"].casefold()
+            apps = [app for app in apps if app["name"].casefold() == key] or [
+                app for app in apps if key in app["name"].casefold()
+            ]
+            if len(apps) > 1:
+                raise Fault("ambiguous_software", choices=[app["name"] for app in apps])
+            if not apps:
+                raise Fault("not_found")
+        fields = ("name", "handler", "profile", "startup", "running", "path")
+        return result([{key: app.get(key) for key in fields} for app in apps], "software")
+    raise Fault("provider_unavailable")
+
+
+# Local Git provider. Loose objects, symbolic HEAD and regular files in a v2 index.
+
+ENTRY = struct.Struct(">10I20sH")
+HASH = re.compile(r"[a-f0-9]{40}\Z")
+REGULAR, EXEC = 0o100644, 0o100755
+
+
+def checksum(raw):
+    return hashlib.sha1(raw, usedforsecurity=False).digest()
+
+
+def object_data(kind, content):
+    raw = f"{kind} {len(content)}\0".encode() + content
+    return checksum(raw).hex(), raw
+
+
+def safe_path(name):
+    if (
+        not name
+        or "\\" in name
+        or ":" in name
+        or "\0" in name
+        or any(
+            w in ("", ".", "..") or w.casefold() == ".git" or w.endswith((".", " ")) for w in name.split("/")
+        )
+    ):
+        raise Fault("invalid_repository_path")
+    return name
+
+
+def branch(value):
+    if (
+        not re.fullmatch(r"[A-Za-z0-9_][A-Za-z0-9_./-]{0,199}", value)
+        or ".." in value
+        or any(not v or v.startswith(".") or v.endswith((".", ".lock")) for v in value.split("/"))
+    ):
+        raise Fault("invalid_branch")
+    return value
+
+
+def index_bytes(entries):
+    out = bytearray(struct.pack(">4sII", b"DIRC", 2, len(entries)))
+    for name in sorted(entries, key=lambda s: s.encode()):
+        mode, oid = entries[name]
+        raw = safe_path(name).encode()
+        entry = (
+            ENTRY.pack(0, 0, 0, 0, 0, 0, mode, 0, 0, 0, bytes.fromhex(oid), min(4095, len(raw))) + raw + b"\0"
+        )
+        out.extend(entry)
+        out.extend(b"\0" * ((-len(entry)) % 8))
+    return bytes(out) + checksum(out)
+
+
+def index_contents(raw):
+    if len(raw) < 32 or raw[:8] != b"DIRC\0\0\0\2" or checksum(raw[:-20]) != raw[-20:]:
+        raise Fault("unsupported_index")
+    entries, conflicts = {}, []
+    offset, length = 12, len(raw) - 20
+    count = int.from_bytes(raw[8:12], "big")
+    if count > LIMITS["selection"]:
+        raise Fault("selection_too_large")
+    for _ in range(count):
+        if offset + ENTRY.size > length:
+            raise Fault("invalid_index")
+        fields = ENTRY.unpack_from(raw, offset)
+        mode, oid, flags = fields[6], fields[10].hex(), fields[11]
+        end = raw.find(b"\0", offset + ENTRY.size, length)
+        if end < 0 or flags & 0xC000 or mode not in (REGULAR, EXEC):
+            raise Fault("unsupported_index")
+        key = safe_path(raw[offset + ENTRY.size : end].decode())
+        if flags & 0x3000:
+            conflicts.append({"path": key, "stage": (flags >> 12) & 3, "object": oid})
+        elif key in entries:
+            raise Fault("duplicate_entry")
+        else:
+            entries[key] = (mode, oid)
+        offset += ((end - offset) // 8 + 1) * 8
+    while offset + 8 <= length:
+        if raw[offset : offset + 4] not in (b"TREE", b"EOIE", b"IEOT", b"UNTR"):
+            raise Fault("unsupported_index_extension")
+        offset += 8 + int.from_bytes(raw[offset + 4 : offset + 8], "big")
+    if offset != length:
+        raise Fault("invalid_index")
+    return entries, conflicts
+
+
+class Repository:
+    def __init__(self, ctx, path, command):
+        self.ctx = ctx
+        self.tx = Change(ctx, command)
+        self.root = path
+        while not (self.root / ".git").is_dir():
+            if self.root == ctx.cwd or self.root in ctx.drives.values():
+                raise Fault("repository_not_found")
+            self.root = self.root.parent
+        self.base = self.root / ".git"
+        ctx.authorize(self.base)
+        if any(
+            (self.base / key).exists()
+            for key in ("commondir", "packed-refs", "objects/info/alternates", "shallow")
+        ):
+            raise Fault("unsupported_repository")
+        if (self.base / "config").exists():
+            config = ctx.read(self.base / "config", 65536).decode().casefold()
+            if re.search(
+                r"(?m)^\s*(?:objectformat|worktree|refstorage|sparsecheckout|repositoryformatversion\s*=\s*[^0\s])",
+                config,
+            ):
+                raise Fault("unsupported_repository")
+        head = ctx.read(self.base / "HEAD", 1024).decode().strip()
+        if not head.startswith("ref: refs/heads/"):
+            raise Fault("unsupported_head")
+        self.current = branch(head[len("ref: refs/heads/") :])
+        self.head = self.ref(self.current)
+        self.index = self.base / "index"
+        self.entries, self.conflicts = (
+            index_contents(ctx.read(self.index)) if ctx.record(self.index) else ({}, [])
+        )
+        if self.conflicts and command != "show conflicts in":
+            raise Fault("unresolved_conflicts")
+        self.cache = {}
+
+    def ref(self, name):
+        ref = self.base / "refs/heads" / branch(name)
+        if not self.ctx.record(ref):
+            return None
+        value = self.ctx.read(ref, 128).decode().strip()
+        if not HASH.fullmatch(value):
+            raise Fault("invalid_reference")
+        return value
+
+    def mkdir(self, path):
+        if not path.exists() and path not in self.tx.changes:
+            if not inside(path, self.root):
+                raise Fault("invalid_repository_path")
+            self.mkdir(path.parent)
+            self.tx.put(path, DIRECTORY)
+
+    def object_path(self, oid):
+        if not HASH.fullmatch(oid):
+            raise Fault("invalid_object_id")
+        return self.base / "objects" / oid[:2] / oid[2:]
+
+    def load(self, oid, kind):
+        if (oid, kind) not in self.cache:
+            path = self.object_path(oid)
+            if not path.is_file():
+                raise Fault("object_unavailable")
+            packed = self.ctx.read(path)
+            decoder = zlib.decompressobj()
+            try:
+                raw = decoder.decompress(packed, LIMITS["file"] + 64)
+            except zlib.error:
+                raise Fault("invalid_object") from None
+            if not decoder.eof or decoder.unused_data or checksum(raw).hex() != oid:
+                raise Fault("invalid_object")
+            self.ctx.tick(len(raw))
+            header, _, data = raw.partition(b"\0")
+            if header != f"{kind} {len(data)}".encode():
+                raise Fault("invalid_object")
+            self.cache[oid, kind] = data
+        return self.cache[oid, kind]
+
+    def store(self, kind, content):
+        oid, raw = object_data(kind, content)
+        path = self.object_path(oid)
+        if path.is_file():
+            if self.load(oid, kind) != content:
+                raise Fault("invalid_object")
+        elif path not in self.tx.changes:
+            self.mkdir(path.parent)
+            self.tx.put(path, zlib.compress(raw))
+        return oid
+
+    def commit_info(self, oid):
+        head, _, message = self.load(oid, "commit").partition(b"\n\n")
+        lines = head.decode().splitlines()
+        if not lines or not lines[0].startswith("tree "):
+            raise Fault("invalid_commit")
+        parents = [line[7:] for line in lines if line.startswith("parent ")]
+        return lines[0][5:], parents, message.decode(errors="replace").rstrip()
+
+    def snapshot(self, commit):
+        if not commit:
+            return {}
+        entries = {}
+
+        def descend(prefix, oid, depth=0):
+            if depth > 64:
+                raise Fault("limit_exceeded")
+            raw, pos = self.load(oid, "tree"), 0
+            while pos < len(raw):
+                self.ctx.tick(count=1)
+                end = raw.index(b"\0", pos)
+                mode, name = raw[pos:end].split(b" ", 1)
+                item = raw[end + 1 : end + 21].hex()
+                if b"/" in name or len(item) != 40:
+                    raise Fault("invalid_tree")
+                path = prefix + safe_path(name.decode())
+                if mode == b"40000":
+                    descend(path + "/", item, depth + 1)
+                elif mode in (b"100644", b"100755") and path not in entries:
+                    entries[path] = (int(mode, 8), item)
+                else:
+                    raise Fault("unsupported_tree_entry")
+                pos = end + 21
+
+        descend("", self.commit_info(commit)[0])
+        return entries
+
+    def tree(self):
+        root = {}
+        for name, value in self.entries.items():
+            folder = root
+            bits = name.split("/")
+            for part in bits[:-1]:
+                folder = folder.setdefault(part, {})
+                if not isinstance(folder, dict):
+                    raise Fault("name_collision")
+            if bits[-1] in folder:
+                raise Fault("name_collision")
+            folder[bits[-1]] = value
+
+        def save(folder):
+            data = bytearray()
+            for label in sorted(
+                folder, key=lambda k: (k + ("/" if isinstance(folder[k], dict) else "")).encode()
+            ):
+                value = folder[label]
+                mode, oid = (0o40000, save(value)) if isinstance(value, dict) else value
+                data.extend(f"{mode:o} {label}\0".encode() + bytes.fromhex(oid))
+            return self.store("tree", data)
+
+        return save(root)
+
+    def working(self):
+        files = {}
+        for path, kind, _, info in walk(
+            self.ctx, self.root, {"hidden": True, "except": ".git/*"}, recursive=True
+        ):
+            if kind == "tier":
+                continue
+            key = safe_path(path.relative_to(self.root).as_posix())
+            if kind != "file":
+                raise Fault("unsupported_file")
+            data = self.ctx.read(path)
+            files[key] = (EXEC if info.st_mode & 0o111 else REGULAR, object_data("blob", data)[0])
+        return files
+
+    def status(self, staged_only=False, diff=False, target=None):
+        head = self.snapshot(self.head)
+        working = self.entries if staged_only else self.working()
+        rows = []
+        for name in sorted(head.keys() | self.entries.keys() | working.keys()):
+            if target and name != safe_path(target):
+                continue
+            old, staged, current = head.get(name), self.entries.get(name), working.get(name)
+            if old == staged == current:
+                continue
+            change = (
+                "untracked"
+                if old is staged is None
+                else "deleted"
+                if current is None
+                else "added"
+                if old is None
+                else "modified"
+            )
+            row = {"path": name, "state": change, "staged": old != staged, "unstaged": staged != current}
+            if diff:
+                left = staged if staged != current else old
+                right = current if staged != current else staged
+                before = self.load(left[1], "blob") if left else b""
+                after = (
+                    self.ctx.read(self.root / name)
+                    if right and staged != current
+                    else self.load(right[1], "blob")
+                    if right
+                    else b""
+                )
+                if len(before) + len(after) > 262144:
+                    raise Fault("diff_limit")
+                try:
+                    row["diff"] = "".join(
+                        difflib.unified_diff(
+                            before.decode().splitlines(True),
+                            after.decode().splitlines(True),
+                            "a/" + name,
+                            "b/" + name,
+                        )
+                    )
+                except UnicodeError:
+                    row["binary"] = True
+            rows.append(row)
+        return result(rows, "changes")
+
+    def publish(self, **details):
+        if any(
+            (self.base / lock).exists() for lock in ("index.lock", "HEAD.lock", "MERGE_HEAD", "rebase-merge")
+        ):
+            raise Fault("repository_busy")
+        receipt = self.tx.finish()
+        receipt.data.update(details)
+        return receipt
+
+    def switch(self, name):
+        oid = self.ref(name)
+        if not oid:
+            raise Fault("unknown_branch")
+        before, after = self.snapshot(self.head), self.snapshot(oid)
+        working = self.working()
+        if before != self.entries or any(working.get(k) != v for k, v in before.items()):
+            raise Fault("dirty_worktree")
+        for path in sorted(before.keys() | after.keys()):
+            if before.get(path) == after.get(path):
+                continue
+            file = self.root / path
+            if path not in before and path in working:
+                raise Fault("untracked_collision", path=path)
+            self.mkdir(file.parent)
+            if path in after:
+                self.tx.put(
+                    file,
+                    self.load(after[path][1], "blob"),
+                    replace=path in before,
+                    mode=after[path][0] & 0o777,
+                )
+            else:
+                self.tx.put(file, None, replace=True)
+        self.tx.put(self.index, index_bytes(after), replace=True)
+        self.tx.put(self.base / "HEAD", f"ref: refs/heads/{name}\n".encode(), replace=True)
+        return self.publish(branch=name)
+
+
+def perform_repositories(ctx, name, a, incoming):
+    if name in ("fetch updates for", "publish branch"):
+        raise Fault(
+            "provider_unavailable", "No approved remote repository transport is installed.", provider="remote"
+        )
+    path = ctx.resolve(a["path"], links=False)
+    if not inside(path, ctx.cwd):
+        raise Fault("outside_workspace", status="denied")
+    if name == "start repository in":
+        ctx.authorize(path, write=True)
+        tx = Change(ctx, name)
+        if not stamp(path):
+            tx.put(path, DIRECTORY)
+        base = path / ".git"
+        for relative in ("", "objects", "refs", "refs/heads", "refs/tags"):
+            tx.put(base / relative, DIRECTORY)
+        tx.put(base / "HEAD", b"ref: refs/heads/main\n")
+        tx.put(base / "config", b"[core]\n\trepositoryformatversion = 0\n\tbare = false\n")
+        return tx.finish()
+    repo = Repository(ctx, path, name)
+    if name in ("stage", "unstage"):
+        rel = safe_path(path.relative_to(repo.root).as_posix())
+        if name == "stage" and path.is_file():
+            mode = EXEC if path.stat().st_mode & 0o111 else REGULAR
+            repo.entries[rel] = (mode, repo.store("blob", ctx.read(path)))
+        elif name == "unstage":
+            original = repo.snapshot(repo.head)
+            if rel in original:
+                repo.entries[rel] = original[rel]
+            else:
+                repo.entries.pop(rel, None)
+        elif rel in repo.entries and not stamp(path):
+            del repo.entries[rel]
+        else:
+            raise Fault("not_a_file")
+        repo.tx.put(repo.index, index_bytes(repo.entries), replace=True)
+        return repo.publish(path=rel, staged=name == "stage")
+    if name == "show conflicts in":
+        return result(repo.conflicts)
+    if name in ("show changes in", "show staged changes in", "show difference in"):
+        return repo.status(name == "show staged changes in", name == "show difference in", a.get("file"))
+    if name == "show branches in":
+        heads = repo.base / "refs/heads"
+        names = {
+            p.relative_to(heads).as_posix() for p, *_ in walk(ctx, heads, {}, recursive=True, kind="file")
+        }
+        return result(
+            [
+                {"name": b, "current": b == repo.current, "commit": repo.ref(b)}
+                for b in sorted(names | {repo.current})
+            ]
+        )
+    if name == "show history of":
+        oid, rows = repo.head, []
+        rel = None if path == repo.root else safe_path(path.relative_to(repo.root).as_posix())
+        while oid:
+            ctx.tick(count=1)
+            _, parents, message = repo.commit_info(oid)
+            previous = parents[0] if parents else None
+            if rel is None or repo.snapshot(oid).get(rel) != repo.snapshot(previous).get(rel):
+                rows.append({"commit": oid, "parents": parents, "message": message})
+            oid = previous
+        return result(rows, "history", traversal="first_parent")
+    if name == "create branch":
+        key = branch(a["branch"])
+        if not repo.head:
+            raise Fault("no_commit")
+        ref = repo.base / "refs/heads" / key
+        repo.mkdir(ref.parent)
+        repo.tx.put(ref, (repo.head + "\n").encode())
+        return repo.publish(branch=key)
+    if name == "switch to branch":
+        return repo.switch(branch(a["branch"]))
+    if name == "commit staged changes in":
+        if not a["message"].strip() or repo.entries == repo.snapshot(repo.head):
+            raise Fault("nothing_to_commit")
+        for _, oid in repo.entries.values():
+            repo.load(oid, "blob")
+        user = ctx.principal[0]
+        author = f"{user} <{user}@the-one.local> {int(time.time())} +0000"
+        parent = f"parent {repo.head}\n" if repo.head else ""
+        data = f"tree {repo.tree()}\n{parent}author {author}\ncommitter {author}\n\n{a['message']}\n"
+        commit = repo.store("commit", data.encode())
+        repo.tx.put(repo.base / "refs/heads" / repo.current, (commit + "\n").encode(), replace=True)
+        return repo.publish(commit=commit)
+    raise Fault("provider_unavailable")
+
+
+# Read-only system providers and T1OS network reads with explicit destinations.
+
+def fetch(ctx, url, duration, connect_only=False, helpers=None):
+    from http.client import HTTPException, HTTPResponse
+    from urllib.parse import urljoin, urlsplit
+
+    if helpers is None:
+        if not ctx.host:
+            raise Fault("provider_unavailable", provider="network")
+        from network import network as helpers
+    deadline = min(ctx.deadline, time.monotonic() + duration)
+
+    def remaining():
+        ctx.tick()
+        timeout = deadline - time.monotonic()
+        if timeout <= 0:
+            raise Fault("timed_out", status="timed_out")
+        return timeout
+
+    def target(value):
+        if any(ord(ch) <= 32 or ord(ch) >= 127 for ch in value) or "\\" in value:
+            raise Fault("invalid_url")
+        parsed = urlsplit(value)
+        if (
+            parsed.scheme not in ("http", "https")
+            or not parsed.hostname
+            or parsed.username is not None
+            or parsed.password is not None
+            or parsed.fragment
+            or len(value) > 2048
+        ):
+            raise Fault("invalid_url")
+        port = parsed.port or (443 if parsed.scheme == "https" else 80)
+        return parsed, (parsed.scheme, parsed.hostname, port)
+
+    url = url if "://" in url else "http://" + url
+    _, origin = target(url)
+    try:
+        for count in range(4):
+            parsed, current = target(url)
+            if current != origin:
+                raise Fault("redirect_denied", "Request the new origin explicitly.", status="denied")
+            scheme, host, port = current
+            address = helpers.resolvename(host)
+            with contextlib.ExitStack() as stack:
+                socket = helpers.opentcp(address, port, timeout=remaining())
+                if socket is None:
+                    raise Fault("connection_failed")
+                stack.callback(socket.close)
+                if scheme == "https":
+                    socket = helpers.opentls(socket, host)
+                    if socket is None:
+                        raise Fault("tls_failed")
+                    stack.callback(socket.close)
+                if connect_only:
+                    return b"", {"host": host, "port": port, "scheme": scheme, "connected": True}
+                path = (parsed.path or "/") + ("?" + parsed.query if parsed.query else "")
+                socket.settimeout(remaining())
+                socket.sendall(
+                    (
+                        f"GET {path} HTTP/1.1\r\nHost: {parsed.netloc}\r\nUser-Agent: T1OS-Brick/2\r\n"
+                        "Accept-Encoding: identity\r\nConnection: close\r\n\r\n"
+                    ).encode("ascii")
+                )
+                response = stack.enter_context(HTTPResponse(socket))
+                response.begin()
+                if response.status in (301, 302, 303, 307, 308):
+                    if not response.getheader("Location"):
+                        raise Fault("invalid_redirect")
+                    url = urljoin(url, response.getheader("Location"))
+                    continue
+                if response.status < 200 or response.status >= 300:
+                    raise Fault("http_error", http_status=response.status)
+                headers = {
+                    k.lower(): v[:512]
+                    for k, v in response.getheaders()
+                    if k.lower() in ("content-type", "content-length", "date", "last-modified", "etag")
+                }
+                if response.getheader("Content-Encoding", "identity").casefold() != "identity":
+                    raise Fault("unsupported_content_encoding")
+                length = response.length
+                if length is not None and length > LIMITS["file"]:
+                    raise Fault("response_too_large")
+                data = bytearray()
+                while True:
+                    socket.settimeout(remaining())
+                    block = response.read1(65536)
+                    if not block:
+                        break
+                    ctx.tick(len(block))
+                    if len(data) + len(block) > LIMITS["file"]:
+                        raise Fault("response_too_large")
+                    data.extend(block)
+                if length is not None and length != len(data):
+                    raise Fault("incomplete_response")
+                return bytes(data), {
+                    "http_status": response.status,
+                    "headers": headers,
+                    "redirects": count,
+                    "bytes": len(data),
+                }
+        raise Fault("redirect_limit")
+    except TimeoutError:
+        raise Fault("timed_out", status="timed_out") from None
+    except HTTPException:
+        raise Fault("invalid_response") from None
+
+
+def network(ctx, name, a):
+    path = None
+    if name == "download":
+        path = ctx.resolve(a["path"], write=True)
+        if ctx.record(path):
+            raise Fault("already_exists")
+    data, metadata = fetch(
+        ctx,
+        a["url"],
+        seconds(a),
+        connect_only=name == "check connection to",
+        helpers=getattr(ctx, "network", None),
+    )
+    if name == "check connection to":
+        return result([metadata], "connected")
+    if path:
+        tx = Change(ctx, name)
+        tx.put(path, data)
+        answer = tx.finish()
+        answer.data.update(metadata)
+        return answer
+    fmt = a.get("format", "text").casefold()
+    if fmt == "bytes":
+        items = [{"base64": base64.b64encode(data).decode(), "byte": 1, "length": len(data)}]
+    else:
+
+        items = parse_data(data, fmt, None)
+    return result(items, "received", schema=fmt, **metadata)
+
+
+def services(ctx, name, a):
+    if not ctx.host:
+        raise Fault("provider_unavailable")
+    response = ctx.host.opslistrequest()
+    if not response:
+        raise Fault("broker_unavailable")
+    entries = []
+    for pid, row in response["operations"].items():
+        label = str(row.get("name", "")).casefold().removesuffix(" server")
+        if not label or row.get("user") == "desktop":
+            continue
+        if "name" not in a or a["name"].casefold() == label:
+            entries.append(
+                {"name": label, "pid": int(pid), "state": row.get("state"), "started": row.get("started")}
+            )
+    if name == "show services":
+        return result(entries, "services")
+    if not entries:
+        raise Fault("service_unavailable")
+    if len(entries) != 1:
+        raise Fault("ambiguous_service")
+    if name == "show service":
+        return result(entries, "service")
+    row = response["operations"][str(entries[0]["pid"])]
+    location = row.get("log") or ""
+    if not location.startswith("/the one/logs/") or "/" in location[len("/the one/logs/") :]:
+        raise Fault("log_unavailable")
+
+    return read_file(ctx, {"path": "1" + location, "last": a.get("last", 30)}, ())
+
+
+def perform_system(ctx, name, a, incoming):
+    if name in ("receive", "download", "check connection to"):
+        return network(ctx, name, a)
+    if name in ("show services", "show service", "read service log"):
+        return services(ctx, name, a)
+    if name == "watch system performance":
+        if not ctx.host:
+            raise Fault("provider_unavailable")
+        end = time.monotonic() + seconds(a)
+        rows = []
+        while time.monotonic() < end:
+            response = ctx.host.opslistrequest(resources=True)
+            if not response:
+                raise Fault("broker_unavailable")
+            rows.append(
+                dict(response["system"], sampled=response["sampled"], processes=len(response["operations"]))
+            )
+            ctx.pause(min(a["interval"], end - time.monotonic()))
+        return result(rows, "samples")
+    if name == "show space on drive":
+        if a["drive"] not in ctx.drives:
+            raise Fault("drive_unavailable")
+        total, used, free = shutil.disk_usage(ctx.drives[a["drive"]])
+        return result([{"drive": a["drive"], "total": total, "used": used, "free": free}])
+    if name in ("show permissions for", "explain access to"):
+        path = ctx.resolve(a["path"])
+        try:
+            ctx.authorize(path, write=True)
+            policy = True
+        except Fault:
+            policy = False
+        info = path.stat()
+        return result(
+            [
+                {
+                    "path": ctx.display(path),
+                    "mode": stat.filemode(info.st_mode),
+                    "read": os.access(path, os.R_OK),
+                    "policy_permits_write": policy,
+                    "write": policy and os.access(path, os.W_OK),
+                    "execute": os.access(path, os.X_OK),
+                    "advisory": True,
+                }
+            ],
+            "permissions",
+        )
+    if name == "show current session":
+        return result(
+            [
+                {
+                    "user": ctx.principal[0],
+                    "tier": ctx.display(),
+                    "language": 2,
+                    "graphical": ctx.gui,
+                    "authenticated": ctx.principal[1] is not None,
+                }
+            ],
+            "session",
+        )
+    if name == "show time":
+        zone = a.get("zone") or (ctx.host.configuredtimezone() if ctx.host else "UTC")
+        if zone.casefold() == "utc":
+            tz = datetime.UTC
+        elif ctx.host:
+            tz = ctx.host.timezoneobject(zone)
+        else:
+            raise Fault("timezone_unavailable")
+        epoch = time.time()
+        now = datetime.datetime.fromtimestamp(epoch, tz)
+        return result(
+            [
+                {
+                    "time": now.isoformat(),
+                    "unix": epoch,
+                    "zone": zone,
+                    "local": ctx.host.displaytimestamp(epoch) if ctx.host else now.isoformat(),
+                }
+            ]
+        )
+    if name == "calculate":
+        from GODDESS.calculation import evaluate, format_value
+
+        try:
+            value = evaluate(a["expression"])
+        except (SyntaxError, ArithmeticError, ValueError):
+            raise Fault("invalid_expression") from None
+        return result(
+            [
+                {
+                    "value": value.numerator if value.denominator == 1 else format_value(value),
+                    "numerator": value.numerator,
+                    "denominator": value.denominator,
+                }
+            ],
+            "calculated",
+        )
+    raise Fault("provider_unavailable")
+
+
+# Trusted, explicitly registered service adapters. Nothing loads from a tier or a request.
+
+@dataclass(frozen=True)
+class Service:
+    """Composition-root contract. Only the OS launcher may supply these instances.
+
+    An authorised service owns the effect, enforces permissions on its own side,
+    and returns a Result. It never receives a shell string or a callable from data.
+    """
+
+    name: str
+    version: int
+    directives: tuple
+    available: Callable
+    authorize: Callable
+    invoke: Callable
+
+
+def register(language, services):
+    reserved = {s.family for s in language.specs.values()}
+    names = {n for s in language.specs.values() for n in (s.name, *s.aliases)}
+    installed = {}
+    for service in services:
+        if (
+            not isinstance(service, Service)
+            or not re.fullmatch("[a-z][a-z0-9_]{0,40}", service.name)
+            or service.name in reserved
+            or service.name in installed
+            or type(service.version) is not int
+            or service.version < 1
+            or (not service.directives) != (service.name == "remote")
+        ):
+            raise ValueError("invalid provider")
+        for spec in service.directives:
+            if (
+                not isinstance(spec, Spec)
+                or spec.family != service.name
+                or spec.aliases
+                or spec.legacy
+                or spec.effect not in ("read", "external")
+                or not spec.description
+                or not spec.examples
+                or not spec.rules
+                or not re.fullmatch(r"[a-z]+(?: [a-z]+)*", spec.name)
+                or any(k in spec.name.split() for k in ("then", "also", "otherwise"))
+                or not re.fullmatch(r"[a-z][a-z0-9_]{0,40}", spec.returns)
+            ):
+                raise ValueError("invalid service schema")
+            if any(
+                n == spec.name or n.startswith(spec.name + " ") or spec.name.startswith(n + " ")
+                for n in names
+            ):
+                raise ValueError("service directive would change an existing parse")
+            for rule in (*spec.rules, *spec.clauses):
+                for p in parts(rule):
+                    if isinstance(p, list) and (
+                        len(p) != 2 or p[1] not in ("name", "int", "natural", "word", "text", "field")
+                    ):
+                        raise ValueError("unsupported service argument")
+            names.add(spec.name)
+            language.specs[spec.name] = spec
+        installed[service.name] = service
+    return installed
+
+
+def remote_target(ctx, step):
+    """Bind an installed remote service to the inspected local repository and ref."""
+
+    path = ctx.resolve(step.args["path"], links=False)
+    if not inside(path, ctx.cwd):
+        raise Fault("outside_workspace", status="denied")
+    repo = Repository(ctx, path, step.name)
+    label = branch(step.args["branch"]) if "branch" in step.args else repo.current
+    commit = repo.ref(label)
+    if step.name == "publish branch" and not commit:
+        raise Fault("unknown_branch")
+    return {
+        "path": ctx.display(repo.root),
+        "branch": label,
+        "commit": commit,
+        "preview": step.args.get("preview", False),
+    }
+
+
+def call(ctx, service, step, incoming):
+    """Use a typed request and opaque, one-use service grant. Never keep the grant in a receipt."""
+    ctx.verify()
+    ctx.tick()
+    frame = {
+        "provider": service.name,
+        "version": service.version,
+        "id": step.spec.id,
+        "args": dict(step.args),
+        "session": ctx.session,
+        "user": ctx.principal[0],
+        "cwd": ctx.display(),
+        "request": ctx.id,
+        "effect": step.spec.effect,
+        "deadline": ctx.deadline,
+        "input": list(incoming) if step.spec.accepts else [],
+    }
+    if step.spec.effect == "remote":
+        frame["args"] = remote_target(ctx, step)
+    versions = dict(ctx.versions)
+    signature = digest(encode(frame))
+    grant = service.authorize(frame, signature)
+    if not grant:
+        raise Fault(
+            "service_approval_required",
+            status="needs_approval" if step.spec.effect in ("external", "remote") else "denied",
+        )
+    ctx.tick()
+    ctx.verify()
+    ctx.recheck(versions)
+    if digest(encode(frame)) != signature:
+        raise Fault("stale_approval", status="denied")
+    receipt = service.invoke(frame, signature, grant, ctx.cancel)
+    if not isinstance(receipt, Result) or receipt.status not in (
+        "ok",
+        "failed",
+        "timed_out",
+        "denied",
+        "partial",
+        "cancelled",
+        "needs_approval",
+    ):
+        raise Fault("invalid_provider_result")
+    return receipt
+
+
+# Deterministic dispatch. A step produces data and a receipt before rendering.
+
+def elapsed(start):
+    return round((time.perf_counter() - start) * 1000, 3)
+
+
+def explain(ctx, name, a):
+    language = ctx.language
+    if name == "show limits":
+        return result([LIMITS])
+    if name in ("check directive", "explain"):
+        steps = language.parse(a["text"])
+        rows = []
+        for step in steps:
+            row = dict(
+                step.typed(),
+                span=step.span,
+                name=step.name,
+                effect=step.spec.effect,
+                accepts=step.spec.accepts,
+                returns=step.spec.returns,
+            )
+            if step.name == "set environment":
+                row["args"] = {"name": step.args["name"], "value": "<redacted>"}
+            rows.append(row)
+        return result(rows, "valid")
+    if name in ("show request", "show last result"):
+        saved = ctx.last if name == "show last result" else ctx.receipts.get(a["target"])
+        if saved is None:
+            raise Fault("unknown_request")
+        return result([saved], "receipt")
+    if name in ("show receipt for", "forget receipt for"):
+
+        return receipt(ctx, a["target"], forget=name == "forget receipt for")
+    if name == "read next page of":
+        raise Fault("page_request_required")
+    if name == "help" and "topic" not in a:
+        groups = {}
+        for s in language.specs.values():
+            groups[s.category] = groups.get(s.category, 0) + 1
+        return result([{"category": k, "directives": v} for k, v in groups.items()], "categories")
+    if name in ("help", "show requirements for"):
+        topic = a["topic"].casefold()
+        if name=="help" and topic in ("queries","record queries","from"):
+            return result([dict(QUERY_GUIDE)],"help")
+        spec = language.by_name.get(topic)
+        if spec:
+            schema = spec.describe()
+            schema.update(
+                limits=LIMITS,
+                available=available(ctx, spec),
+                quotation="Quote literals with single or double quotes. Double the matching quote inside a literal.",
+            )
+            if spec.name == "run":
+                schema["runner"] = {
+                    "roots": ["1/master/", "1/software/", "mounted volumes"],
+                    "arguments": 6,
+                    "argument_bytes": 256,
+                    "stdin": "attached file or EOF",
+                }
+            return result([schema], "help")
+        a = {"category": topic}
+    category = a.get("category", "").casefold()
+    rows = [
+        {
+            "id": s.id,
+            "name": s.name,
+            "effect": s.effect,
+            "returns": s.returns,
+            "category": s.category,
+            "available": available(ctx, s),
+            "aliases": s.aliases,
+        }
+        for s in language.specs.values()
+        if (not category or category in (s.category, s.family))
+        and (not a.get("available") or available(ctx, s))
+    ]
+    if category and not rows:
+        raise Fault("unknown_category")
+    return result(rows, "catalogue", digest=language.digest)
+
+
+def available(ctx, spec):
+    if getattr(ctx, "adapter", None) and not ctx.adapter.supports(spec, ctx):
+        return False
+    if not ctx.gui and (not spec.headless or spec.effect == "gui"):
+        return False
+    key = "remote" if spec.effect == "remote" else spec.family
+    if key in ctx.language.services:
+        return bool(ctx.language.services[key].available(spec.id))
+    if (
+        spec.effect == "remote"
+        or not ctx.gui
+        and spec.name in ("change master password", "change master name")
+    ):
+        return False
+    return bool(ctx.host) or spec.family not in ("legacy", "native")
+
+
+def dispatch(ctx, step, incoming):
+    name, a = step.name, step.args
+    if "reference" in a:
+        k = a["reference"]
+        if a[k] not in ctx.variables:
+            raise Fault("unknown_value")
+        a = {**a, k: ctx.variables[a[k]]}
+    family = step.spec.family
+    if getattr(ctx, "adapter", None):
+        outcome = ctx.adapter.provide(ctx, step, a, incoming)
+        if outcome is not NotImplemented:
+            return outcome
+    service_key = "remote" if step.spec.effect == "remote" else family
+    if service_key in ctx.language.services:
+
+        return call(ctx, ctx.language.services[service_key], step, incoming)
+    if family == "language":
+        return explain(ctx, name, a)
+    if family == "legacy":
+        if not ctx.host:
+            raise Fault("provider_unavailable")
+        return ctx.legacy(name, a.get("arguments", []))
+    if family == "files" and name in ("show changes in plan", "discard plan", "show change", "list changes"):
+
+        return control(ctx, name, a)
+    if family in ("files", "records") and step.spec.effect in ("write", "irreversible"):
+        provider = perform_changes
+    elif family == "files":
+        provider = perform_files
+    elif family == "records":
+        provider = perform_records
+    elif family == "jobs":
+        provider = perform_jobs
+    elif family == "projects":
+        provider = perform_projects
+    elif family == "native":
+        provider = perform_native
+    elif family == "system":
+        provider = perform_system
+    elif family == "archives":
+        provider = perform_archives
+    elif family == "repositories":
+        provider = perform_repositories
+    elif family == "recipes":
+        provider = perform_recipes
+    else:
+        raise Fault("provider_unavailable", provider=family)
+    return provider(ctx, name, a, incoming)
+
+
+def validate(ctx, steps):
+    for step in steps:
+        if getattr(ctx, "adapter", None) and not ctx.adapter.supports(step.spec, ctx):
+            raise Fault("provider_unavailable", ctx.adapter.reason(step.spec), span=step.span)
+        if "reference" in step.args and step.args[step.args["reference"]] not in ctx.variables:
+            raise Fault("unknown_value", span=step.span)
+        if step.name == "read next page of" and len(steps) > 1:
+            raise Fault("page_request_required", span=step.span)
+        if step.name == "cancel request" and len(steps) > 1:
+            raise Fault("control_frame_required", span=step.span)
+        if (step.spec.effect == "remote" or step.spec.family in ctx.language.services) and not available(
+            ctx, step.spec
+        ):
+            raise Fault(
+                "provider_unavailable",
+                provider="remote" if step.spec.effect == "remote" else step.spec.family,
+                span=step.span,
+            )
+        if not ctx.gui and (not step.spec.headless or step.spec.effect == "gui" or step.args.get("editor")):
+            raise Fault("graphical_only", span=step.span)
+        if step.name in ("change master name", "change master password") and not ctx.gui:
+            raise Fault("interactive_input_required", span=step.span)
+        if (
+            step.name
+            in (
+                "append text to",
+                "append bytes to",
+                "save text to",
+                "save bytes to",
+                "replace lines",
+                "save recipe",
+            )
+            and ctx.input is None
+        ):
+            raise Fault("input_required", span=step.span)
+        if step.args.get("seconds", 0) > LIMITS["seconds"] or step.args.get("minutes", 0) > 10:
+            raise Fault("limit_exceeded", span=step.span)
+        if step.spec.effect == "irreversible" and not step.args.get("confirmed"):
+            raise Fault("confirmation_required", status="needs_approval", span=step.span)
+        if step.name == "search" and step.args.get("pattern"):
+
+            for term in step.args.get("terms", [step.args.get("term")]):
+                pattern(term)
+
+
+def collect(ctx, outcome, started, maximum=None):
+    items, size, first = [], 0, None
+    stream = iter(outcome.items)
+    try:
+        while maximum is None or len(items) < maximum:
+            item = next(stream, None)
+            if item is None:
+                break
+            if first is None:
+                first = elapsed(started)
+            if len(items) >= LIMITS["rows"]:
+                raise Fault("limit_exceeded", limit="rows")
+            size += len(encode(item))
+            if size > LIMITS["output"]:
+                raise Fault("limit_exceeded", limit="output")
+            if not len(items) % 128:
+                ctx.tick()
+            items.append(item)
+    finally:
+        if hasattr(stream, "close"):
+            stream.close()
+    outcome.items = items
+    if first is not None:
+        outcome.data["first_item_ms"] = first
+    if ctx.links:
+        outcome.data["links"] = dict(ctx.links)
+    return outcome
+
+
+def sequence(ctx, steps, *, validated=False):
+    """Execute independent sequences and conditional branches, retaining every outcome."""
+    if not validated:
+        validate(ctx, steps)
+    if any(step.link == "also" for step in steps):
+        return together(ctx, steps)
+    return chain(ctx, steps)
+
+
+def together(ctx, steps):
+    """Return each independent read with its own row range and typed outcome."""
+    bounds = [0, *(i for i, step in enumerate(steps) if step.link == "also"), len(steps)]
+    items, groups, receipts, versions = [], [], [], {}
+    size = 0
+    status, code = "ok", "collected"
+    for start, end in pairwise(bounds):
+        response = chain(ctx, steps[start:end])
+        if status == "ok" and response["status"] != "ok":
+            status, code = response["status"], response["code"]
+        for step in response["steps"]:
+            step["step"] += start
+            receipts.append(step)
+        rows = response["items"]
+        size += len(encode(rows))
+        if size > LIMITS["output"] or len(items) + len(rows) > LIMITS["rows"]:
+            raise Fault("limit_exceeded", limit="collected_results")
+        groups.append(
+            {
+                "first_step": start + 1,
+                "last_step": end,
+                "offset": len(items),
+                "rows": len(rows),
+                "schema": response["schema"],
+                "status": response["status"],
+                "code": response["code"],
+            }
+        )
+        items.extend(rows)
+        for path, key in ctx.versions.items():
+            if versions.setdefault(path, key) != key:
+                raise Fault("stale_revision", path=ctx.display(path))
+    ctx.versions = versions
+    ctx.recheck(versions)
+    return {
+        "status": status,
+        "code": code,
+        "steps": receipts,
+        "groups": groups,
+        "items": items,
+        "schema": "collection.v1",
+        "cwd": ctx.display(),
+        "complete": True,
+        "next": None,
+        "bytes_read": ctx.bytes,
+        "entries": ctx.entries,
+    }
+
+
+def chain(ctx, steps):
+    previous = None
+    reasons = []
+    receipts = []
+    streams = []
+    output = result()
+    for index, step in enumerate(steps):
+        base = {"step": index + 1, "directive": step.name, "id": step.spec.id, "span": list(step.span)}
+        if step.link in ("start", ";", "also"):
+            previous = None
+            ctx.versions.clear()
+            ctx.links.clear()
+        if step.link == "otherwise":
+            if previous is None or not (
+                previous.status == "failed" or previous.status == "ok" and not previous.predicate
+            ):
+                receipts.append(dict(base, status="skipped", code="fallback_unused"))
+                continue
+            if previous.status == "failed":
+                reasons.pop()
+                receipts[-1]["handled"] = True
+            previous = None
+            ctx.versions.clear()
+        if step.link == "then" and (not previous or previous.status != "ok" or not previous.predicate):
+            receipts.append(dict(base, status="skipped", code="dependency_failed"))
+            previous = None
+            continue
+        start = time.perf_counter()
+        incoming = previous.items if previous is not None else ()
+        ctx.incoming_schema = previous.schema if previous is not None else None
+        ctx.bound = dict(ctx.versions)
+        next_step = steps[index + 1] if index + 1 < len(steps) else None
+        ctx.path_fields = None
+        if step.spec.returns == "path" and can_pipe(step, next_step):
+            if next_step.name == "count":
+                ctx.path_fields = {next_step.args["field"]} if "field" in next_step.args else set()
+            elif next_step.name == "keep":
+                ctx.path_fields = set(next_step.args["fields"])
+        ctx.demand = (
+            next_step.args["count"]
+            if next_step
+            and next_step.link == "then"
+            and next_step.name == "take"
+            and step.spec.effect == "read"
+            else None
+        )
+        try:
+            ctx.tick()
+            if ctx.bound and step.spec.effect in ("write", "launch", "irreversible"):
+                ctx.recheck(ctx.bound)
+            outcome = dispatch(ctx, step, incoming)
+            if not isinstance(outcome, type(output)):
+                raise Fault("missing_result")
+            if can_pipe(step, next_step) and outcome.status == "ok":
+                # The next reader pulls rows on demand. A side effect always
+                # follows a fully validated, collected boundary.
+                pipe = Stream(ctx, outcome, base, start, incoming)
+                streams.append(pipe)
+                receipts.append(base)
+                outcome.items = pipe
+                previous = outcome
+                continue
+            outcome = collect(ctx, outcome, start, ctx.demand)
+            if ctx.demand is not None:
+                outcome.data["demand"] = ctx.demand
+            if step.spec.effect == "read" and step.name not in ("watch", "follow"):
+                ctx.recheck(ctx.versions)
+        except UpstreamError:
+            outcome = None
+        except Exception as error:  # noqa: BLE001 - isolate the provider at the request boundary
+            outcome = failure(error)
+            if isinstance(error, ImportError):
+                outcome = result(
+                    code="provider_unavailable",
+                    status="failed",
+                    provider=step.spec.family,
+                    message=str(error),
+                )
+        upstream = settle(streams)
+        if upstream is not None:
+            reasons.append(upstream)
+            receipts.append(dict(base, status="skipped", code="dependency_failed"))
+            output, previous = result(), None
+            continue
+        if outcome.status != "ok":
+            reasons.append(outcome)
+        if outcome.schema == "record":
+            outcome.schema = step.spec.returns
+        receipt = {
+            **base,
+            **outcome.data,
+            "status": outcome.status,
+            "code": outcome.code,
+            "rows": len(outcome.items),
+            "input_rows": len(incoming),
+            "elapsed_ms": elapsed(start),
+        }
+        if step.spec.returns == "predicate":
+            receipt["value"] = outcome.predicate
+        receipts.append(receipt)
+        output, previous = outcome, outcome
+    final = reasons[0] if reasons else output
+    return {
+        "status": final.status,
+        "code": final.code,
+        "steps": receipts,
+        "items": output.items,
+        "schema": output.schema + ".v1",
+        "cwd": ctx.display(),
+        "complete": True,
+        "next": None,
+        "bytes_read": ctx.bytes,
+        "entries": ctx.entries,
+    }
+
+
+# Versioned, data-only recipe documents with bounded execution and isolated runs.
+
+MAX_STEPS = 512
+NAME = re.compile(r"[A-Za-z0-9_][A-Za-z0-9 _-]{0,79}\Z")
+STOP = {"end", "otherwise", "on failure", "always"}
+EFFECTS = {"read", "session", "write"}
+
+
+def require_name(name):
+    if not NAME.fullmatch(name) or name != name.strip():
+        raise Fault("invalid_recipe_name")
+    return name
+
+
+def compile_recipe(language, name, source):
+    """Parse every line (including unchosen branches) before running a step."""
+    if not isinstance(source, str) or len(source.encode()) > 65536:
+        raise Fault("invalid_recipe")
+    raw = source.splitlines()
+    lines = [(i + 1, s.strip()) for i, s in enumerate(raw) if s.strip()]
+    if not lines or lines[0][1] != "recipe " + require_name(name) or len(lines) > MAX_STEPS:
+        raise Fault("invalid_recipe", "Start with recipe followed by its name.")
+    position, params = 1, {}
+    while position < len(lines) and lines[position][1].startswith("accept "):
+        number, line = lines[position]
+        match = re.fullmatch(r"accept ([a-zA-Z_]\w*) as (tier|file|text|number)", line)
+        if not match or match[1] in params:
+            raise Fault("invalid_parameter", line=number)
+        params[match[1]] = match[2]
+        position += 1
+
+    locals_in_scope = set()
+
+    def step(text, number, parallel):
+        try:
+            steps = language.parse(text, parameters=params)
+        except Fault as e:
+            e.fields["line"] = number
+            raise
+        for value in steps:
+            slot = value.args.get("reference")
+            if slot and value.args[slot] not in locals_in_scope:
+                raise Fault("unknown_value", line=number)
+            if (
+                value.spec.family in language.services
+                or value.spec.effect not in EFFECTS
+                or value.spec.family in ("legacy", "native", "recipes", "jobs", "language")
+                and value.name != "show recorded errors"
+                or value.spec.effect == "write"
+                and (
+                    value.name in ("apply plan", "recover changes", "undo change")
+                    or not any("@preview" in clause for clause in value.spec.clauses)
+                )
+            ):
+                raise Fault("recipe_effect_denied", line=number, status="denied")
+            if parallel and value.spec.effect != "read":
+                raise Fault("parallel_write_denied", line=number)
+        return steps
+
+    def block(depth=0, parallel=False):
+        nonlocal position
+        if depth > 8:
+            raise Fault("nesting_limit")
+        nodes = []
+        while position < len(lines):
+            n, line = lines[position]
+            if line in STOP:
+                break
+            position += 1
+            node = {"line": n}
+            if line.startswith(("if ", "for each ", "repeat ")):
+                repeat = re.fullmatch(r"repeat ([1-9][0-9]{0,2}) times", line)
+                each = re.fullmatch(r"for each (\w+) in value (\w+)(?: up to ([1-4]) at once)?", line)
+                if repeat:
+                    node.update(op="repeat", count=int(repeat[1]))
+                elif each:
+                    if parallel and each[3]:
+                        raise Fault("parallel_nesting", line=n)
+                    if each[1] in params or each[1] in locals_in_scope:
+                        raise Fault("duplicate_variable", line=n)
+                    locals_in_scope.add(each[1])
+                    node.update(op="each", variable=each[1], source=each[2], at_once=int(each[3] or 1))
+                elif line.startswith("if "):
+                    condition = step(line[3:], n, True)
+                    if len(condition) != 1 or condition[0].spec.returns != "predicate":
+                        raise Fault("predicate_required", line=n)
+                    node.update(op="if", steps=condition)
+                else:
+                    raise Fault("invalid_block", line=n)
+                node["body"] = guarded(depth + 1, parallel or node.get("at_once", 1) > 1)
+                if each:
+                    locals_in_scope.remove(each[1])
+                if position < len(lines) and lines[position][1] == "otherwise" and node["op"] == "if":
+                    position += 1
+                    node["else"] = guarded(depth + 1, parallel)
+                end(n)
+            elif line == "record the error":
+                node.update(op="record")
+            elif line == "return" or line.startswith("return value "):
+                node.update(op="return", value=line[13:])
+            elif line == "input":
+                first = n
+                while position < len(lines) and lines[position][1] != "end input":
+                    position += 1
+                if position == len(lines):
+                    raise Fault("unterminated_input", line=first)
+                node.update(op="input", value="\n".join(raw[first : lines[position][0] - 1]) + "\n")
+                position += 1
+            else:
+                node.update(op="step", steps=step(line, n, parallel))
+            nodes.append(node)
+        return nodes
+
+    def guarded(depth, parallel):
+        nonlocal position
+        body = {"main": block(depth, parallel)}
+        for label in ("on failure", "always"):
+            if position < len(lines) and lines[position][1] == label:
+                position += 1
+                body[label] = block(depth, parallel)
+        return body
+
+    def end(line):
+        nonlocal position
+        if position >= len(lines) or lines[position][1] != "end":
+            raise Fault("expected_end", line=line)
+        position += 1
+
+    instructions = guarded(0, False)
+    end(1)
+    if position != len(lines):
+        raise Fault("unexpected_line", line=lines[position][0])
+    return params, instructions
+
+
+def child(parent):
+    ctx = type(parent)(root=parent.root, host=parent.host, language=parent.language)
+    if ctx.principal != parent.principal:
+        raise Fault("session_expired", status="denied")
+    ctx.cwd, ctx.workspace = parent.cwd, getattr(parent, "workspace", parent.cwd)
+    ctx.stop, ctx.deadline = parent.stop, parent.deadline
+    ctx.variables, ctx.values = dict(parent.variables), dict(parent.values)
+    ctx.value_schemas = dict(parent.value_schemas)
+    return ctx
+
+
+def parameters(ctx, params, arguments):
+    if len(arguments) != len(params) * 2:
+        raise Fault("parameter_required")
+    values = dict(zip(arguments[::2], arguments[1::2]))
+    if values.keys() != params.keys():
+        raise Fault("parameter_required")
+    for key, kind in params.items():
+        value = values[key]
+        if kind in ("tier", "file"):
+            path = ctx.resolve(value)
+            if not (path.is_dir() if kind == "tier" else path.is_file()):
+                raise Fault("invalid_parameter", parameter=key)
+            values[key] = ctx.display(path)
+        elif kind == "number" and not re.fullmatch(r"-?[0-9]{1,15}", value):
+            raise Fault("invalid_parameter", parameter=key)
+    ctx.variables = values
+
+
+def bind_parameters(body, values):
+    """Validate actual values in all branches before a recipe can change a file."""
+    for block in body.values():
+        for node in block:
+            for index, step in enumerate(node.get("steps", [])):
+                if "_parameters" not in step.args:
+                    continue
+                args = dict(step.args)
+                for slot, (name, kind) in args.pop("_parameters").items():
+                    args[slot] = int(values[name]) if kind in ("int", "natural") else values[name]
+                try:
+                    node["steps"][index] = replace_step(step, args=bind(step.spec, args))
+                except Fault as error:
+                    error.fields["line"] = node["line"]
+                    raise
+            for child_key in ("body", "else"):
+                if child_key in node:
+                    bind_parameters(node[child_key], values)
+
+
+class Return(Exception):
+    pass
+
+
+class Run:
+    def __init__(self, ctx, preview, allowance=MAX_STEPS):
+        self.ctx, self.preview = ctx, preview
+        self.limit = allowance
+        self.log, self.output, self.plans = [], [], []
+        self.active_error = None
+
+    def charge(self, n=1):
+        self.ctx.tick()
+        self.limit -= n
+        if self.limit < 0:
+            raise Fault("recipe_limit")
+
+    def execute(self, node):
+        steps = node["steps"]
+        self.charge(len(steps))
+        if self.preview:
+            steps = [
+                replace_step(s, args={**s.args, "preview": True}) if s.spec.effect == "write" else s for s in steps
+            ]
+        reply = sequence(self.ctx, steps)
+        self.output = reply["items"]
+        self.log.append(
+            {
+                "line": node["line"],
+                "status": reply["status"],
+                "code": reply["code"],
+                "steps": [
+                    {"name": r["directive"], "code": r["code"], "change": r.get("change")}
+                    for r in reply["steps"]
+                ],
+            }
+        )
+        if reply["status"] != "ok":
+            raise Fault(
+                reply["code"], status=reply["status"], line=node["line"], diagnostics=reply["items"][:10]
+            )
+        if self.preview:
+            for item in reply["steps"]:
+                if "plan" in item:
+                    self.plans.extend(self.ctx.plans[item["plan"]].describe(True))
+        return reply["steps"][-1].get("value", True)
+
+    def each(self, node):
+        values = self.ctx.values.get(node["source"])
+        if values is None:
+            raise Fault("unknown_value")
+        if len(values) > 128:
+            raise Fault("iteration_limit")
+
+        def field(row):
+            if "path" not in row or row.get("kind") not in ("file", "tier"):
+                raise Fault("path_required")
+            return row["path"]
+
+        if node["at_once"] == 1:
+            for row in values:
+                self.ctx.variables[node["variable"]] = field(row)
+                self.guarded(node["body"])
+            return
+        from concurrent.futures import ThreadPoolExecutor
+
+        def run(row):
+            ctx = child(self.ctx)
+            ctx.cancel = self.ctx.cancel
+            ctx.variables[node["variable"]] = field(row)
+            nested = Run(ctx, self.preview, max(1, self.limit // max(1, len(values))))
+            nested.guarded(node["body"])
+            return nested
+
+        with ThreadPoolExecutor(max_workers=node["at_once"]) as pool:
+            for nested in pool.map(run, values):
+                self.charge(len(nested.log))
+                self.ctx.tick(nested.ctx.bytes, nested.ctx.entries)
+                self.ctx.errors.extend(nested.ctx.errors)
+                self.output = nested.output
+                self.log.extend(nested.log)
+
+    def block(self, nodes):
+        for node in nodes:
+            op = node["op"]
+            self.charge()
+            if op == "step":
+                self.execute(node)
+            elif op == "if":
+                selected = "body" if self.execute(node) else "else"
+                if selected in node:
+                    self.guarded(node[selected])
+            elif op == "repeat":
+                for _ in range(node["count"]):
+                    self.charge()
+                    self.guarded(node["body"])
+            elif op == "each":
+                self.each(node)
+            elif op == "input":
+                self.ctx.input = node["value"]
+            elif op == "record":
+                if not self.active_error:
+                    raise Fault("no_active_error")
+                self.ctx.errors.append(self.active_error)
+            elif op == "return":
+                if node["value"]:
+                    if node["value"] not in self.ctx.values:
+                        raise Fault("unknown_value")
+                    self.output = list(self.ctx.values[node["value"]])
+                raise Return()
+
+    def guarded(self, body):
+        try:
+            self.block(body["main"])
+        except Fault as error:
+            if error.status != "failed" or "on failure" not in body:
+                raise
+            self.active_error = {"code": error.code, **error.fields}
+            try:
+                self.block(body["on failure"])
+            finally:
+                self.active_error = None
+        finally:
+            if "always" in body:
+                self.block(body["always"])
+
+    def perform(self, body):
+        try:
+            self.guarded(body)
+        except Return:
+            pass
+        except Exception as error:  # noqa: BLE001 - isolate the provider at the request boundary
+            out = failure(error)
+            out.data.update(executed=len(self.log), errors=self.ctx.errors)
+            return out
+        return result(
+            self.plans if self.preview else self.output,
+            "recorded_errors" if self.ctx.errors else "preview" if self.preview else "finished",
+            status="failed" if self.ctx.errors else "ok",
+            executed=len(self.log),
+            errors=self.ctx.errors,
+        )
+
+
+def recipe_path(ctx, name):
+    key = digest(require_name(name).encode())
+    return state_dir(ctx) / ("recipe-" + key + ".json")
+
+
+def read_recipe(ctx, path):
+    if path.is_symlink() or path.stat().st_size > 256 * 1024:
+        raise Fault("invalid_recipe")
+    doc = json.loads(path.read_bytes())
+    if (
+        doc["language"] != 2
+        or path != recipe_path(ctx, doc["name"])
+        or doc["revision"] != digest(doc["source"].encode())
+    ):
+        raise Fault("invalid_recipe")
+    return doc
+
+
+def perform_recipes(ctx, name, a, incoming):
+    if name == "show recorded errors":
+        return result(ctx.errors, "errors")
+    if name in ("show run", "stop run"):
+        key = a["target"]
+        entry = ctx.runs.get(key)
+        if not entry:
+            raise Fault("unknown_run")
+        if name == "stop run":
+            entry["runner"].ctx.cancel.set()
+            if entry.get("thread"):
+                entry["thread"].join(timeout=2)
+        if "result" not in entry:
+            return result([{"id": key, "state": "running"}], "running", run=key)
+        return entry["result"]
+    if name == "list recipes":
+        rows = []
+        for path in sorted(state_dir(ctx).glob("recipe-*.json")):
+            doc = read_recipe(ctx, path)
+            rows.append({k: doc[k] for k in ("language", "name", "revision")})
+        return result(rows, "recipes")
+    key = a["recipe"]
+    path = recipe_path(ctx, key)
+    if name == "save recipe":
+        source = ctx.input.decode() if isinstance(ctx.input, bytes) else ctx.input
+        compile_recipe(ctx.language, key, source)
+        revision = digest(source.encode())
+        with locked(ctx):
+            if path.exists() and not a.get("replacing"):
+                raise Fault("already_exists")
+            if len(list(ctx.state.glob("recipe-*.json"))) >= 128 and not path.exists():
+                raise Fault("recipe_limit")
+            persist(path, {"name": key, "language": 2, "source": source, "revision": revision})
+        return result(code="recipe_saved", revision=revision)
+    doc = read_recipe(ctx, path)
+    params, body = compile_recipe(ctx.language, key, doc["source"])
+    if name == "check recipe":
+        return result(
+            [{"name": key, "version": 2, "parameters": params, "revision": doc["revision"]}], "valid"
+        )
+    if a.get("preview") and a.get("behind"):
+        raise Fault("conflicting_clauses")
+    if len(ctx.runs) >= 32:
+        for existing in list(ctx.runs):
+            if "result" in ctx.runs[existing]:
+                del ctx.runs[existing]
+                break
+        else:
+            raise Fault("run_limit")
+    if sum("result" not in entry for entry in ctx.runs.values()) >= 4:
+        raise Fault("run_limit")
+    task = child(ctx)
+    parameters(task, params, a.get("parameters", []))
+    bind_parameters(body, task.variables)
+    runner = Run(task, a.get("preview"))
+    run_id = ident("J")
+    entry = {"runner": runner}
+    ctx.runs[run_id] = entry
+
+    def execute():
+        reply = runner.perform(body)
+        reply.data.update(run=run_id, revision=doc["revision"])
+        entry["result"] = reply
+
+    if a.get("behind"):
+        entry["thread"] = threading.Thread(target=execute, daemon=True)
+        entry["thread"].start()
+        return result([{"id": run_id, "state": "accepted"}], "launched", run=run_id)
+    task.cancel = ctx.cancel
+    execute()
+    return entry["result"]
+
+
+# Version 2 requests, exact pages, receipts and bounded JSON Lines output.
+
+ID = re.compile(r"[A-Za-z0-9_-]{1,64}\Z")
+COMMON = {"id", "v", "op"}
+SUBMIT = {"cwd", "route", "language", "key", "input", "upload", "timeout_ms", "page_rows"}
+PROTOCOL_FIELDS = {
+    "hello": set(),
+    "submit": SUBMIT | {"text"},
+    "call": SUBMIT | {"call"},
+    "page": {"cursor", "page_rows"},
+    "complete": {"text"},
+    "upload": {"size", "sha256"},
+    "chunk": {"upload", "index", "base64"},
+    "finish": {"upload"},
+    "cancel": {"target"},
+    "close": set(),
+}
+
+
+def trim(ctx):
+    now = time.monotonic()
+    for collection in (ctx.uploads, ctx.cursors):
+        for k in list(collection):
+            if collection[k]["expires"] < now:
+                del collection[k]
+    for key in list(ctx.plans):
+        if now - ctx.plans[key].created > LIMITS["plan_seconds"]:
+            del ctx.plans[key]
+
+
+def upload(ctx, op, frame):
+    if op == "upload":
+        size, sha = frame["size"], frame["sha256"]
+        if type(size) is not int or not 0 <= size <= LIMITS["input"] or len(ctx.uploads) >= LIMITS["uploads"]:
+            raise Fault("limit_exceeded")
+        if not isinstance(sha, str) or not re.fullmatch("[0-9a-f]{64}", sha):
+            raise Fault("invalid_digest")
+        key = ident("U")
+        ctx.uploads[key] = {
+            "data": bytearray(),
+            "next": 0,
+            "expires": time.monotonic() + 300,
+            "size": size,
+            "sha": sha,
+            "ready": False,
+        }
+    else:
+        key = frame["upload"]
+        value = ctx.uploads.get(key) if isinstance(key, str) else None
+        if value is None or value["ready"]:
+            raise Fault("upload_unavailable")
+        if op == "chunk":
+            if type(frame["index"]) is not int or frame["index"] != value["next"]:
+                raise Fault("out_of_order")
+            if not isinstance(frame["base64"], str):
+                raise Fault("invalid_chunk")
+            try:
+                block = base64.b64decode(frame["base64"], validate=True)
+            except ValueError:
+                raise Fault("invalid_chunk") from None
+            if not block or len(value["data"]) + len(block) > value["size"]:
+                raise Fault("invalid_chunk")
+            value["data"].extend(block)
+            value["next"] += 1
+        else:
+            if len(value["data"]) != value["size"] or digest(value["data"]) != value["sha"]:
+                raise Fault("digest_mismatch")
+            value["ready"] = True
+    return {"status": "ok", "code": op, "upload": key, "index": ctx.uploads[key]["next"]}
+
+
+def result_page(ctx, data, rows=200, cursor=None):
+    items = data["items"]
+    start = cursor["position"] if cursor else 0
+    end, size = start, 0
+    while end < len(items) and end - start < rows:
+        length = len(encode(items[end])) + 1
+        if end > start and size + length > LIMITS["page"]:
+            break
+        size += length
+        end += 1
+    key = None
+    if end < len(items):
+        if cursor is None:
+            cursor = {
+                "data": data,
+                "cwd": ctx.cwd,
+                "versions": dict(ctx.versions),
+                "origin": ctx.id,
+                "bytes": len(encode(items)),
+                "expires": time.monotonic() + LIMITS["retention"],
+            }
+            while ctx.cursors and (
+                len(ctx.cursors) >= LIMITS["cursors"]
+                or sum(c["bytes"] for c in ctx.cursors.values()) + cursor["bytes"] > LIMITS["total"]
+            ):
+                ctx.cursors.popitem(last=False)
+        key = ident("R")
+        cursor["position"] = end
+        ctx.cursors[key] = cursor
+    return {
+        **data,
+        "items": items[start:end],
+        "complete": end == len(items),
+        "next": key,
+        "offset": start,
+        "rows": end - start,
+        "total_rows": len(items),
+        "page_bytes": size,
+        "reason": "page_limit" if key else None,
+    }
+
+
+def resume(ctx, key, rows):
+    saved = ctx.cursors.get(key) if isinstance(key, str) else None
+    if not saved:
+        saved = next((value for value in ctx.cursors.values() if value["origin"] == key), None)
+        if saved:
+            key = next(k for k, value in ctx.cursors.items() if value is saved)
+    if not saved:
+        raise Fault("unknown_cursor")
+    if ctx.cwd != saved["cwd"]:
+        raise Fault("stale_cursor")
+    ctx.recheck(saved["versions"], "stale_cursor")
+    del ctx.cursors[key]
+    return result_page(ctx, saved["data"], rows, saved)
+
+
+def key_path(ctx, key):
+    if not isinstance(key, str) or not ID.fullmatch(key):
+        raise Fault("invalid_key")
+    return ctx.state / ("key-" + digest(key.encode()) + ".json")
+
+
+def read_key(path):
+    if path.is_symlink() or path.stat().st_size > LIMITS["output"]:
+        raise Fault("invalid_journal")
+    saved = json.loads(path.read_bytes())
+    if (
+        not isinstance(saved, dict)
+        or "digest" not in saved
+        or saved.get("phase") not in ("prepared", "complete")
+    ):
+        raise Fault("invalid_journal")
+    return saved
+
+
+def receipt(ctx, key, *, forget=False):
+
+    path = key_path(ctx, key)
+    with locked(ctx):
+        if not path.exists():
+            raise Fault("unknown_key")
+        saved = read_key(path)
+        if "receipt" not in saved:
+            raise Fault("outcome_unknown", "Inspect list changes before retrying.")
+        if forget:
+            path.unlink()
+            syncdir(ctx.state)
+            return result(code="forgotten", reversible=False)
+        info = {k: v for k, v in saved["receipt"].items() if k != "items"}
+        return result([info], "receipt", recorded=saved["time"])
+
+
+def reserve(ctx, key, steps):
+    """Make an in-doubt write non-repeatable, even if the worker dies before replying."""
+
+    path = key_path(ctx, key)
+    if not any(s.spec.effect == "write" and not s.args.get("preview") for s in steps):
+        raise Fault("key_requires_write")
+    if any(s.spec.effect not in ("read", "write") for s in steps):
+        raise Fault("key_requires_local_change")
+    payload = {
+        "cwd": ctx.display(),
+        "steps": [s.typed() for s in steps],
+        "input": {"bytes": digest(ctx.input)} if isinstance(ctx.input, bytes) else ctx.input,
+    }
+    token = digest(json.dumps(payload, sort_keys=True, separators=(",", ":")).encode())
+    with locked(ctx):
+        if path.exists():
+            saved = read_key(path)
+            if saved["digest"] != token:
+                raise Fault("key_conflict")
+            if "receipt" not in saved:
+                raise Fault("outcome_unknown", "Inspect list changes before retrying.")
+            return None, {**saved["receipt"], "replayed": True}
+        files = list(ctx.state.glob("key-*.json"))
+        if len(files) >= LIMITS["receipt_keys"] or sum(f.stat().st_size for f in files) >= LIMITS["output"]:
+            raise Fault("key_limit")
+        persist(path, {"digest": token, "phase": "prepared", "time": time.time()})
+    return (path, token), None
+
+
+class Engine:
+    def __init__(self, context=None, **kwargs):
+        self.ctx = context or Context(**kwargs)
+        self.seen = set()
+        self.active = None
+        self.control_lock = threading.Lock()
+        self.controls = {}
+        self.recovery = []
+        self.inspect_journal()
+
+    def inspect_journal(self):
+        """Surface unfinished changes on the first receipt without applying user data."""
+        try:
+            self.recovery = []
+            if self.ctx.state.is_dir() and next(self.ctx.state.glob("C*.active"), None):
+
+                self.recovery = pending(self.ctx)
+        except (Fault, OSError, ValueError, KeyError, TypeError):
+            self.recovery = ["inspection_required"]
+
+    def hello(self):
+        ctx = self.ctx
+        return {
+            "status": "ok",
+            "code": "ready",
+            "language": 2,
+            "links": ctx.language.links,
+            "catalogue": ctx.language.digest,
+            "directives": len(ctx.language.specs),
+            "capabilities": list(PROTOCOL_FIELDS),
+            "limits": LIMITS,
+            "providers": sorted({s.family for s in ctx.language.specs.values()}),
+            "remote": "remote" in ctx.language.services,
+            "cwd": ctx.display(),
+            "pending_changes": self.recovery,
+        }
+
+    def run(self, text=None, **fields):
+        frame = dict(id=ident("Q"), v=2, op="submit", **({"text": text} if text is not None else {}))
+        frame.update(fields)
+        return self.request(frame)
+
+    def interrupt(self, frame):
+        """The sole input reader may signal an active request while dispatch is busy.
+
+        Acknowledgement stays on the dispatch thread, after the target's receipt.
+        Only a whole, unambiguous control request can reach this path.
+        """
+        identity = frame.get("id")
+        if not isinstance(identity, str) or not ID.fullmatch(identity) or frame.get("v") != 2:
+            return False
+        op = frame.get("op")
+        if op == "cancel" and set(frame) == COMMON | {"target"}:
+            target = frame.get("target")
+        elif op in ("submit", "call") and set(frame) == COMMON | ({"text"} if op == "submit" else {"call"}):
+            try:
+                steps = (
+                    self.ctx.language.parse(frame.get("text"))
+                    if op == "submit"
+                    else self.ctx.language.call(frame.get("call"))
+                )
+            except (Fault, ValueError, TypeError):
+                return False
+            if len(steps) != 1 or steps[0].name != "cancel request":
+                return False
+            target = steps[0].args["target"]
+        else:
+            return False
+        with self.control_lock:
+            if (
+                not self.active
+                or target != self.active
+                or identity in self.seen
+                or identity in self.controls
+                or len(self.seen) + len(self.controls) >= LIMITS["requests"]
+            ):
+                return False
+            self.controls[identity] = frame
+            self.ctx.cancel.set()
+            return True
+
+    def shutdown(self):
+        self.ctx.stop.set()
+        for entry in list(self.ctx.runs.values()):
+            entry["runner"].ctx.cancel.set()
+            if entry.get("thread"):
+                entry["thread"].join(timeout=2)
+
+    def request(self, frame, on_start=None, on_log=None):
+        ctx = self.ctx
+        started = time.perf_counter()
+        cpu_start = time.process_time()
+        request_id = frame.get("id") if isinstance(frame, dict) else None
+        try:
+            if not isinstance(request_id, str) or not ID.fullmatch(request_id):
+                raise Fault("invalid_id")
+            if request_id in self.seen:
+                raise Fault("duplicate_id")
+            if len(self.seen) >= LIMITS["requests"]:
+                raise Fault("session_limit")
+            with self.control_lock:
+                self.seen.add(request_id)
+                ctx.cancel.clear()
+                self.active = ctx.id = request_id
+            if on_start:
+                on_start()
+            ctx.begin()
+            ctx.refresh()
+            trim(ctx)
+            if frame.get("op") != "close":
+                ctx.drive(ctx.cwd)
+            response = self._handle(frame, on_log)
+        except Exception as error:  # noqa: BLE001 - isolate the provider at the request boundary
+            f = failure(error)
+            response = dict(status=f.status, code=f.code, **f.data)
+        finally:
+            with self.control_lock:
+                self.active = None
+            ctx.input = None
+        # Do not lose a denial while trying to format an unavailable working
+        # tier. No physical fallback path belongs in a protocol receipt.
+        if "cwd" not in response:
+            try:
+                response["cwd"] = ctx.display()
+            except Fault:
+                response["cwd"] = None
+        response = dict({"items": [], "steps": [], "complete": True, "next": None}, **response)
+        if self.recovery or response.get("code") == "recovery_required":
+            if response.get("code") in ("recovered", "recovery_required"):
+                self.inspect_journal()
+            response["pending_changes"] = self.recovery
+        response.update(
+            id=request_id,
+            v=2,
+            elapsed_ms=elapsed(started),
+            cpu_ms=round(1000 * (time.process_time() - cpu_start), 3),
+        )
+        try:
+            import resource
+            import sys
+
+            peak = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
+            response["peak_rss_bytes"] = peak * 1024 if sys.platform.startswith("linux") else peak
+        except (ImportError, AttributeError, OSError):
+            # Some hosts expose a namespace named resource, without getrusage.
+            pass
+        if (
+            request_id
+            and isinstance(request_id, str)
+            and response["code"] not in ("duplicate_id", "invalid_id")
+        ):
+            ctx.last = {k: v for k, v in response.items() if k != "items"}
+            ctx.receipts[request_id] = ctx.last
+            while len(ctx.receipts) > LIMITS["receipts"]:
+                ctx.receipts.popitem(last=False)
+        return response
+
+    def _handle(self, frame, on_log=None):
+        ctx = self.ctx
+        op = frame.get("op")
+        if (
+            type(frame.get("v")) is not int
+            or frame["v"] != 2
+            or not isinstance(op, str)
+            or op not in PROTOCOL_FIELDS
+            or frame.keys() - COMMON - PROTOCOL_FIELDS[op]
+            or len(encode(frame)) > LIMITS["frame"]
+        ):
+            raise Fault("invalid_request")
+        if op not in ("submit", "call", "page") and PROTOCOL_FIELDS[op] - frame.keys():
+            raise Fault("invalid_request")
+        if ctx.host and (ctx.principal[1] is None or ctx.identity() != ctx.principal) and op != "close":
+            raise Fault("session_expired", status="denied")
+        if op == "hello":
+            return self.hello()
+        if op in ("chunk", "upload", "finish"):
+            return upload(ctx, op, frame)
+        if op == "complete":
+            return {"status": "ok", "code": "completions", "items": ctx.language.complete(frame["text"])}
+        if op == "close":
+            self.shutdown()
+            return {"status": "ok", "code": "closed"}
+        if self.controls.pop(ctx.id, None) is frame:
+            return {"status": "ok", "code": "interrupt_requested"}
+        if op == "cancel":
+            raise Fault("not_running")
+        rows = frame.get("page_rows", LIMITS["page_rows"])
+        if type(rows) is not int or not 1 <= rows <= LIMITS["page_rows"]:
+            raise Fault("invalid_page_size")
+        if op == "page":
+            return resume(ctx, frame.get("cursor"), rows)
+        if frame.get("route", "directive") != "directive" or frame.get("language", 2) != 2:
+            raise Fault("invalid_route")
+        if "cwd" in frame and frame["cwd"] != ctx.display():
+            raise Fault("cwd_mismatch")
+        if "timeout_ms" in frame:
+            timeout = frame["timeout_ms"]
+            if type(timeout) is not int or not 0 < timeout <= 600000:
+                raise Fault("invalid_timeout")
+            ctx.deadline = ctx.started + timeout / 1000
+        if "upload" in frame:
+            uploaded = ctx.uploads.get(frame["upload"]) if isinstance(frame["upload"], str) else None
+            if "input" in frame or not uploaded or not uploaded["ready"]:
+                raise Fault("upload_unavailable")
+            ctx.input = bytes(uploaded["data"])
+        elif "input" in frame:
+            ctx.input = frame["input"]
+            if not isinstance(ctx.input, str):
+                raise Fault("invalid_input")
+        start = time.perf_counter()
+        steps = (
+            ctx.language.parse(frame.get("text")) if op == "submit" else ctx.language.call(frame.get("call"))
+        )
+        parse_ms = elapsed(start)
+        if len(steps) == 1 and steps[0].name == "read next page of":
+            return resume(ctx, steps[0].args["target"], rows)
+        start = time.perf_counter()
+        validate(ctx, steps)
+        bind_ms = elapsed(start)
+        reservation = None
+        if "key" in frame:
+            reservation, previous = reserve(ctx, frame["key"], steps)
+            if previous:
+                return result_page(ctx, previous, rows)
+        # Only a standalone follow can publish rows before the final result.
+        # In a chain a later step may consume or replace those rows.
+        if len(steps) == 1 and steps[0].name == "follow log":
+            ctx.emit_log = on_log
+        try:
+            response = sequence(ctx, steps, validated=True)
+        finally:
+            ctx.emit_log = None
+        response.update(parse_ms=parse_ms, bind_ms=bind_ms)
+        if reservation:
+
+            path, token = reservation
+            try:
+                with locked(ctx):
+                    record = {"digest": token, "receipt": response, "phase": "complete", "time": time.time()}
+                    budget = LIMITS["output"] - sum(
+                        p.stat().st_size for p in ctx.state.glob("key-*.json") if p != path
+                    )
+                    if len(encode(record)) > budget:
+                        # Preserve the true outcome and step receipts. A retry must
+                        # not mistake an omitted result for a complete empty read.
+                        saved = {**response, "items": [], "status": "partial", "code": "receipt_rows_omitted"}
+                        record["receipt"] = saved
+                        if len(encode(record)) > budget:
+                            raise Fault("key_limit")
+                        response["receipt_rows_omitted"] = True
+                    persist(path, record)
+            except (OSError, Fault):
+                # The effect may already have committed. Keep the original
+                # receipt and the durable prepared marker rather than rerunning.
+                response["receipt_error"] = "outcome_unknown"
+                if response["status"] == "ok":
+                    response.update(status="partial", code="receipt_unavailable")
+        return result_page(ctx, response, rows)
+
+
+def events(response, *, seq=1):
+    """Only emit whole JSON objects. Oversize rows carry contiguous byte offsets."""
+    batch, size = [], 0
+    base = {
+        "v": 2,
+        "id": response["id"],
+        "terminal": False,
+        "kind": "items",
+        "schema": response.get("schema", "record.v1"),
+        "untrusted": True,
+    }
+    maximum = LIMITS["event"] - 1024
+    for i, row in enumerate(response["items"], response.get("offset", 0)):
+        raw = encode(row)
+        if batch and size + len(raw) + 1 > maximum:
+            yield dict(base, seq=seq, items=batch)
+            batch, size, seq = [], 0, seq + 1
+        if len(raw) > maximum:
+            for start in range(0, len(raw), 22000):
+                block = raw[start : start + 22000]
+                yield dict(
+                    base,
+                    kind="fragment",
+                    row=i,
+                    offset=start,
+                    end=start + len(block) == len(raw),
+                    base64=base64.b64encode(block).decode("ascii"),
+                    seq=seq,
+                )
+                seq += 1
+        else:
+            batch.append(row)
+            size += len(raw) + 1
+    if batch:
+        yield dict(base, seq=seq, items=batch)
+        seq += 1
+    final = {k: v for k, v in response.items() if k != "items"}
+    if len(encode(final)) > maximum:
+        steps = final.pop("steps")
+        for step in steps:
+            raw = encode(step)
+            for start in range(0, len(raw), 22000):
+                block = raw[start : start + 22000]
+                yield dict(
+                    base,
+                    kind="step",
+                    step=step["step"],
+                    seq=seq,
+                    offset=start,
+                    end=start + len(block) == len(raw),
+                    base64=base64.b64encode(block).decode("ascii"),
+                )
+                seq += 1
+        final["step_frames"] = len(steps)
+    yield dict(final, kind="result", terminal=True, seq=seq)
+
+
+# Bridge the pilot's one-directive vector to the ordinary Brick call API.
+
+LEGACY_READ = {
+    "version",
+    "time",
+    "role",
+    "terminal name",
+    "python status",
+    "list python modules",
+    "list software",
+    "list drives",
+    "network",
+    "network details",
+    "dns status",
+    "firewall status",
+}
+
+
+def quote(value):
+    return '"' + value.replace('"', '""') + '"'
+
+
+def vector(language, name, args):
+    spec = language.by_name.get(name)
+    if (
+        not spec
+        or spec.family in language.services
+        or (spec.name not in LEGACY_READ and spec.effect not in ("read", "write"))
+    ):
+        raise Fault("approval_unavailable")
+    if spec.effect == "write" and not any("@preview" in s for s in spec.clauses):
+        raise Fault("preview_required")
+    for rule in spec.rules:
+        operands = iter(args)
+        values, words = {}, [spec.name]
+        for part in parts(rule):
+            if isinstance(part, str) and part.startswith("@"):
+                values[part[1:]] = True
+                continue
+            value = next(operands, None)
+            if value is None:
+                break
+            if isinstance(part, str):
+                if value.casefold() != part:
+                    break
+                words.append(part)
+            else:
+                key, typ = part
+                if typ in ("int", "natural"):
+                    if not value.isascii() or not value.isdecimal() or len(value) > 10:
+                        break
+                    words.append(value)
+                    value = int(value)
+                elif typ in ("words", "paths", "fields", "operator"):
+                    break
+                else:
+                    words.append(quote(value))
+                values[key] = value
+        else:
+            if next(operands, None) is not None or values.get("editor"):
+                continue
+            call = {"id": spec.id, "args": bind(spec, values)}
+            language.call(call)
+            return spec, call, " ".join(words)
+    raise Fault("invalid_arguments")
+
+
+@dataclass
+class Proposal:
+    command: str
+    call: dict
+    owner: tuple
+    paths: dict
+    plan: object = None
+    used: bool = False
+
+    def approve(self, engine):
+        ctx = engine.ctx
+        if self.used or self.owner != (ctx.session, ctx.principal, ctx.cwd, ctx.language.digest):
+            raise Fault("stale_approval", status="denied")
+        self.used = True
+        ctx.verify()
+        ctx.recheck(self.paths)
+        if self.plan:
+            ctx.plans[self.plan.id] = self.plan
+        try:
+            return engine.run(op="call", call=self.call)
+        finally:
+            if self.plan:
+                ctx.plans.pop(self.plan.id, None)
+
+
+def propose(engine, name, args):
+    ctx = engine.ctx
+    ctx.verify()
+    spec, call, command = vector(ctx.language, name, args)
+    owner = ctx.session, ctx.principal, ctx.cwd, ctx.language.digest
+    if spec.effect == "write":
+        preview = {"id": spec.id, "args": {**call["args"], "preview": True}}
+        receipt = engine.run(op="call", call=preview)
+        if receipt["status"] != "ok" or receipt["code"] != "preview":
+            raise Fault("preview_unavailable")
+        key = receipt["steps"][0]["plan"]
+        plan = ctx.plans.pop(key)
+        return Proposal(command, {"id": "files.apply_plan", "args": {"target": key}}, owner, {}, plan)
+    paths = {}
+    for key in ("path", "left", "right", "source"):
+        if key in call["args"]:
+            path = ctx.resolve(call["args"][key])
+            paths[path] = stamp(path)
+    return Proposal(command, call, owner, paths)
+
+
+# Adapters for Brick's shipped entry point, its GUI and existing service handlers.
+
+def legacy(ctx, name, args):
+    """Call a registered handler with its original vector; never evaluate a line."""
+    host = ctx.host
+    host.loadbrickservices()
+    spec = host.directivespec(name)
+    if not spec or not ctx.gui and not spec.get("headless"):
+        raise Fault("graphical_only")
+    if not ctx.gui and name in ("change master password", "change master name", "wait for", "follow log"):
+        raise Fault("interactive_input_required")
+    if name == "read" and args == ["-"]:
+        raise Fault("input_required")
+    if ctx.gui and name == "clear":
+        spec["handler"](args)
+        return result(code="cleared")
+    before = host.SCROLL, host.STYLES, host.DIRECTIVEACTIVE, host.DIRECTIVEFAILED
+    cwd, stdout, stderr = os.getcwd(), io.StringIO(), io.StringIO()
+    try:
+        host.SCROLL = host.GenerationDeque(maxlen=host.SCROLL_MAX)
+        host.STYLES = host.GenerationDeque(maxlen=host.SCROLL_MAX)
+        host.DIRECTIVEACTIVE, host.DIRECTIVEFAILED = True, False
+        with contextlib.redirect_stdout(stdout), contextlib.redirect_stderr(stderr):
+            os.chdir(ctx.cwd)
+            response = host.directiveresult(spec["handler"](args), name)
+        lines = list(host.SCROLL) + stdout.getvalue().splitlines()
+        status = "ok" if response["ok"] else "failed"
+        if host.SCROLL.dropped and status == "ok":
+            status = "partial"
+        return result(
+            response["items"] or [{"text": s} for s in lines],
+            response["code"],
+            status=status,
+            schema="legacy",
+            dropped=host.SCROLL.dropped,
+            data=response["data"],
+            diagnostics=stderr.getvalue()[:1024],
+        )
+    finally:
+        os.chdir(cwd)
+        host.SCROLL, host.STYLES, host.DIRECTIVEACTIVE, host.DIRECTIVEFAILED = before
+
+
+def create_engine(host, gui):
+    engine = Engine(host=host, gui=gui)
+    ctx = engine.ctx
+    ctx.legacy = lambda name, args: legacy(ctx, name, args)
+    return engine
+
+
+def tier_listing(reply):
+    last = next((s for s in reversed(reply["steps"]) if s["status"] != "skipped"), {})
+    return (
+        last.get("directive") in ("open tier", "expose tier", "open tiers", "expose tiers")
+        and last.get("code") == "listed"
+    )
+
+
+def human_reply(engine, reply):
+    # Join the pages before grouping names. The JSON protocol keeps its
+    # original order, fields and page boundaries.
+    if engine.ctx.gui and not tier_listing(reply):
+        return reply
+    while reply["next"]:
+        page = engine.run(op="page", cursor=reply["next"])
+        if page["status"] != "ok":
+            return page
+        reply["items"].extend(page["items"])
+        reply.update(
+            next=page["next"], complete=page["complete"], rows=len(reply["items"]), reason=page["reason"]
+        )
+    return reply
+
+
+def display_rows(reply):
+    """Format known schemas. Arbitrary file data never becomes display instructions."""
+    schema = reply.get("schema", "").split(".")[0]
+    if schema == "collection":
+        offset = reply.get("offset", 0)
+        for group in reply["groups"]:
+            start = group["offset"] - offset
+            end = start + group["rows"]
+            if end <= 0 or start >= len(reply["items"]):
+                continue
+            steps = reply["steps"][group["first_step"] - 1 : group["last_step"]]
+            if group["rows"]:
+                yield "> " + " then ".join(s["directive"] for s in steps)
+                yield from display_rows(
+                    {
+                        "schema": group["schema"],
+                        "steps": steps,
+                        "items": reply["items"][max(0, start) : end],
+                    }
+                )
+        return
+    last = next((s for s in reversed(reply["steps"]) if s["status"] != "skipped"), {})
+    if schema == "difference" and last.get("directive") == "compare" and "equal" in last:
+        yield "> " + last["kind"] + (" are identical" if last["equal"] else " are different")
+        for row in reply["items"]:
+            if "right" in row:
+                if row.get("diff"):
+                    yield row["diff"].rstrip("\n")
+                elif row.get("diff_omitted"):
+                    yield "> diff omitted for files over 256 KiB"
+            else:
+                yield row["state"] + "  " + row["path"]
+        return
+    if schema == "path" and tier_listing(reply):
+        # JSON stays in traversal order. Group siblings across all pages
+        # for the USB's depth-first, tier-first presentation.
+        children = {}
+        for row in reply["items"]:
+            parent = row["path"].rpartition("/")[0] if row["depth"] > 1 else None
+            children.setdefault(parent, []).append(row)
+
+        def tree(parent):
+            siblings = children.get(parent, ())
+            for row in sorted(siblings, key=lambda item: (item["kind"] != "tier", item["name"].casefold())):
+                yield "  " * (row["depth"] - 1) + row["name"]
+                if row["kind"] == "tier":
+                    yield from tree(row["path"])
+
+        for index, line in enumerate(tree(None)):
+            if index == 2000 and last["directive"] in ("open tiers", "expose tiers"):
+                yield "> stopped after 2000 items"
+                break
+            yield line
+        return
+    for row in reply["items"]:
+        if not isinstance(row, dict):
+            yield json.dumps(row, ensure_ascii=False, default=str)
+        elif schema == "schema" and "usages" in row:
+            yield row["description"]
+            yield from row["usages"]
+            if row["clauses"]:
+                yield "Optional endings   " + "   ·   ".join(c["form"] for c in row["clauses"])
+            yield "Examples"
+            for sample in row["examples"]:
+                yield "  " + sample
+        elif schema == "schema" and "name" in row:
+            yield row["name"] + ("" if row["available"] else "  (unavailable here)")
+        elif schema == "change" and "action" in row:
+            action = row["action"]
+            if last["code"] == "committed":
+                action = {"create": "created", "replace": "updated", "remove": "removed"}.get(action, action)
+            yield action + "  " + row["path"]
+            if row.get("diff"):
+                yield row["diff"].rstrip("\n")
+        elif schema == "match" and "line" in row:
+            yield f"{row['path']}  line {row['line']}, column {row['column']}"
+            for context in row["before"]:
+                yield "    " + context
+            yield "  > " + row["text"]
+            for context in row["after"]:
+                yield "    " + context
+        elif schema == "path" and "path" in row and last.get("directive") != "show details":
+            path = row["path"]
+            yield path + "/" if row.get("kind") == "tier" and not path.endswith("/") else path
+        elif schema == "operation" and "state" in row:
+            yield "  ".join(str(row[k]) for k in ("id", "name", "state") if k in row) + (
+                "  exit " + str(row["exit"]) if row.get("exit") is not None else ""
+            )
+        elif schema in ("line", "text", "log", "legacy") and "text" in row:
+            prefix = str(row["line"]) + "  " if last.get("numbered") and "line" in row else ""
+            if row.get("stream") == "stderr":
+                prefix = "stderr  "
+            yield prefix + str(row["text"])
+        elif len(row) == 1:
+            yield str(next(iter(row.values())))
+        else:
+            yield "  ".join(f"{k} {v}" for k, v in row.items() if v is not None)
+
+
+# Preserve the original Brick category order, followed by the newer families.
+HELP_ORDER = (
+    "tiers",
+    "files",
+    "inspection",
+    "development",
+    "media",
+    "operations",
+    "networking",
+    "python",
+    "rubbish",
+    "system",
+    "language",
+    "records",
+    "jobs",
+    "projects",
+    "archives",
+    "repositories",
+    "recipes",
+)
+
+
+def help_lines(ctx, reply, columns):
+    """Recreate Brick's three-column guide from the same specs as the parser.
+
+    Only presentation expands a category into rows. Protocol callers still get
+    compact categories, paged catalogue records and exact per-directive schemas.
+    """
+    from textwrap import wrap
+
+
+    columns = max(24, columns)
+    rows = reply["items"]
+    if reply["code"] == "help":
+        for row in rows:
+            title = row["name"]
+            if row["aliases"]:
+                title += "  (" + ", ".join(row["aliases"]) + ")"
+            if not row["available"]:
+                title += "  (unavailable here)"
+            yield title, True
+            for line in display_rows({**reply, "items": [row]}):
+                for part in wrap(line, width=columns, subsequent_indent="  ", break_on_hyphens=False):
+                    yield part, line == "Examples"
+        return
+
+    categories = dict.fromkeys(HELP_ORDER)
+    names = None if reply["code"] == "categories" else {row["name"] for row in rows}
+    for spec in ctx.language.specs.values():
+        if names is not None and spec.name not in names:
+            continue
+        if not categories.get(spec.category):
+            categories[spec.category] = []
+        summary = brief(spec)
+        if not available(ctx, spec):
+            summary += " (unavailable here)"
+        categories[spec.category].append((spec.name, ", ".join(spec.aliases), summary))
+    yield "> available directives", False
+    for category, records in categories.items():
+        if not records:
+            continue
+        yield "", False
+        yield category, True
+        yield "", False
+        headings = ("directive", "aliases", "description")
+        first = max(len(headings[0]), *(len(row[0]) for row in records))
+        second = max(len(headings[1]), *(len(row[1]) for row in records))
+        indent = first + second + 4
+        # In a very narrow split, put the explanation on its own indented
+        # line. Reflow words without letting them drift under the aliases.
+        stacked = columns - indent < 21
+        for index, (name, aliases, detail) in enumerate([headings, *records]):
+            label = f"{name:<{first}}  {aliases:<{second}}"
+            if stacked:
+                for part in wrap(label.rstrip(), columns):
+                    yield part, not index
+                for part in wrap(detail, columns - 2, break_on_hyphens=False):
+                    yield "  " + part, not index
+            else:
+                for number, part in enumerate(wrap(detail, columns - indent, break_on_hyphens=False)):
+                    yield (" " * indent if number else label + "  ") + part, not index
+            if not index:
+                yield "", False
+    yield "", False
+
+
+def render(host, reply, *, context=None, columns=110):
+    """GUI rendering never participates in deciding success."""
+    if reply.get("pending_changes"):
+        host.guiprint("> interrupted changes · list changes or recover changes", colour=host.ERRORCOLOUR)
+    if (
+        context is not None
+        and reply["status"] == "ok"
+        and len(reply["steps"]) == 1
+        and reply["steps"][0]["directive"] == "help"
+        and reply["code"] in ("categories", "catalogue", "help")
+    ):
+        for text, bold in help_lines(context, reply, columns):
+            host.guiprint(text, bold=bold)
+    else:
+        for text in display_rows(reply):
+            host.guiprint(text)
+    for step in reply["steps"]:
+        if step.get("plan"):
+            host.guiprint("> plan " + step["plan"])
+        if step.get("change"):
+            host.guiprint("> change " + step["change"])
+        if step["code"] == "different" and step["directive"] == "compare" and step is reply["steps"][-1]:
+            continue
+        if step["status"] != "ok":
+            problem = step.get("message") or step["code"].replace("_", " ")
+            if step.get("path"):
+                problem += "  " + step["path"]
+            host.guiprint(
+                "> " + step["directive"] + "  " + problem,
+                colour=host.ERRORCOLOUR if step["status"] != "skipped" else host.TEXTCOLOUR,
+            )
+    if reply["status"] != "ok" and not reply["steps"]:
+        host.guiprint(
+            "> " + (reply.get("message") or reply["code"].replace("_", " ")), colour=host.ERRORCOLOUR
+        )
+    elif (
+        not reply["items"]
+        and reply["status"] == "ok"
+        and reply["code"] not in ("cleared", "equal")
+        and not (reply["steps"] and reply["steps"][-1]["directive"] == "follow log")
+        and not tier_listing(reply)
+    ):
+        host.guiprint("> " + reply["code"].replace("_", " "))
+    if reply["next"]:
+        host.guiprint("> read next page of " + reply["next"])
+
+
+def gui(engine, text, *, call=None):
+    ctx = engine.ctx
+    host = ctx.host
+    ctx.cwd = Path.cwd()
+    if call is None:
+        reply = engine.run(text)
+    else:
+        reply = engine.run(op="call", call=call)
+    if ctx.cwd != Path.cwd():
+        os.chdir(ctx.cwd)
+        host.DRIVENUMBER = ctx.drive(ctx.cwd)
+    width = getattr(getattr(host, "gfx", None), "_xres", 0)
+    margin = sum(getattr(host, key, 0) for key in ("LEFTPAD", "SCROLLBAR_WIDTH", "SCROLLBAR_MARGIN"))
+    columns = (width - margin) // max(1, getattr(host, "SPACEW", 1)) if width else 110
+    reply = human_reply(engine, reply)
+    render(host, reply, context=ctx, columns=columns)
+    return {"ok": reply["status"] == "ok", "code": reply["code"], "data": reply, "items": reply["items"]}
+
+
+def execute(engine, text, *, setup_ms=None):
+    with contextlib.redirect_stdout(sys.stderr):
+        reply = engine.run(text)
+    reply.update(
+        import_ms=getattr(engine.ctx.host, "BRICKIMPORTMS", None),
+        setup_ms=setup_ms,
+        format=2,
+        passed=reply["status"] == "ok",
+    )
+    if reply["next"]:
+        reply.update(next=None, reason="use_session_for_paging", passed=False)
+        if reply["status"] == "ok":
+            reply.update(status="partial", code="session_required_for_paging")
+    print(json.dumps(reply, ensure_ascii=True, separators=(",", ":"), default=str))
+    if reply["passed"]:
+        return 0
+    if not reply["steps"] and reply["status"] == "failed":
+        return 2
+    return {"denied": 3, "timed_out": 4, "cancelled": 5, "needs_approval": 6}.get(reply["status"], 1)
+
+
+def dispatch_frame(session, engine, frame):
+    encoded_bytes, encode_ns = 0, 0
+
+    def send(value):
+        nonlocal encoded_bytes, encode_ns
+        if value["terminal"]:
+            value["encode_before_final_ms"] = round(encode_ns / 1e6, 3)
+            value["bytes_before_final"] = encoded_bytes
+        started_ns = time.perf_counter_ns()
+        raw = encode(value)
+        encoded_bytes += len(raw) + 1
+        encode_ns += time.perf_counter_ns() - started_ns
+        print(raw.decode(), file=session.output, flush=True)
+
+    identity = frame.get("id")
+    started = False
+
+    def start():
+        nonlocal started
+        send({"v": 2, "id": identity, "kind": "started", "terminal": False, "seq": 0})
+        started = True
+
+    sent = size = 0
+    seq = 1
+
+    def on_log(row):
+        # Stream the first page with the same size and fragmentation rules
+        # as a normal reply. Later pages remain available through the cursor.
+        nonlocal sent, size, seq
+        size += len(encode(row)) + 1
+        if sent >= frame.get("page_rows", LIMITS["page_rows"]) or (sent and size > LIMITS["page"]):
+            return
+        chunk = {"id": identity, "schema": "log.v1", "items": [row], "offset": sent}
+        for event in events(chunk, seq=seq):
+            if not event["terminal"]:
+                send(event)
+                seq += 1
+        sent += 1
+
+    reply = engine.request(frame, on_start=start, on_log=on_log)
+    if not started:
+        start()
+    if sent:
+        # A cancellation after live output must still acknowledge those rows.
+        reply = dict(reply, items=[], rows=sent)
+    for event in events(reply, seq=seq):
+        send(event)
+    return reply["code"] != "closed"
+
+
 # execute main
 if __name__ == '__main__':
 
@@ -22729,7 +32285,6 @@ if __name__ == '__main__':
 
     if len(sys.argv) >= 3 and str(sys.argv[1]).strip().lower() == "--directive":
 
-        from brickcore.approvals import quote
         initial = sys.argv[2]
         if len(sys.argv) > 3:
             initial += ' ' + ' '.join(quote(value) for value in sys.argv[3:])

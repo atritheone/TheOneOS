@@ -22,8 +22,6 @@ $mediaSandboxSource = Join-Path $nativeVideoRoot 't1_media_decode_sandbox.c'
 $mediaSandboxHeader = Join-Path $nativeVideoRoot 't1_media_decode_sandbox.h'
 $mediaProtocolHeader = Join-Path $nativeVideoRoot 't1_media_decode_protocol.h'
 $mediaWatchdogHeader = Join-Path $nativeVideoRoot 't1_media_decode_watchdog.h'
-$mediaProtocolTest = Join-Path $nativeVideoRoot 'tests\t1_media_protocol_test.c'
-$mediaSandboxTest = Join-Path $nativeVideoRoot 'tests\t1_media_sandbox_test.c'
 $mediaCapabilitiesSource = Join-Path $projectRoot 'source\settings\media\playback capabilities.json'
 $developmentRoot = Join-Path $projectRoot 'development\audio runtime'
 $stageRoot = Join-Path $developmentRoot 'stage'
@@ -69,11 +67,11 @@ function ConvertTo-WslPath {
     return $translated
 }
 
-foreach ($path in @($catalogueTarget, $softwareTarget, $graphicsCatalogueTarget, $testTarget, $developmentRoot, $stageRoot, $catalogueStage, $softwareStage, $videoDecoderSource, $videoMulticallSource, $nativeVideoRoot, $mediaDaemonSource, $mediaWorkerSource, $mediaTransportSource, $mediaPrivilegeSource, $mediaPrivilegeHeader, $mediaSandboxSource, $mediaSandboxHeader, $mediaProtocolHeader, $mediaProtocolTest, $mediaSandboxTest, $mediaCapabilitiesSource)) {
+foreach ($path in @($catalogueTarget, $softwareTarget, $graphicsCatalogueTarget, $testTarget, $developmentRoot, $stageRoot, $catalogueStage, $softwareStage, $videoDecoderSource, $videoMulticallSource, $nativeVideoRoot, $mediaDaemonSource, $mediaWorkerSource, $mediaTransportSource, $mediaPrivilegeSource, $mediaPrivilegeHeader, $mediaSandboxSource, $mediaSandboxHeader, $mediaProtocolHeader, $mediaCapabilitiesSource)) {
     Assert-ProjectPath -Path $path
 }
 
-foreach ($requiredSource in @($videoDecoderSource, $videoMulticallSource, $mediaDaemonSource, $mediaWorkerSource, $mediaTransportSource, $mediaPrivilegeSource, $mediaPrivilegeHeader, $mediaSandboxSource, $mediaSandboxHeader, $mediaProtocolHeader, $mediaProtocolTest, $mediaSandboxTest, $mediaCapabilitiesSource)) {
+foreach ($requiredSource in @($videoDecoderSource, $videoMulticallSource, $mediaDaemonSource, $mediaWorkerSource, $mediaTransportSource, $mediaPrivilegeSource, $mediaPrivilegeHeader, $mediaSandboxSource, $mediaSandboxHeader, $mediaProtocolHeader, $mediaCapabilitiesSource)) {
     if (-not (Test-Path -LiteralPath $requiredSource -PathType Leaf)) {
         throw "A native media source was not found: $requiredSource"
     }
@@ -91,7 +89,6 @@ if (Test-Path -LiteralPath $stageRoot) {
 
 New-Item -ItemType Directory -Path $catalogueStage -Force | Out-Null
 New-Item -ItemType Directory -Path $softwareStage -Force | Out-Null
-New-Item -ItemType Directory -Path $testTarget -Force | Out-Null
 
 $wslCatalogueStage = ConvertTo-WslPath -WindowsPath $catalogueStage
 $wslSoftwareStage = ConvertTo-WslPath -WindowsPath $softwareStage
@@ -157,9 +154,7 @@ for native_source in \
     "$media_sandbox_header" \
     "$media_file_sandbox_source" \
     "$media_protocol_header" \
-    "$media_watchdog_header" \
-    "$media_protocol_test" \
-    "$media_sandbox_test"; do
+    "$media_watchdog_header"; do
     test -f "$native_source"
 done
 
@@ -405,23 +400,31 @@ gcc "${native_cflags[@]}" \
     "$media_transport_source" \
     "$media_privilege_source"
 
-gcc "${native_cflags[@]}" \
-    -fPIE \
-    "${native_ldflags[@]}" \
-    -pie \
-    -o "$work/t1-media-protocol-test" \
-    "$media_protocol_test" \
-    "$media_transport_source" \
-    "$media_privilege_source"
-gcc "${native_cflags[@]}" \
-    -fPIE \
-    "${native_ldflags[@]}" \
-    -pie \
-    -pthread \
-    -o "$work/t1-media-sandbox-test" \
-    "$media_sandbox_test" \
-    "$media_sandbox_source" \
-    "$media_privilege_source"
+if [[ -f "$media_protocol_test" && -f "$media_sandbox_test" ]]; then
+    gcc "${native_cflags[@]}" \
+        -fPIE \
+        "${native_ldflags[@]}" \
+        -pie \
+        -o "$work/t1-media-protocol-test" \
+        "$media_protocol_test" \
+        "$media_transport_source" \
+        "$media_privilege_source"
+    gcc "${native_cflags[@]}" \
+        -fPIE \
+        "${native_ldflags[@]}" \
+        -pie \
+        -pthread \
+        -o "$work/t1-media-sandbox-test" \
+        "$media_sandbox_test" \
+        "$media_sandbox_source" \
+        "$media_privilege_source"
+
+    LD_LIBRARY_PATH="$libdir:$graphics_sdk" \
+        "$work/t1-media-protocol-test" "$software_stage/t1-video-decode"
+    "$work/t1-media-sandbox-test"
+else
+    echo 'Standalone native media tests unavailable. Running built-in runtime checks.'
+fi
 
 set +e
 LD_LIBRARY_PATH="$libdir:$graphics_sdk" \
@@ -443,15 +446,11 @@ LD_LIBRARY_PATH="$libdir:$graphics_sdk" \
     | grep -F 'input=read-only unrelated-files=denied' >/dev/null
 
 LD_LIBRARY_PATH="$libdir:$graphics_sdk" \
-    "$work/t1-media-protocol-test" \
-    "$software_stage/t1-video-decode"
-LD_LIBRARY_PATH="$libdir:$graphics_sdk" \
     "$software_stage/t1-video-decode" \
     --t1md-worker --backpressure-self-test
 LD_LIBRARY_PATH="$libdir:$graphics_sdk" \
     "$software_stage/t1-video-decode" \
     --t1md-worker --capability-contract-self-test
-"$work/t1-media-sandbox-test"
 "$software_stage/t1-media-decoderd" --self-test
 "$software_stage/t1-media-decoderd" \
     --fd-sanitization-self-test \

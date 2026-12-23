@@ -11,10 +11,6 @@ $licensePath = Join-Path $outputDirectory 'roothealth.COPYING'
 $sourceBundlePath = Join-Path $outputDirectory 'roothealth-source.tar.gz'
 $linkedInputsPath = Join-Path $outputDirectory 'roothealth-linked-inputs.manifest'
 $obsoleteArchivePath = Join-Path $outputDirectory 'roothealth-upstream.tar.gz'
-$contractPath = Join-Path $projectRoot 'source\entry\roothealth\REPAIR-CONTRACT.md'
-$rolloutPath = Join-Path $projectRoot 'source\entry\roothealth\ROLLOUT-v0.5.2.md'
-$qualificationPath = Join-Path $projectRoot 'source\entry\roothealth\QUALIFICATION-v0.5.2.md'
-$failureTaxonomyPath = Join-Path $projectRoot 'source\entry\roothealth\FAILURE-TAXONOMY-v1.md'
 $checkerVersion = '0.5.2'
 $upstreamCommit = 'd4f481df6926557f7b18b471a43313652dec6f7e'
 
@@ -33,12 +29,7 @@ if (-not (Get-Command wsl.exe -ErrorAction SilentlyContinue)) {
 foreach ($required in @(
     (Join-Path $engineSource 'configure.ac'),
     (Join-Path $engineSource 'autogen.sh'),
-    (Join-Path $engineSource 'COPYING'),
     (Join-Path $engineSource 'src\roothealth_repair_main.c'),
-    $contractPath,
-    $rolloutPath,
-    $qualificationPath,
-    $failureTaxonomyPath,
     $PSCommandPath
 )) {
     if (-not (Test-Path -LiteralPath $required -PathType Leaf)) {
@@ -64,11 +55,6 @@ $wslLicense = ConvertTo-WslPath $licensePath
 $wslBundle = ConvertTo-WslPath $sourceBundlePath
 $wslLinkedInputs = ConvertTo-WslPath $linkedInputsPath
 $wslRecipe = ConvertTo-WslPath $PSCommandPath
-$wslContract = ConvertTo-WslPath $contractPath
-$wslRollout = ConvertTo-WslPath $rolloutPath
-$wslQualification = ConvertTo-WslPath $qualificationPath
-$wslFailureTaxonomy = ConvertTo-WslPath $failureTaxonomyPath
-
 $buildCommand = @'
 set -euo pipefail
 source_tree=$1
@@ -77,11 +63,6 @@ license_output=$3
 bundle_output=$4
 linked_inputs_output=$5
 recipe=$6
-contract=$7
-rollout=$8
-qualification=$9
-failure_taxonomy=${10}
-
 export LC_ALL=C SOURCE_DATE_EPOCH=0
 umask 022
 for command_name in autoreconf make gcc strip readelf file tar gzip sha256sum find cp; do
@@ -105,15 +86,14 @@ trap cleanup EXIT
 trap 'exit 130' HUP INT TERM
 
 mkdir -p "$work/build" "$work/bundle/roothealth-source"
-cp -a -- "$source_tree/." "$work/build/"
-cp -a -- "$source_tree/." "$work/bundle/roothealth-source/engine/"
-for tree in "$work/build" "$work/bundle/roothealth-source/engine"; do
-    if [ -f "$tree/Makefile" ]; then
-        make -C "$tree" distclean >/dev/null 2>&1 || true
-    fi
-    find "$tree" -type d \( -name .deps -o -name .libs \) -prune -exec rm -rf -- {} +
-    find "$tree" -type f \( -name '*.o' -o -name '*.lo' -o -name '*.la' -o -name '*.pyc' \) -delete
-done
+# Stage the engine sources explicitly so a developer's local tests,
+# notes and generated Autotools files cannot enter the source bundle.
+(
+    cd "$source_tree"
+    tar -cf - Makefile.am configure.ac autogen.sh m4/.gitkeep \
+        include/{Makefile.am,*.h} libntfs/{Makefile.am,*.c} src/{Makefile.am,*.c,*.h,*.def}
+) | tar -xf - -C "$work/build"
+cp -a -- "$work/build" "$work/bundle/roothealth-source/engine"
 
 cd "$work/build"
 autoreconf -fi >/dev/null
@@ -175,15 +155,10 @@ while IFS= read -r linked_source; do
 done < "$linked_inputs_tmp"
 
 cp -- src/roothealth "$output_tmp"
-cp -- COPYING "$license_tmp"
+cp -- /usr/share/common-licenses/GPL-2 "$license_tmp"
 chmod 0755 "$output_tmp"
 chmod 0644 "$license_tmp"
 cp -- "$recipe" "$work/bundle/roothealth-source/build-roothealth.ps1"
-mkdir -p "$work/bundle/roothealth-source/resource"
-cp -- "$contract" "$work/bundle/roothealth-source/resource/REPAIR-CONTRACT.md"
-cp -- "$rollout" "$work/bundle/roothealth-source/resource/ROLLOUT-v0.5.2.md"
-cp -- "$qualification" "$work/bundle/roothealth-source/resource/QUALIFICATION-v0.5.2.md"
-cp -- "$failure_taxonomy" "$work/bundle/roothealth-source/resource/FAILURE-TAXONOMY-v1.md"
 cp -- "$work/roothealth.link.map" "$work/bundle/roothealth-source/roothealth.link.map"
 (
     cd "$work/bundle/roothealth-source"
@@ -205,7 +180,7 @@ sha256sum "$output" "$license_output" "$bundle_output" "$linked_inputs_output"
 
 $normalizedBuildCommand = $buildCommand.Replace("`r", '') + "`n# end"
 $normalizedBuildCommand | & wsl.exe -d Ubuntu -u root --exec bash -s -- `
-    $wslSource $wslBinary $wslLicense $wslBundle $wslLinkedInputs $wslRecipe $wslContract $wslRollout $wslQualification $wslFailureTaxonomy
+    $wslSource $wslBinary $wslLicense $wslBundle $wslLinkedInputs $wslRecipe
 if ($LASTEXITCODE -ne 0) {
     throw "RootHealth production build failed (exit code $LASTEXITCODE)."
 }
