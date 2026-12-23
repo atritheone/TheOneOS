@@ -23680,6 +23680,8 @@ def entries(original=(), *, windows=False):
             "giving files @files",
             "giving locations @locations",
             "giving enclosing definitions @enclosing",
+            *(("giving implementations @implementations", "giving signatures @signatures",
+               "if changed @conditional", "giving changes @delta", "giving updates @updates") if windows else ()),
             LIMIT,
         ),
         "match",
@@ -23725,6 +23727,7 @@ def entries(original=(), *, windows=False):
             "expecting {matches:int} matches",
             "once per file @once",
             "checking syntax @syntax",
+            *(("showing differences @differences",) if windows else ()),
         ),
     )
     add(
@@ -23893,6 +23896,11 @@ def entries(original=(), *, windows=False):
     add("copy to clipboard", accepts=stream, effect="gui")
     add("remember as", DIRECTIVE_NAME, ("without output @quiet",), accepts=stream, effect="session")
     add("show value", DIRECTIVE_NAME, ("twice @twice",))
+    if windows:
+        add("check value", DIRECTIVE_NAME, description="Recheck the source of a saved snapshot.")
+        add("refresh value", DIRECTIVE_NAME, effect="session", description="Refresh a saved read-only query.")
+        add("from", ("last result @last", "request " + TARGET, DIRECTIVE_NAME + " if current @current"),
+            description="Reuse completed rows or require a fresh named value.")
     add("forget value", DIRECTIVE_NAME, effect="session")
 
     family = "jobs"
@@ -23957,10 +23965,29 @@ def entries(original=(), *, windows=False):
         "check syntax",
     ):
         add(name, ("", PATH) if name in ("show project", "check project") else PATH, output="diagnostic")
+    conditional = ("if changed @conditional", "giving changes @delta", "giving updates @updates") if windows else ()
+    if windows:
+        add("read context for", "{symbols:words} in " + PATH,
+            ("to depth {depth:natural}", "including callers @callers", "including dependencies @dependencies",
+             "including constants @constants", "including references @references",
+             "including implementations @implementations", "within {budget:int} tokens", *conditional),
+            aliases=("inspect",), description="Read Python definitions with lexical dependencies and optional callers.")
+        for name in ("show signatures of", "show public definitions in"):
+            add(name, ("{symbol:word} in " + PATH, PATH), conditional,
+                description="Show qualified Python declarations and signatures.")
+        for kind in ("definition", "class", "method"):
+            add("read changes to " + kind, "{symbol:word} in " + PATH, output="difference",
+                description="Compare with a completed declaration read.")
+        for kind in ("outline", "dependencies"):
+            add("show changes to " + kind + " of", ("{symbol:word} in " + PATH, PATH),
+                output="diagnostic", description="Compare Python structure with a completed inspection.")
+        add("verify change", TARGET, ("checking syntax @syntax",), description="Verify a committed revision.")
+        add("show affected definitions for change", TARGET, description="List Python declarations touched by an edit.")
     for name in ("show outline of", "show dependencies of"):
-        add(name, ("{symbol:word} in " + PATH, PATH), output="diagnostic")
+        add(name, ("{symbol:word} in " + PATH, PATH), conditional, output="diagnostic")
     for name in ("read definition", "read class", "read method", "find callers of"):
-        add(name, "{symbol:word} in " + PATH, output="symbol" if name == "find callers of" else "line",
+        clauses = ("giving definitions @implementations", *conditional) if windows and name == "find callers of" else conditional
+        add(name, "{symbol:word} in " + PATH, clauses, output="symbol" if name == "find callers of" else "line",
             description=("Locate Python call sites by lexical name." if name == "find callers of" else
                          "Read a Python declaration by simple or qualified name, including decorators."),
             examples=(name + (" Server.call" if name == "read method" else " Server") + " in mcp.py",))
@@ -24391,9 +24418,12 @@ def bind(spec, args):
             raise Fault("conflicting_clauses")
     if spec.name == "read" and args.get("conditional") and args.keys() - {"path", "conditional"}:
         raise Fault("conflicting_clauses")
-    if spec.name == "search" and {"locations", "files", "enclosing"} & args.keys():
-        if "path" not in args or len({"locations", "files", "enclosing", "context"} & args.keys()) != 1:
+    projections = {"locations", "files", "enclosing", "implementations", "signatures"}
+    if spec.name == "search" and projections & args.keys():
+        if "path" not in args or len((projections | {"context"}) & args.keys()) != 1:
             raise Fault("conflicting_clauses")
+    if len({"conditional", "delta", "updates"} & args.keys()) > 1:
+        raise Fault("conflicting_clauses")
     if args.get("from", 0) > args.get("to", 2**31) or args.get("byte", 0) > args.get("end", 2**31):
         raise Fault("invalid_range")
     if "format" in args and args["format"].casefold() not in (
@@ -24566,6 +24596,33 @@ def query_words(words):
     return words
 
 
+def inspection_words(words):
+    """Expand Lintel shorthands before normal binding and authorization."""
+    keys = [w.key for w in words]
+
+    def phrase(text, position):
+        at = words[position]
+        return [Token(s, at.start, at.end) for s in text.split()]
+
+    if keys[0] == "in" and keys[2:3] == ["inspect"]:
+        end = next((i for i in range(3, len(keys)) if keys[i] in ("to", "including", "within", "if", "giving")),
+                   len(keys))
+        words = (phrase("inspect", 0) + words[3:end] + phrase("in", end-1)
+                 + [Token(words[1].text, words[end-1].start, words[end-1].end, words[1].quoted)] + words[end:])
+        keys = [w.key for w in words]
+    if keys[:3] == ["inspect", "references", "to"]:
+        return phrase("find references to", 0) + words[3:]
+    if keys[:1] == ["inspect"] or keys[:3] == ["read", "context", "for"]:
+        for i in range(2, len(keys) - 1):
+            if keys[i-2:i+2] == ["including", "callers", "and", "dependencies"]:
+                return words[:i] + phrase("including", i) + words[i+1:]
+    if keys[:1] == ["from"] and keys[2:3] == ["show"]:
+        return words[:2] + inspection_words(phrase("summarize", 2) + words[3:])
+    if keys[0] == "summarize" and len(keys) >= 4 and keys[1] != "by" and keys[-2] == "by":
+        return words[:1] + words[-2:] + phrase("giving", 1) + words[1:-2]
+    return words
+
+
 class Language:
     links = LINKS
 
@@ -24661,7 +24718,12 @@ class Language:
 
     def parse(self, text, *, parameters=None):
         result, words, link = [], [], "start"
-        for token in [*tokens(text, comparisons=True), Token(";", len(text), len(text))]:
+        stream = list(tokens(text, comparisons=True))
+        if ("read context for" in self.by_name and len(stream) == 6 and stream[0].key == "in"
+                and [w.key for w in stream[2:]] == ["show", "outline", "and", "dependencies"]):
+            stream = [Token(word, 0, len(text)) if isinstance(word, str) else word for word in
+                      ("show", "outline", "of", stream[1], "also", "show", "dependencies", "of", stream[1])]
+        for token in [*stream, Token(";", len(text), len(text))]:
             if token.key not in LINKS:
                 if token.key in ("<", ">") and not (
                     link == "then" and len(words) == 2 and words[0].key == "where"
@@ -24676,7 +24738,12 @@ class Language:
                 if token.key != ";" or link in ("then", "also", "otherwise"):
                     raise Fault("missing_step", span=[token.start, token.end])
                 continue
-            if words[0].key == "from" and len(words) >= 3:
+            if "read context for" in self.by_name:
+                words = inspection_words(words)
+            reuse = ("from" in self.by_name and len(words) >= 3 and (
+                [w.key for w in words[1:3]] == ["last", "result"] or words[1].key == "request"
+                or [w.key for w in words[2:4]] == ["if", "current"]))
+            if words[0].key == "from" and len(words) >= 3 and not reuse:
                 if link not in ("start", "also", ";") or words[1].parameter:
                     raise Fault("invalid_arguments")
                 source = self.by_name["show value"]
@@ -28518,7 +28585,10 @@ def grouped(ctx, a, incoming):
             try:
                 if "operator" in a and not satisfies(row, a):
                     continue
-                k = cell(row, a, "group") if "group" in a else None
+                if a.get("group") == "extension" and ctx.incoming_schema == "path" and "name" in row:
+                    k = Path(row["name"]).suffix
+                else:
+                    k = cell(row, a, "group") if "group" in a else None
                 if "groups" in a and group_key(k) not in groups:
                     continue
                 state = ensure(k)
@@ -31464,7 +31534,8 @@ def explain(ctx, name, a):
         topic = a["topic"].casefold()
         if name == "help" and topic == "agents":
             return result([dict(AGENT_GUIDE)], "help")
-        if name=="help" and topic in ("queries","record queries","from"):
+        if name == "help" and (topic in ("queries", "record queries")
+                               or topic == "from" and topic not in ctx.language.by_name):
             return result([dict(QUERY_GUIDE)],"help")
         spec = language.by_name.get(topic)
         if spec:
@@ -31583,7 +31654,9 @@ def validate(ctx, steps):
             raise Fault("unknown_value", span=step.span)
         if step.name == "read next page of" and len(steps) > 1:
             raise Fault("page_request_required", span=step.span)
-        if step.name == "read" and step.args.get("conditional") and len(steps) > 1:
+        if ({"conditional", "delta", "updates"} & step.args.keys() or step.name.startswith(
+                ("read changes to definition", "read changes to method", "read changes to class",
+                 "show changes to outline", "show changes to dependencies"))) and len(steps) > 1:
             raise Fault("standalone_read_required", span=step.span)
         if step.name == "cancel request" and len(steps) > 1:
             raise Fault("control_frame_required", span=step.span)
@@ -32434,7 +32507,7 @@ def upload(ctx, op, frame):
     return {"status": "ok", "code": op, "upload": key, "index": ctx.uploads[key]["next"]}
 
 
-def result_page(ctx, data, rows=200, cursor=None, baseline=None):
+def result_page(ctx, data, rows=200, cursor=None, baseline=None, inspection=None):
     items = data["items"]
     start = cursor["position"] if cursor else 0
     end, size = start, 0
@@ -32462,6 +32535,7 @@ def result_page(ctx, data, rows=200, cursor=None, baseline=None):
                 "versions": dict(ctx.versions),
                 "origin": ctx.id,
                 "baseline": baseline,
+                "inspection": inspection,
                 "bytes": len(encode(items)),
                 "expires": time.monotonic() + LIMITS["retention"],
             }
@@ -32477,6 +32551,8 @@ def result_page(ctx, data, rows=200, cursor=None, baseline=None):
         remember_read(ctx, cursor["origin"], cursor["baseline"])
     elif baseline:
         remember_read(ctx, ctx.id, baseline)
+    if not key and (saved := cursor.get("inspection") if cursor else inspection):
+        ctx.inspections.commit(cursor["origin"] if cursor else ctx.id, saved)
     return {
         **data,
         "items": items[start:end],
@@ -32840,6 +32916,9 @@ class Engine:
         # Incremental rows are provisional until the terminal receipt. Only
         # the final reader of a strictly read-only chain may expose them.
         if frame.get("stream_rows"):
+            if any({"conditional", "updates", "delta"} & step.args.keys()
+                   or step.name.startswith(("show changes to ", "read changes to ")) for step in steps):
+                raise Fault("standalone_read_required")
             if (frame["stream_rows"] is not True or reservation or any(
                     step.spec.effect != "read" or step.link not in ("start", "then") for step in steps)):
                 raise Fault("stream_requires_read")
@@ -32879,7 +32958,21 @@ class Engine:
                 if response["status"] == "ok":
                     response.update(status="partial", code="receipt_unavailable")
         baseline = read_baseline(ctx, steps, response) if not reservation and not frame.get("stream_rows") else None
-        return result_page(ctx, response, rows, baseline=baseline)
+        if len(steps) == 1 and steps[0].args.get("differences") and response["code"] == "committed":
+            # A failed verification must never turn a committed edit into a failed write.
+            receipt = response["steps"][0]
+            try:
+                differences = list(change_differences(ctx, receipt["change"]))
+                if len(encode(differences)) <= LIMITS["page"]:
+                    receipt["differences"] = differences
+                else:
+                    receipt["differences_omitted"] = "page_limit"
+            except Exception as exc:
+                receipt["differences_omitted"] = failure(exc).code
+        inspection = None
+        if hasattr(ctx, "inspections") and not reservation and not frame.get("stream_rows"):
+            inspection = ctx.inspections.prepare(ctx, steps, response)
+        return result_page(ctx, response, rows, baseline=baseline, inspection=inspection)
 
 
 def events(response, *, seq=1, encoded=None):

@@ -69,6 +69,10 @@ def data(result, last):
     name = last["directive"]
     if not rows:
         return {"items": []}
+    if last["code"] in ("relocated", "differences"):
+        return {"changes": rows}
+    if last["code"] == "verified":
+        return records([dict(r, path=relative(r["path"], cwd)) for r in rows])
     if name in LOCATION:
         return {"cwd": cwd}
     if name in ("check file", "check path", "check tier"):
@@ -109,7 +113,8 @@ def data(result, last):
 
 def details(step):
     fields = {k: v for k, v in step.items() if k not in STEP}
-    if step["directive"] in ("read", "read definition", "read class", "read method"):
+    if step["directive"] in ("read", "read definition", "read class", "read method",
+                             "read changes to definition", "read changes to class", "read changes to method"):
         for key in ("path", "revision", "encoding", "numbered"):
             fields.pop(key, None)
     if step["directive"] == "search":
@@ -119,11 +124,16 @@ def details(step):
             del fields["skipped"]
     if step["directive"] in ("check file", "check path", "check tier"):
         fields.pop("value", None)
-    if (step["directive"] in PROJECTS or step["directive"] == "find callers of") and fields.get("failures") == 0:
+    if (step["directive"] in PROJECTS or step["directive"] in (
+            "find callers of", "show changes to outline of", "show changes to dependencies of")
+            ) and fields.get("failures") == 0:
         for key in ("checked", "failures", "resolution"):
             fields.pop(key, None)
     if fields.get("exhausted") is True:
         del fields["exhausted"]
+    if step["directive"] == "from" and step["code"] == "snapshot":
+        fields.pop("age_seconds", None)
+        fields.pop("snapshot", None)
     return fields
 
 
@@ -180,7 +190,7 @@ def project(result, undo=None):
     return out
 
 
-def collection(result):
+def collection(result, parts=None):
     """Project ordered 'also' branches separately. Offsets in groups are global."""
     if (result.keys() - ENVELOPE - {"groups"} or result["status"] != "ok"
             or result["schema"] != "collection.v1" or result["code"] != "collected"
@@ -213,6 +223,13 @@ def collection(result):
         answer = project(branch)
         if answer is branch:
             return None
+        if (paged and rows and steps[-1]["directive"] in ("read definition", "read method", "read class")
+                and branch["schema"] == "line.v1" and set(answer) == {"columns", "rows"}
+                and all(set(r) == {"name", "line", "text"} and r["name"] == rows[0]["name"]
+                        and r["line"] == rows[0]["line"] + i for i, r in enumerate(rows))):
+            answer = dict(name=rows[0]["name"], first=rows[0]["line"], lines=[r["text"] for r in rows])
+        if parts is not None and not paged:
+            parts.append((branch, answer))
         if answer == {"items": rows} or (len(rows) == 1 and answer == rows[0]):
             answer = rows
         if paged:

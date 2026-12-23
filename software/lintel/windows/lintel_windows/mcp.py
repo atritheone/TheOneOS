@@ -57,6 +57,16 @@ READS = {
         "read method",
         "read class",
         "find callers of",
+        "read context for",
+        "show signatures of",
+        "show public definitions in",
+        "read changes to definition",
+        "read changes to class",
+        "read changes to method",
+        "show changes to outline of",
+        "show changes to dependencies of",
+        "verify change",
+        "show affected definitions for change",
         "check syntax",
     },
     "system": {"calculate", "show time"},
@@ -71,7 +81,8 @@ READS = {
         "list windows connections",
     },
 }
-SESSION = {"change tier", "return to previous tier", "remember as", "forget value"}
+SESSION = {"change tier", "return to previous tier", "remember as", "forget value", "refresh value"}
+JOURNAL = {"show differences for change", "verify change", "show affected definitions for change"}
 WRITES = {
     "create",
     "create tier",
@@ -114,7 +125,8 @@ TOOLS = [
     tool(
         "brick",
         "Project queries and Windows inventory. Chain with then, batch with also. "
-        "Try read definition NAME in FILE or read FILE if changed. "
+        "Try inspect NAME in FILE, show signatures of FILE, read definition NAME in FILE if changed. "
+        "Use help code, changes, reuse or analysis. "
         "next CURSOR continues @page or JSON next. Use show last result for receipts.",
         True,
     ),
@@ -188,7 +200,7 @@ class Server:
                     allowed = (
                         spec.effect == "read"
                         and (spec.family == "records" or step.name in READS.get(spec.family, ()))
-                        and (step.name != "show differences for change" or step.args["target"] in self.changes)
+                        and (step.name not in JOURNAL or step.args["target"] in self.changes)
                     ) or (spec.effect == "session" and step.name in SESSION)
                 else:
                     allowed = (
@@ -211,16 +223,22 @@ class Server:
             auto = reply == "auto"
             compact = auto or reply == "compact"
             self.ctx.page_cost = page_cost if auto else None
+            inspections = self.ctx.inspections
+            inspections.defer = True
+            inspections.pending = None
             try:
                 result = self.engine.run(text, reply="full" if compact else reply,
                                          page_rows=200 if auto else page_rows(steps, self.ctx) if compact else 50)
             finally:
                 self.ctx.page_cost = None
+                inspections.defer = False
             for item in result["steps"]:
                 if name == "change" and item.get("change") and item["code"] == "committed":
                     self.changes.add(item["change"])
             undo = steps[0].args["target"] if steps[0].name == "undo change" else None
-            return response(result, result["status"] != "ok", compact=compact, auto=auto, undo=undo)
+            packet = response(result, result["status"] != "ok", compact=compact, auto=auto, undo=undo)
+            inspections.delivered(self.ctx.cursors.get(result.get("next")), not packet["isError"])
+            return packet
         except brick.Fault as exc:
             return response({"code": exc.code, "message": str(exc)}, True)
 

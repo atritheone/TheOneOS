@@ -66,7 +66,9 @@ Automatic responses label source ranges with the file and inclusive line numbers
 
 In `auto` mode, prepend the directory after `@prefix` to each listed name. In JSON tables, prepend `path_prefix` only to the `path` column. A leading `@details` line preserves step information for a selection. For example, `"exhausted":false` means the selection stopped before reading the entire input.
 
-Use `also` to ask independent questions together. For example, `list files then count also read orders.csv as csv then sum price` can return `[[{"count":2}],[{"sum":45}]]`. Each answer keeps its position, including empty results. Paged answers use `groups` with a one-based group number, zero-based row offset within the group, group total and data. A failed or partial batch keeps its full outcome. Use `show last result` for the execution receipt.
+Use `also` to ask independent questions together. For example, `list files then count also read orders.csv as csv then sum price` can return `[[{"count":2}],[{"sum":45}]]`. Each answer keeps its position, including empty results. Automatic replies can separate larger results with `@group 1`, `@group 2` and so on. Paged answers use JSON `groups` with a one-based group number, zero-based row offset within the group, group total and data. A failed or partial batch keeps its full outcome. Use `show last result` for the execution receipt.
+
+When a JSON table includes `common`, merge those shared fields into each record after pairing `columns` with the row values. Use `field_order` for the original order. Choose `reply: "compact"` for stable JSON instead of automatic formatting.
 
 | Task | Brick directive |
 |---|---|
@@ -79,6 +81,40 @@ Use `also` to ask independent questions together. For example, `list files then 
 | Inspect changes since a completed read | `read changes to mcp.py since last read` or `show changes since request <id>` |
 | Inspect a committed edit from this connection | `show differences for change <id>` |
 | Save data without echoing the rows | `read orders.csv as csv then remember as orders without output`, followed by `from orders sum price` |
+
+#### Investigate code on one connection
+
+Start with `show signatures of mcp.py` or `show public definitions in mcp.py` to locate an interface. Use `read method Server.call in mcp.py` for its exact source. Use `inspect` when you also need related code. The following examples assume the working tier contains the Lintel adapter files.
+
+~~~text
+inspect response in mcp.py including callers
+inspect response and Server.call in mcp.py within 900 tokens
+read context for response in mcp.py to depth 2 including implementations
+search response_too_large in mcp.py giving implementations
+find callers of response in mcp.py giving definitions
+read definition response in mcp.py also find callers of response in mcp.py
+~~~
+
+Inspection parses Python without running it. It follows lexical names, local imports and aliases. Dynamic dispatch, shadowed names and external packages can leave relationships ambiguous or unresolved. Callers and references are spelling matches within the selected file or tier. Depth 0 includes imports, depth 1 adds direct dependency signatures by default, and depths 2 and 3 follow further declarations. Optional clauses in order include `including callers`, `including dependencies`, `including constants`, `including references`, `including implementations`, then `within N tokens`. The budget estimates supplementary context. It always keeps the requested definition, even if that exceeds the budget. If `deferred` is positive, repeat with a larger budget or omit it. Follow all page cursors.
+
+#### Reuse completed selections
+
+| Task | Example |
+|---|---|
+| Get the current definition only if it changed | `read definition response in mcp.py if changed` |
+| Choose a diff or the current definition automatically | `read definition response in mcp.py giving updates` |
+| Compare with an earlier read of the same declaration | `read changes to definition response in mcp.py` |
+| Compare with an earlier outline, signature list or import list | `show changes to outline of mcp.py`, `show signatures of mcp.py giving changes`, `show changes to dependencies of mcp.py` |
+| Get added and removed search hits | `search response in mcp.py giving locations giving changes` after `search response in mcp.py giving locations` |
+| Analyse saved rows on this connection | `from last result then count` or `from request Q123 then keep name` |
+| Check or update a named snapshot | `check value orders`, `refresh value orders`, `from orders if current then sum price` |
+| Aggregate server-side | `list files recursively then summarize count and total size by extension` |
+| Inspect one approved edit | `replace old with new in example.py checking syntax showing differences` |
+| Verify its committed revision and inspect affected Python declarations | `verify change C123 checking syntax`, `show affected definitions for change C123` |
+
+Use the actual request or change ID. Run conditional and difference queries on their own. The first `if changed` or `giving updates` returns the selection. Later calls can return `Unchanged` or updated locations for a moved definition. An explicit difference needs a matching baseline. Difference hunks for declarations are relative to the reported starting lines. Automatic replies may label added and removed groups with `@change`.
+
+Lintel retains up to 128 eligible inspection results within 8 MiB, with a 256 KiB limit per encoded result. A successful batch can establish individual baselines for its standalone reads. Complete the last page before reuse. Historical rows are snapshots. For a named value saved from a supported read-only file query, `check value` reruns that query in the same tier and compares the rows. `refresh value` replaces the saved rows. Plain `from orders sum price` continues to use the saved version. Reconnects clear the session. Use `help code`, `help changes`, `help reuse` and `help analysis` for short examples.
 
 Use a qualified name or a narrower path when multiple Python definitions match. Complete standalone line reads become baselines after the last page. The session retains up to 32 baselines and 2 MiB of normalized UTF-8 line data. Above 256 KiB per file it retains only revision and digest information. Conditional reads still check the current file. Diffs can report unavailable history, omitted binary or large differences, or a stale post-edit revision. An ordinary read always returns the requested data.
 

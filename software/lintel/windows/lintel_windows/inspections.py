@@ -1,0 +1,240 @@
+"""Bounded, per-connection snapshots of fully delivered read results."""
+
+import copy
+import json
+import time
+from collections import Counter, OrderedDict
+
+import windows_brick as brick
+from windows_brick import Fault, encode, result
+
+from . import context
+
+SOURCES = {
+    "read", "list files", "list tiers", "search", "search files", "search names", "search tiers",
+    "show outline of", "show dependencies of", "find references to", "find definition", "find callers of",
+    "read definition", "read method", "read class", "read context for", "show signatures of",
+    "show public definitions in", "hash", "check syntax",
+}
+COMPARE = {
+    **{"read changes to " + k: "read " + k for k in ("definition", "method", "class")},
+    **{"show changes to " + k + " of": "show " + k + " of" for k in ("outline", "dependencies")},
+}
+HELP = {
+    "code": ["inspect NAME in FILE including callers", "show signatures of FILE",
+             "read definition NAME in FILE giving updates",
+             "search TERM in PATH giving implementations", "find callers of NAME in PATH giving definitions"],
+    "reuse": ["read definition NAME in FILE if changed", "from last result then count",
+              "read FILE as csv then remember as X without output", "check value X", "refresh value X"],
+    "changes": ["read changes to definition NAME in FILE", "search TERM in PATH giving changes",
+                "verify change ID checking syntax", "show affected definitions for change ID"],
+    "analysis": ["list files then count", "read FILE as csv then summarize count and total price",
+                 "from X if current then sum price"],
+}
+
+
+def difference(old, new, schema, label):
+    if schema == "line.v1":
+        before, after = (''.join(r["text"] + "\n" for r in rows).encode() for rows in (old, new))
+        row = brick.text_difference(label, before, after)
+        row.update(previous_line=old[0]["line"], line=new[0]["line"],
+                   state="moved" if before == after else "changed")
+        return [row]
+    # Compare multisets, retaining duplicates and the order of both sides.
+    changes = []
+    for kind, source, other in (("removed", old, new), ("added", new, old)):
+        available = Counter(map(encode, other))
+        for row in source:
+            key = encode(row)
+            if available[key]:
+                available[key] -= 1
+            else:
+                changes.append({"state": kind, "row": row})
+    return changes or [{"state": "reordered", "rows": new}]
+
+
+def complete(response):
+    return response["status"] == "ok" and all(
+        s["status"] == "ok" and not s.get("skipped") and not s.get("limited") for s in response["steps"]
+    )
+
+
+class Inspections:
+    def __init__(self):
+        self.history = OrderedDict()
+        self.sources = {}
+        self.index = context.Index()
+        self.last = None
+        self.size = 0
+        self.defer = False
+        self.pending = None
+
+    def commit(self, uid, saved):
+        if self.defer:
+            self.pending = uid, saved
+            return
+        if isinstance(saved, list):
+            for number, branch in enumerate(saved):
+                self.commit((uid, number), branch)
+            self.last = None
+            return
+        self.last = uid
+        size = len(saved["rows"])
+        while self.history and (len(self.history) >= 128 or self.size + size > 8 * 1024 * 1024):
+            self.size -= len(self.history.popitem(last=False)[1]["rows"])
+        self.history[uid] = dict(saved, time=time.monotonic())
+        self.size += size
+
+    def delivered(self, cursor, success):
+        pending, self.pending = self.pending, None
+        if not success and cursor:
+            cursor["inspection"] = None
+        if success and pending:
+            self.commit(*pending)
+
+    def prepare(self, ctx, steps, response):
+        """Compute deltas before paging. Publication waits for the last page."""
+        self.last = None
+        first = steps[0]
+        original = COMPARE.get(first.name, first.name)
+        if not complete(response) or any(s.get("deferred") for s in response["steps"]):
+            return None
+        if "groups" in response:
+            # A batch is addressable as a receipt, not a single typed stream.
+            # Publish independent query baselines together after its final page.
+            saved = []
+            for group in response["groups"]:
+                i, end = group["first_step"] - 1, group["last_step"]
+                if end != i + 1 or steps[i].name not in SOURCES:
+                    continue
+                start = group["offset"]
+                branch = dict(group, steps=response["steps"][i:end], cwd=response["cwd"],
+                              items=response["items"][start:start + group["rows"]])
+                entry = self.prepare(ctx, steps[i:end], branch)
+                if entry:
+                    saved.append(entry)
+            return saved
+        if original not in SOURCES:
+            return None
+        if steps[-1].name == "remember as":
+            name = steps[-1].args["name"]
+            chain = steps[:-1]
+            # Keep a replay recipe only for deterministic, read-only file queries.
+            if (first.name in SOURCES and all(s.spec.effect == "read" and
+                    s.link in ("start", "then") and not {"reference", "each", "conditional", "delta", "updates"} & s.args.keys()
+                    and (s is first or s.spec.family == "records" and "value" not in s.name and s.name != "from")
+                    for s in chain)):
+                self.sources[name] = (ctx.display(), copy.deepcopy(chain))
+            return None
+        if any(s.spec.effect != "read" or s.link not in ("start", "then", "also") for s in steps):
+            return None
+        args = {k: v for k, v in first.args.items() if k not in ("conditional", "delta", "updates")}
+        delta = first.name in COMPARE or first.args.get("delta")
+        updates = first.args.get("updates")
+        conditional = first.args.get("conditional") and first.name != "read"
+        if response["code"] == "not_modified":
+            return None
+        scope = (response["cwd"], original, sorted(args.items()), response["schema"],
+                 response["steps"][0].get("path"))
+        key = brick.digest(encode(scope)) if len(steps) == 1 else None
+        prior = None
+        if delta or conditional or updates:
+            prior = max((v for v in self.history.values() if v["key"] == key),
+                        key=lambda v: v["time"], default=None)
+            if prior and not prior["rows"]:
+                prior = None
+        raw = encode(response["items"])
+        saved = dict(key=key, rows=raw, schema=response["schema"])
+        if len(raw) > 256 * 1024:
+            if delta:
+                raise Fault("snapshot_too_large", "Narrow the selection or request the complete result.")
+            # Publish an unavailable marker only when the large read finishes.
+            # An older, smaller baseline must not survive as the latest version.
+            return dict(saved, rows=b"") if key else None
+        if prior and prior["rows"] == raw:
+            response.update(items=[], code="not_modified")
+            response["steps"][0].update(code="not_modified", rows=0)
+        elif delta or (updates and prior):
+            if not prior:
+                raise Fault("snapshot_unavailable", "Read the same selection first.")
+            rows = difference(json.loads(prior["rows"]), response["items"], response["schema"], args.get("path", "."))
+            candidate = dict(response, items=rows, code="differences", schema="difference.v1",
+                             steps=[dict(response["steps"][0], code="differences", rows=len(rows))])
+            if not updates or (not any(r.get("diff_omitted") for r in rows)
+                               and delivery_cost(candidate) < delivery_cost(response)):
+                response.update(candidate)
+        elif prior and response["schema"] == "line.v1":
+            old, new = json.loads(prior["rows"]), response["items"]
+            if [r["text"] for r in old] == [r["text"] for r in new] and new:
+                response.update(items=[dict(state="moved", path=args["path"], line=new[0]["line"],
+                                            end_line=new[-1]["line"])], code="relocated", schema="difference.v1")
+                response["steps"][0].update(code="relocated", rows=1)
+        return saved
+
+    def value(self, ctx, name, a):
+        if name == "from" and not a.get("current"):
+            uid = self.last if a.get("last") else a["target"]
+            saved = self.history.get(uid)
+            if saved is None or not saved["rows"]:
+                raise Fault("snapshot_unavailable")
+            self.history.move_to_end(uid)
+            return result(json.loads(saved["rows"]), "snapshot", schema=saved["schema"].removesuffix(".v1"),
+                          snapshot=uid, age_seconds=int(time.monotonic() - saved["time"]))
+        key = a["name"]
+        if key not in ctx.values:
+            raise Fault("unknown_value")
+        if key not in self.sources:
+            raise Fault("source_unavailable")
+        cwd, steps = self.sources[key]
+        if cwd != ctx.display():
+            raise Fault("cwd_mismatch")
+        # Isolate chain-local dispatch state, but charge all I/O to the parent request.
+        local = copy.copy(ctx)
+        local.versions, local.links, local.row_event = {}, {}, None
+        try:
+            fresh = brick.chain(local, steps)
+        finally:
+            ctx.bytes, ctx.entries = local.bytes, local.entries
+        if not complete(fresh) or any(s.get("deferred") for s in fresh["steps"]):
+            raise Fault("refresh_failed", outcome=fresh["code"], steps=fresh["steps"])
+        ctx.recheck(local.versions)
+        for path, stamp in local.versions.items():
+            ctx.record(path, stamp)
+        current = encode(ctx.values[key]) == encode(fresh["items"])
+        if name == "check value":
+            return result([dict(current=current)], "checked")
+        if name == "refresh value":
+            ctx.incoming_schema = fresh["schema"].removesuffix(".v1")
+            ctx.keep(key, fresh["items"])
+            self.sources[key] = cwd, steps
+            return result([dict(saved=key, rows=len(fresh["items"]))], "refreshed")
+        if not current:
+            raise Fault("stale_value", "Use refresh value " + key)
+        return result(ctx.values[key], "current", schema=ctx.value_schemas[key])
+
+    def provide(self, ctx, step, a, incoming):
+        name = step.name
+        if name == "forget value":
+            self.sources.pop(a["name"], None)
+        if name == "help" and a.get("topic") in HELP:
+            return result([{"example": s} for s in HELP[a["topic"]]], "examples")
+        if name in ("check value", "refresh value", "from"):
+            return self.value(ctx, name, a)
+        if name in COMPARE:
+            return brick.perform_projects(ctx, COMPARE[name], a, incoming)
+        if name in ("read context for", "show signatures of", "show public definitions in"):
+            return context.inspect(ctx, self.index, name, a)
+        if name in ("search", "find callers of") and (a.get("implementations") or a.get("signatures")):
+            return context.matches(ctx, self.index, name, a)
+        if name in ("verify change", "show affected definitions for change"):
+            return context.verify(ctx, name, a)
+        return NotImplemented
+
+
+def delivery_cost(response):
+    """Compare equivalent updates using the same representations as MCP auto."""
+    from .compact import project
+    from .render import render, cost
+
+    view = project(response)
+    return cost((render(response, view) or encode(view)).decode())

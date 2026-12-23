@@ -23,7 +23,12 @@ def page_cost(data, item=None, raw=None):
     source = schema == "line.v1" or (schema == "record.v1" and sliced(steps)
                                     and steps[0]["directive"] in SOURCE and "numbered" in steps[0])
     if item is None:
-        return 12000 if source or schema == "collection.v1" else 6000
+        return 12000 if source or schema in ("collection.v1", "context.v1") else 6000
+    if schema == "context.v1":
+        return len(item.get("note", item.get("text", "")).encode()) + 8
+    if (schema == "collection.v1" and isinstance(item, dict) and set(item) == {"name", "line", "text"}
+            and isinstance(item["text"], str)):
+        return len(item["text"].encode()) + 8
     if source and isinstance(item, dict) and isinstance(item.get("text"), str):
         return len(item["text"].encode()) + 6
     if schema == "path.v1" and "path" in item and data.get("code") == "listed":
@@ -94,6 +99,23 @@ def path_table(view):
         return None
     rows = [row[:index] + [row[index][len(prefix):]] + row[index + 1:] for row in view["rows"]]
     return {"path_prefix": prefix, **view, "rows": rows}
+
+
+def shared_fields(view):
+    """Factor constant metadata out of uniform records, preserving column order."""
+    keys, rows = view.get("columns", ()), view.get("rows", ())
+    if len(rows) < 4 or len(keys) < 2 or "path" in keys:
+        return None
+    # Compare wire values so false, zero, 0.0 and "0" never collapse into one.
+    fixed = {}
+    for i, (key, cell) in enumerate(zip(keys, rows[0])):
+        encoded = brick.encode(cell)
+        if len(encoded) >= 8 and all(brick.encode(r[i]) == encoded for r in rows[1:]):
+            fixed[key] = cell
+    if not fixed or len(fixed) == len(keys):
+        return None
+    return dict(view, common=fixed, field_order=keys, columns=[k for k in keys if k not in fixed],
+                rows=[[v for k, v in zip(keys, row) if k not in fixed] for row in rows])
 
 
 def lines(rows, step):
@@ -174,12 +196,76 @@ def table(rows):
     return "\n".join(output)
 
 
+def context_rows(rows, cwd, code):
+    out = [] if code == "signatures" else ["Lexical"]
+    for (path, notes), group in groupby(rows, key=lambda r: (r["path"], "note" in r)):
+        label = relative(path, cwd)
+        if not safe(label):
+            return None
+        if notes:
+            out.append(label)
+            for row in group:
+                if not safe(row["note"]):
+                    return None
+                out.append(f'{row["line"]} {row["note"]}')
+        else:
+            previous = None
+            for row in group:
+                if UNSAFE.search(row["text"].replace("\t", "")):
+                    return None
+                if previous is None or previous + 1 != row["line"]:
+                    header = len(out)
+                    first = row["line"]
+                    out.append("")
+                previous = row["line"]
+                out[header] = f"{label} {first}-{previous}"
+                out.append(row["text"])
+    return "\n".join(out)
+
+
 def body(result, view):
     rows, steps, cwd = result["items"], result["steps"], result["cwd"]
     last = steps[-1]
     name = last["directive"]
     if last["code"] == "not_modified":
         return "Unchanged"
+    if last["code"] == "differences":
+        if len(rows) == 1 and rows[0].get("diff") and safe(rows[0]["path"]):
+            row = rows[0]
+            return (f'{row["path"]} starts {row["previous_line"]} -> {row["line"]}\n'
+                    + row["diff"].split("\n", 2)[2])
+        if all(set(r) == {"state", "row"} and "path" in r["row"] for r in rows):
+            changes = []
+            for state, group in groupby(rows, key=lambda r: r["state"]):
+                items = [r["row"] for r in group]
+                if all(set(r) == {"path", "line", "note"} for r in items):
+                    data = context_rows(items, cwd, "signatures")
+                elif all(set(r) == {"path", "line", "column", "end_column"} for r in items):
+                    data = locations(items, cwd)
+                elif all(set(r) == {"path"} for r in items):
+                    data = listing([relative(r["path"], cwd) for r in items])
+                else:
+                    return None
+                if not data or any(line.startswith("@change") for line in data.splitlines()):
+                    return None
+                changes.append(f"@change {state}\n" + data)
+            return "\n".join(changes)
+        return None
+    if last["code"] == "relocated":
+        return None
+    if rows and result["schema"] == "context.v1":
+        return context_rows(rows, cwd, last["code"])
+    if name == "help" and last["code"] == "examples":
+        return "\n".join(r["example"] for r in rows)
+    if last["code"] == "verified":
+        if len(rows) == 1 and rows[0].get("verified") and safe(rows[0]["path"]):
+            row = rows[0]
+            syntax = f' syntax {row["syntax"]}' if "syntax" in row else ""
+            if not row.keys() - {"path", "state", "verified", "syntax"}:
+                return f'{relative(row["path"], cwd)} {row["state"]} verified{syntax}'
+        return table([dict(r, path=relative(r["path"], cwd)) for r in rows])
+    if name == "check syntax" and last.get("failures") == 0 and not rows:
+        return f'Syntax valid ({last["checked"]} files)'
     if not rows:
         if name == "search":
             return "No matches"
@@ -264,30 +350,59 @@ def paths(result, view):
     return None
 
 
+def batch(result):
+    parts = []
+    answers = collection(result, parts)
+    if answers is None:
+        return None
+    plain = brick.encode(answers)
+    if not parts or not any(len(r["items"]) > 1 for r, _ in parts):
+        return plain
+    blocks = []
+    for number, (branch, answer) in enumerate(parts, 1):
+        data = render(branch, answer) or brick.encode(answer)
+        # User content must never forge a group boundary.
+        if any(line.startswith((b"@group", b"@page")) for line in data.splitlines()):
+            return plain
+        blocks.append(f"@group {number}\n".encode() + data)
+    text = b"\n".join(blocks)
+    return min((plain, text), key=lambda b: cost(b.decode()))
+
+
 def render(result, view):
     if result["status"] != "ok":
         return error_view(result, view)
     if "groups" in result:
-        answers = collection(result)
-        return brick.encode(answers) if answers is not None else None
+        return batch(result)
     if view is result or "code" in view:
         return None
     if "change" in view:
         if view.get("changed") == 1 and view.get("reversible") and not result["next"]:
             # Revision evidence stays in the journal and the full diff view.
-            return brick.encode({k: v for k, v in view.items() if k != "paths"})
+            out = {k: v for k, v in view.items() if k != "paths"}
+            if "differences" in out:
+                out["differences"] = [dict({k: v for k, v in r.items() if k != "revision"},
+                                           path=relative(r["path"], result["cwd"]),
+                                           diff=r["diff"].split("\n", 2)[2] if r["diff"] else "")
+                                      if "diff" in r else r for r in out["differences"]]
+            return brick.encode(out)
         return None
     extra = view.get("details", ())
+    if result["steps"][-1]["directive"] == "check syntax" and len(result["steps"]) == 1:
+        checked = body(result, view)
+        if checked:
+            return checked.encode()
     for detail in extra:
-        if (detail.keys() - {"step", "exhausted", "demand"} or detail.get("exhausted", False) is not False
-                or type(detail.get("demand", 0)) is not int):
+        if (detail.keys() - {"step", "exhausted", "demand", "deferred"} or detail.get("exhausted", False) is not False
+                or type(detail.get("demand", 0)) is not int or type(detail.get("deferred", 0)) is not int):
             return None
     names = paths(result, view) if "cwd" not in view else None
     if names is not None:
         text = listing(names)
     else:
         text = body(result, view)
-        if not text or text.startswith(("@", "{", "[")):
+        change_header = text and result["code"] == "differences" and text.startswith("@change ")
+        if not text or (not change_header and text.startswith(("@", "{", "["))):
             text = None
     if text and extra:
         text = "@details " + brick.encode(extra).decode() + "\n" + text
@@ -296,7 +411,7 @@ def render(result, view):
     if "rows" in view or extra:
         # A short table can cost more with a header. Compare only safe alternatives.
         choices = [brick.encode(view).decode()]
-        if factored := path_table(view):
+        if factored := path_table(view) or shared_fields(view):
             choices.append(brick.encode(factored).decode())
         if text:
             choices.insert(0, text)

@@ -95,6 +95,10 @@ class Host:
         return f"“{spec.name}” requires a desktop or system service running on The One OS outside Lintel."
 
     def provide(self, ctx, step, a, incoming):
+        if hasattr(ctx, "inspections"):
+            value = ctx.inspections.provide(ctx, step, a, incoming)
+            if value is not NotImplemented:
+                return value
         if getattr(self, "windows", None):
             value = self.windows.provide(ctx, step, a, incoming)
             if value is not NotImplemented:

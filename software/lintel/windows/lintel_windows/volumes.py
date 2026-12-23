@@ -12,6 +12,7 @@ from windows_brick import Context, Fault, inside
 from .drives import guid
 from .files import hold_parents, pinned
 from . import locks
+from .inspections import Inspections
 from .roots import APP, DATA, INTERNAL, MOUNTED, PROTECTED, checked_stat
 
 
@@ -119,6 +120,7 @@ class LintelContext(Context):
         self.adapter = host
         self.network = host
         super().__init__(root=host.data, host=host, language=language, gui=gui)
+        self.inspections = Inspections()
         self.cwd = self.drives[1]
         self.writer_lock = DATA / "writer.lock"
         if host.windows and any(
@@ -299,6 +301,10 @@ class LintelContext(Context):
             self.host.windows.metrics = self.metrics["windows_calls"] = {}
             self.metrics.update(getattr(self, "queue_metrics", {}))
 
+    def keep(self, name, rows):
+        super().keep(name, rows)
+        self.inspections.sources.pop(name, None)
+
     def read_pipeline(self, steps):
         channel = getattr(self.host, "windows", None)
         if (
@@ -310,6 +316,7 @@ class LintelContext(Context):
             or steps[0].name not in channel.features["pipeline"]
             or steps[0].link != "start"
             or steps[0].args.get("each")
+            or steps[0].args.keys() & {"implementations", "signatures", "delta", "updates"}
             or any(step.spec.effect != "read" or "reference" in step.args for step in steps)
             or any(step.link != "then" or step.name not in channel.features["reducers"] for step in steps[1:])
         ):
