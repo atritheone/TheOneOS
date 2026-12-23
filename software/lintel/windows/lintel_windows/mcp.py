@@ -1,17 +1,20 @@
 """Local stdio MCP transport for a single project-bound Brick engine."""
 
+import json
 import os
 import queue
+import secrets
 import sys
 import threading
 import time
+from dataclasses import replace
 from pathlib import Path
 
 import windows_brick as brick
 
 from .compact import page_rows, project
 from .context import BEHAVIOR, SourcePool
-from .render import page_cost, render
+from .render import PagePlan, render
 from .session import decode
 
 PROTOCOLS = ("2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05")
@@ -127,7 +130,7 @@ def tool(name, description, read):
 TOOLS = [
     tool(
         "brick",
-        "Project reads and Windows inventory. Chain then, batch also. Try help code, behavior, changes or reuse. "
+        "Project reads and Windows inventory. Chain then, batch also. Try help combined, code, behavior or reuse. "
         "reply=reuse may reference delivered lines. next CURSOR continues @page or JSON next. Receipt: show last result.",
         True,
     ),
@@ -167,11 +170,71 @@ def response(value, error=False, *, compact=False, auto=False, undo=None, reuse=
     return {"content": [{"type": "text", "text": text.decode()}], "isError": error}
 
 
+class References:
+    """Local presentation aliases. Authority always comes from canonical IDs."""
+    def __init__(self):
+        self.targets = {}
+        self.names = {}
+
+    def short(self, uid, kind):
+        if uid not in self.names:
+            # Retain 64 random bits. Never recycle an alias in this session
+            # or use a predictable counter that resets on reconnect.
+            while True:
+                key = kind + secrets.token_urlsafe(8)
+                if key not in self.targets:
+                    break
+            self.targets[key] = uid
+            self.names[uid] = key
+        return self.names[uid]
+
+    def resolve(self, step):
+        target = step.args.get("target")
+        if not isinstance(target, str) or target not in self.targets:
+            return step
+        if step.name in JOURNAL or step.name == "undo change":
+            kind = "c"
+        elif step.name in ("show request", "show changes since request", "from"):
+            kind = "q"
+        else:
+            return step
+        if not target.startswith(kind):
+            raise brick.Fault("invalid_reference")
+        # Parsed plans may be cached and must remain immutable.
+        return replace(step, args=dict(step.args, target=self.targets[target]))
+
+    def present(self, packet, result):
+        # Never rewrite provider data, full receipts or uncertain outcomes.
+        if "pending_changes" in result or result.get("receipt_error"):
+            return
+        edit = result["code"] == "committed" and result["status"] == "ok"
+        if not edit and result["status"] not in ("failed", "denied", "partial"):
+            return
+        content = packet["content"][0]
+        if not content["text"].startswith("{"):
+            return
+        view = json.loads(content["text"])
+        if (not isinstance(view, dict) or "steps" in view or view.get("id") != result.get("id") or not result.get("id")
+                or view.get("code") == "response_too_large"):
+            return
+        if edit:
+            if not view.get("reversible") or not view.get("change"):
+                return
+            for key in ("change", "undone"):
+                if view.get(key):
+                    view[key] = self.short(view[key], "c")
+        elif not ("error" in view or "issues" in view or "skipped" in view):
+            return
+        view["id"] = self.short(view["id"], "q")
+        content["text"] = brick.encode(view).decode()
+
+
 class Server:
     def __init__(self, engine, reply="brief"):
         self.engine = engine
         self.reply = reply
         self.changes = set()
+        self.references = References()
         self.requests = queue.Queue(16)
         self.active = None
         self.ready = False
@@ -193,7 +256,7 @@ class Server:
             raise ValueError("Invalid directive")
         try:
             start = time.perf_counter()
-            steps = self.engine.parse_request(text)
+            steps = [self.references.resolve(step) for step in self.engine.parse_request(text)]
             parse_ms = brick.elapsed(start)
             if not steps:
                 raise ValueError("Empty directive")
@@ -225,34 +288,39 @@ class Server:
                     )
             auto = reply in ("auto", "reuse")
             compact = auto or reply == "compact"
-            self.ctx.page_cost = page_cost if auto else None
+            plan = PagePlan(self.ctx, reply == "reuse") if auto else None
+            self.ctx.page_plan = plan
             inspections = self.ctx.inspections
             inspections.defer = True
             inspections.pending = None
-            inspections.hits = [] if reply == "reuse" and len(steps) == 1 else None
-            if all(s.spec.effect == "read" for s in steps) and any(
+            inspections.positions = {} if reply == "reuse" else None
+            batch = any(s.link == "also" for s in steps)
+            if all(s.spec.effect == "read" for s in steps) and (batch or any(
                     s.spec.family == "projects" or s.args.get("enclosing") or s.args.get("implementations")
-                    or s.args.get("signatures") for s in steps):
-                self.ctx.source_pool = SourcePool(inspections.index)
+                    or s.args.get("signatures") for s in steps)):
+                self.ctx.source_pool = SourcePool(inspections.index, batch)
             try:
                 result = self.engine.run(text, _parsed=(steps, parse_ms), reply="full" if compact else reply,
                                          page_rows=200 if auto else page_rows(steps, self.ctx) if compact else 50)
             finally:
                 self.ctx.source_pool = None
-                self.ctx.page_cost = None
+                self.ctx.page_plan = None
+                inspections.positions = None
                 inspections.defer = False
             for item in result["steps"]:
                 if name == "change" and item.get("change") and item["code"] == "committed":
                     self.changes.add(item["change"])
             undo = steps[0].args["target"] if steps[0].name == "undo change" else None
             cursor = self.ctx.cursors.get(result.get("next"))
-            reuse = None
-            if reply == "reuse":
-                saved = cursor.get("inspection") if cursor else inspections.pending and inspections.pending[1]
-                if isinstance(saved, dict) and saved.get("versions"):
-                    reuse = inspections, saved
+            reuse = plan.reuse if plan else None
+            if (auto and len(steps) == 1 and steps[0].name in ("show last result", "show request")
+                    and result["code"] == "receipt" and len(result["items"]) == 1):
+                original = result["items"][0]
+                if original.get("status") == "ok" and "id" in original and "pending_changes" not in original:
+                    result = dict(result, items=[dict(original, id=self.references.short(original["id"], "q"))])
             packet = response(result, result["status"] != "ok", compact=compact, auto=auto, undo=undo, reuse=reuse)
-            inspections.hits = None
+            if auto:
+                self.references.present(packet, result)
             inspections.delivered(cursor, not packet["isError"])
             return packet
         except brick.Fault as exc:

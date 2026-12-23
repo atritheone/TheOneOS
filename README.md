@@ -72,6 +72,15 @@ Check `isError` even when a reply includes useful rows. A partial search can inc
 
 When a JSON table includes `common`, merge those shared fields into each record after pairing `columns` with the row values. Use `field_order` for the original order. Choose `reply: "compact"` for stable JSON instead of automatic formatting.
 
+Automatic replies can also share repeated text across records.
+
+- In a JSON table, each `affixes` entry gives a column's exact prefix and suffix. Restore a timestamp or revision by joining the prefix, cell and suffix, in that order.
+- A `Locations line:column width N` heading means each hit ends at its starting column plus N. A `Matches` line marked `each line` applies the same column span to every line in the inclusive range.
+- In a grouped caller or reference list, the file appears above the rows. The label before the tab gives the caller or reference type. Each position after the tab has a line, an optional end line and a one-based byte column. In a `Symbols` list, the file and kind can share a heading. Between `Members of Server` and `End members`, prepend `Server.` to the listed member names.
+- A later group can point to exact lines printed in an earlier group on the same page. The group number and absolute line numbers identify the source. Ordinary pages remain self-contained.
+
+Short request IDs beginning with `q` and change IDs beginning with `c` work on the connection that issued them. Use the returned ID verbatim in `show request`, `from request`, `show changes since request`, change inspections or `undo change`, as appropriate. A short ID expires with the underlying record or connection. To obtain canonical IDs, request `show request <id>` with `reply: "full"`. Journal access and undo still require the connection that committed the change.
+
 | Task | Brick directive |
 |---|---|
 | Read a Python definition, including decorators | `read definition response in mcp.py` |
@@ -112,9 +121,32 @@ show uses of project in response in mcp.py
 
 Assignments and uses accept either a file or a named scope within it. A bare name also matches an attribute with that spelling. Use a qualified name such as `self.reply` to narrow the match. Error handling includes explicit raises, exception handlers and cleanup blocks.
 
+#### Combine related questions
+
+Use `help combined` for examples. These read-only expressions use the same validation and permissions as the individual questions. Results follow the order of the questions. When you need separate typed rows and group boundaries, use `reply: "full"`.
+
+~~~text
+in mcp.py show signatures and dependencies
+in mcp.py show outline and syntax
+in . show largest 10 files and total size
+inspect response in mcp.py including callers and conditions
+inspect Server.call in mcp.py including calls and error handling
+show calls and return statements of response in mcp.py
+search response in . giving locations and enclosing definitions
+search response in . giving matches and counts by file
+find callers of response in . giving signatures and counts
+find references to project in . grouped by file
+read orders.csv as csv then summarize total price and count where price exceeds 30
+read orders.csv as csv then summarize count where status equals "open" and count where status equals "closed" by customer
+verify change ID checking syntax and showing affected definitions
+show differences and affected definitions for change ID
+~~~
+
+The enclosing-definition search defaults to Python files for both groups. Caller counts include every matching call site even when a caller's signature appears only once. Grouped references include the sites and per-file counts. Conditional counts share one pass with the other measures and use the same comparison rules as `where`. Replace `ID` with a change ID from the current connection.
+
 #### Reuse completed selections
 
-The MCP `brick` tool supports an optional `reply` value of `reuse` for overlapping queries. For example, send these arguments on the same connection.
+The MCP `brick` tool supports an optional `reply` value of `reuse` for overlapping queries, including `also` batches and paginated implementation searches. Set it on each continuation call that may reference previously delivered lines. Search context can then reference overlapping lines from the preceding page of the same cursor. Only completed results establish a baseline for independent queries. For example, send these arguments on the same connection.
 
 ~~~json
 {"directive":"read definition response in mcp.py"}

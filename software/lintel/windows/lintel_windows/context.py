@@ -37,10 +37,46 @@ class SourcePool:
     """Request-local bytes. Independent MCP branches run serially."""
     limit = 8 * 1024 * 1024
 
-    def __init__(self, index):
+    def __init__(self, index, batch=False):
         self.index = index
         self.entries = OrderedDict()
         self.size = 0
+        self.batch = batch
+        self.last_scan = None
+
+    def scan(self, ctx, name, args, provider):
+        """Share one exhausted, verified scan between adjacent projections."""
+        key = name, brick.encode(sorted((k, v) for k, v in args.items()
+                            if k not in {"locations", "enclosing", "files", "signatures", "implementations"}))
+        if self.last_scan and self.last_scan[0] == key:
+            _, rows, code, schema, data, versions = self.last_scan
+            ctx.tick()
+            ctx.recheck(versions)
+            for path, stamp in versions.items():
+                ctx.record(path, stamp)
+            return result(list(rows), code, schema=schema, **data)
+        self.last_scan = None
+        answer = provider()
+        if answer.status != "ok":
+            return answer
+        stream, schema = answer.items, answer.schema
+
+        def capture():
+            rows, size = [], 0
+            for row in stream:
+                if rows is not None:
+                    size += len(brick.encode(row))
+                    if size > 2 * 1024 * 1024 or len(rows) >= 8192:
+                        rows = None
+                    else:
+                        rows.append(row)
+                yield row
+            if (rows is not None and answer.status == "ok" and not ctx.links
+                    and not answer.data.get("limited") and not answer.data.get("skipped")):
+                self.last_scan = key, rows, answer.code, schema, dict(answer.data), dict(ctx.versions)
+
+        answer.items = capture()
+        return answer
 
     def put(self, ctx, path, raw):
         if len(raw) > self.limit:

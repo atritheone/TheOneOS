@@ -16,41 +16,105 @@ SOURCE = {"read", "read definition", "read class", "read method"}
 UNSAFE = re.compile(r"[\x00-\x1f\x7f-\x9f\u2028\u2029\u202a-\u202e\u2066-\u2069]")
 
 
-def page_cost(data, item=None, raw=None):
-    """Soft UTF-8 budgets inside Brick's existing row, byte and cursor limits."""
-    schema = data.get("schema")
-    steps = data.get("steps", ())
-    source = schema == "line.v1" or (schema == "record.v1" and sliced(steps)
-                                    and steps[0]["directive"] in SOURCE and "numbered" in steps[0])
-    if item is None:
-        return 12000 if source or schema in ("collection.v1", "context.v1") else 6000
-    if schema == "context.v1" or (schema == "collection.v1" and isinstance(item, dict)
-            and set(item) in ({"path", "line", "note"}, {"path", "line", "text"})
-            and isinstance(item.get("text", item.get("note")), str)):
-        return len(item.get("note", item.get("text", "")).encode()) + 8
-    if (schema == "collection.v1" and isinstance(item, dict) and set(item) == {"name", "line", "text"}
-            and isinstance(item["text"], str)):
-        return len(item["text"].encode()) + 8
-    if source and isinstance(item, dict) and isinstance(item.get("text"), str):
-        return len(item["text"].encode()) + 6
-    if schema == "path.v1" and "path" in item and data.get("code") == "listed":
-        return len(relative(item["path"], data["cwd"]).encode()) + 3
-    if schema == "symbol.v1" and data.get("code") == "searched" and "column" in item:
-        return len(relative(item["path"], data["cwd"]).encode()) + 20
-    if schema == "match.v1" and "matched" in item:
-        return (len(relative(item["path"], data["cwd"]).encode()) + len(item["text"].encode()) + 20
-                + sum(len(line.encode()) + 8 for line in item["before"] + item["after"]))
-    return len(raw) + 1
-
-
 def safe(s):
     return isinstance(s, str) and s and s == s.strip() and not UNSAFE.search(s)
 
 
+PIECES = re.compile(r"[_. /]?[A-Z]?[a-z]+|[_. /]?[A-Z]+|[0-9]{1,3}|[^\W\d_a-zA-Z]+|"
+                    r"[^\w\s]+|_+|[ \t]*\n+|[ \t]+|\d+")
+
+
 def cost(text):
-    """Rank alternatives locally. Approximate word pieces, digit runs and delimiters."""
-    return sum((len(part) + 3) // 4 if part.isalpha() else 1 if part.isdigit() else (len(part) + 1) // 2
-               for part in re.findall(r"[^\W\d_]+|\d{1,3}|[^\w\s]+|_+|[\n\t]", text))
+    """Estimate code and structured text without loading a model vocabulary."""
+    total = 0
+    for match in PIECES.finditer(text):
+        token = match[0]
+        n = len(token)
+        if not token.isascii():
+            total += max(1, (len(token.encode()) + 3) // 4)
+        elif token.isspace():
+            total += int(n > 1 or token != " " or text[match.end():match.end()+1].isdigit())
+        elif token[-1].isalpha():
+            total += 1 + (n - 1) // 9
+        elif token.isdigit():
+            total += 1
+        else:
+            total += (n + 1) // 2
+    return total
+
+
+def preferred(original, candidate):
+    """Keep the simpler format for close calls."""
+    saving = cost(original) - cost(candidate)
+    return candidate if saving >= 4 else original
+
+
+class PagePlan:
+    """Fit a rendered prefix inside the engine's already bounded raw page."""
+    def __init__(self, ctx, reuse):
+        self.ctx = ctx
+        self.enabled = reuse
+        self.reuse = None
+
+    def __call__(self, data, start, stop, saved):
+        rows = data["items"]
+        schema = data["schema"]
+        if self.enabled and saved:
+            previous = rows[start - 1] if start and schema in ("match.v1", "collection.v1") else None
+            self.reuse = self.ctx.inspections, saved, previous, {}
+        if (stop <= start + 1 or data["status"] != "ok"
+                or any(s.get("change") for s in data["steps"])):
+            return stop
+        steps = data["steps"]
+        source = (schema == "line.v1" or schema == "record.v1" and sliced(steps)
+                  and steps[0]["directive"] in SOURCE and "numbered" in steps[0])
+        budget = 12000 if source or schema in ("collection.v1", "context.v1") else 6000
+
+        def size(end):
+            self.ctx.tick()
+            more = end < len(rows)
+            page = dict(data, items=rows[start:end], offset=start, total_rows=len(rows),
+                        rows=end-start, next="R12345678" if more else None, complete=not more,
+                        reason="page_limit" if more else None)
+            view = project(page)
+            return len(render(page, view, self.reuse) or brick.encode(view))
+
+        try:
+            used = size(stop)
+            # Avoid a final continuation when its header, call and envelope
+            # would outweigh a small overrun of the soft target.
+            if used <= budget or stop == len(rows) and used <= budget + 128:
+                return stop
+            lo, hi = start + 1, stop
+            # Probe proportionally first, then refine a bounded interval.
+            probe = min(hi-1, max(lo, start + (stop-start) * budget // used))
+            for _ in range(6):
+                if hi <= lo + 1:
+                    break
+                if size(probe) <= budget:
+                    lo = probe
+                else:
+                    hi = probe
+                probe = (lo + hi) // 2
+        except (KeyError, IndexError, TypeError, ValueError, AttributeError):
+            return stop
+
+        # Prefer a natural break near the end. Keep overlapping search
+        # windows together when possible, retaining all original match rows.
+        ends = {g["offset"] + g["rows"] for g in data.get("groups", ())}
+        for end in range(lo, max(start, lo - max(1, (lo-start)//6)), -1):
+            if end in ends:
+                return end
+            left, right = rows[end-1], rows[end]
+            if schema in ("context.v1", "match.v1", "symbol.v1", "path.v1"):
+                if left.get("path") != right.get("path"):
+                    return end
+                if schema == "match.v1" and (
+                        left["line"] + len(left["after"]) < right["line"] - len(right["before"])):
+                    return end
+                if schema == "context.v1" and right["line"] > left["line"] + 1:
+                    return end
+        return lo
 
 
 def directory(paths):
@@ -77,16 +141,23 @@ def listing(paths):
 
 def locations(rows, cwd):
     output = []
+    width = rows[0]["end_column"] - rows[0]["column"]
+    uniform = len(rows) >= 16 and all(r["end_column"] - r["column"] == width for r in rows)
+    short = [f"Locations line:column width {width}"]
     for path, group in groupby(rows, key=lambda r: r["path"]):
         label = relative(path, cwd)
         if not safe(label):
             return None
-        spans = [f'{r["line"]}:{r["column"]}-{r["end_column"]}' for r in group]
+        entries = list(group)
+        spans = [f'{r["line"]}:{r["column"]}-{r["end_column"]}' for r in entries]
+        if uniform:
+            short.append(label + "\t" + " ".join(f'{r["line"]}:{r["column"]}' for r in entries))
         if len(spans) == 1:
             output.append(f"{label}:{spans[0]}")
         else:
             output.extend([label, *spans])
-    return "\n".join(output)
+    plain = "\n".join(output)
+    return preferred(plain, "\n".join(short)) if uniform else plain
 
 
 def path_table(view):
@@ -158,6 +229,7 @@ def matches(rows, cwd):
 
 def symbols(rows, cwd, name):
     output = []
+    positions = []
     for path, group in groupby(rows, key=lambda r: r["path"]):
         label = relative(path, cwd)
         if not safe(label):
@@ -171,11 +243,61 @@ def symbols(rows, cwd, name):
                 pos += "-" + str(r["end_line"])
             if "byte_column" in r:
                 pos += ":" + str(r["byte_column"])
+            positions.append(pos)
             caller = f' in {r["caller"]}' if "caller" in r else ""
             output.append(f'{pos} {r["kind"]} {r["name"]}{caller}')
     if name in ("find callers of", "find references to", "find definition"):
         output.insert(0, "Lexical")
-    return "\n".join(output)
+    plain = "\n".join(output)
+    if len(rows) < 5 or not all(r.keys() == rows[0].keys() for r in rows):
+        return plain
+    columns = "line[-end]" + (":byte" if "byte_column" in rows[0] else "")
+    common = rows[0]["name"]
+    if name in ("find callers of", "find references to") and all(r["name"] == common for r in rows):
+        calls = name == "find callers of"
+        field = "caller" if calls else "kind"
+        if any(not safe(r.get(field)) or (calls and r["kind"] != "call") for r in rows):
+            return plain
+        title = "calls to" if calls else "references to"
+        out = [f"Lexical {title} {common} ({columns})"]
+        for path, group in groupby(zip(rows, positions), key=lambda pair: pair[0]["path"]):
+            out.append(relative(path, cwd))
+            for label, items in groupby(group, key=lambda pair: pair[0][field]):
+                out.append(label + "\t" + " ".join(pos for _, pos in items))
+        return preferred(plain, "\n".join(out))
+    if name not in ("show outline of", "show dependencies of", "search") or "caller" in rows[0]:
+        return plain
+    out = [f"Symbols ({columns} name)"]
+    for (path, kind), group in groupby(zip(rows, positions), key=lambda p: (p[0]["path"], p[0]["kind"])):
+        out.append(relative(path, cwd) + "\t" + kind)
+        out.extend(pos + " " + row["name"] for row, pos in group)
+    return preferred(plain, "\n".join(out))
+
+
+def metadata(view):
+    """Share exact date and revision components without rounding their values."""
+    columns, rows = view.get("columns", ()), view.get("rows", ())
+    if len(rows) < 6:
+        return None
+    affixes = {}
+    for i, name in enumerate(columns):
+        if name not in ("revision", "modified", "created", "timestamp"):
+            continue
+        values = [r[i] for r in rows]
+        if not all(map(safe, values)) or len(set(values)) == 1:
+            continue
+        prefix = os.path.commonprefix(values)
+        suffix = os.path.commonprefix([v[len(prefix):][::-1] for v in values])[::-1]
+        if len(prefix) + len(suffix) >= 8:
+            affixes[name] = [prefix, suffix]
+    if not affixes:
+        return None
+    shortened = [list(row) for row in rows]
+    for name, (prefix, suffix) in affixes.items():
+        i = columns.index(name)
+        for row in shortened:
+            row[i] = row[i].removeprefix(prefix).removesuffix(suffix)
+    return dict(view, affixes=affixes, rows=shortened)
 
 
 def table(rows):
@@ -208,10 +330,27 @@ def context_rows(rows, cwd, code):
             return None
         if notes:
             out.append(label)
+            notes_out = []
             for row in group:
                 if not safe(row["note"]):
                     return None
-                out.append(f'{row["line"]} {row["note"]}')
+                notes_out.append(f'{row["line"]} {row["note"]}')
+            if code == "signatures" and len(notes_out) >= 5:
+                grouped = []
+                def owner(line):
+                    name = line.split(" ", 1)[1].partition("(")[0]
+                    return name.rpartition(".")[0] + "." if "." in name and " " not in name else ""
+                for prefix, chunk in groupby(notes_out, key=owner):
+                    entries = list(chunk)
+                    if prefix and len(entries) >= 4:
+                        grouped.append("Members of " + prefix[:-1])
+                        grouped.extend(line.replace(" " + prefix, " ", 1) for line in entries)
+                        grouped.append("End members")
+                    else:
+                        grouped.extend(entries)
+                out.append(preferred("\n".join(notes_out), "\n".join(grouped)))
+            else:
+                out.extend(notes_out)
         else:
             previous = None
             for row in group:
@@ -267,6 +406,12 @@ def body(result, view):
         return text
     if name == "help" and last["code"] == "examples":
         return "\n".join(r["example"] for r in rows)
+    if name == "summarize" and len(rows) == 1 and len(rows[0]) > 1:
+        return table(rows)
+    if (name == "summarize by" and len(steps) == 2 and rows
+            and steps[0]["directive"] in ("search", "find references to", "find callers of")
+            and all(set(r) == {"path", "count"} for r in rows)):
+        return table([dict(path=relative(r["path"], cwd), count=r["count"]) for r in rows])
     if last["code"] == "verified":
         if len(rows) == 1 and rows[0].get("verified") and safe(rows[0]["path"]):
             row = rows[0]
@@ -360,19 +505,45 @@ def paths(result, view):
     return None
 
 
-def batch(result):
+def batch(result, reuse):
     parts = []
     answers = collection(result, parts)
     if answers is None:
         return None
     plain = brick.encode(answers)
-    if result["status"] != "ok" or not any(len(r["items"]) > 1 for r, _ in parts):
+    if result["status"] != "ok" or not any(len(r["items"]) > 1 or (
+            r["items"] and r["schema"] == "context.v1") for r, _ in parts):
         return plain
+    history = {}
+    if reuse and isinstance(reuse[1], list):
+        history = {s["first_step"]: s for s in reuse[1] if s.get("versions")}
     blocks = []
+    sources = {}
     if result["next"]:
         blocks.append(f'@page {result["next"]} {result["total_rows"]}'.encode())
     for number, (branch, answer) in enumerate(parts, 1):
-        data = render(branch, answer) or brick.encode(answer)
+        saved = history.get(branch["steps"][0]["step"])
+        previous = reuse[2] if saved and number == 1 and isinstance(answers, dict) and answers["groups"][0]["offset"] else None
+        local = (reuse[0], saved, previous, reuse[3]) if saved else None
+        data = render(branch, answer, local) or brick.encode(answer)
+        group_number = answers["groups"][number-1]["group"] if isinstance(answers, dict) else number
+        if (branch["schema"] == "context.v1" and branch["items"] and not answer.get("details")
+                and data.startswith(b"Lexical\n")):
+            lines = [r for r in branch["items"] if "text" in r]
+            if branch["code"] == "behavior" and len(lines) == len(branch["items"]):
+                shared = []
+                for (label, origin), group in groupby(lines, key=lambda r: (
+                        relative(r["path"], branch["cwd"]), sources.get((r["path"], r["line"], r["text"])))):
+                    if not origin:
+                        shared = []
+                        break
+                    numbers = [str(r["line"]) for r in group]
+                    shared.append(f"Lexical {label} lines in group {origin}: " + ",".join(numbers))
+                if shared:
+                    data = preferred(data.decode(), "\n".join(shared)).encode()
+            if data.startswith(b"Lexical\n"):
+                for row in lines:
+                    sources[(row["path"], row["line"], row["text"])] = group_number
         # User content must never forge a group boundary.
         if any(line.startswith((b"@group", b"@page")) for line in data.splitlines()):
             return plain
@@ -386,24 +557,35 @@ def batch(result):
     return min((plain, text), key=lambda b: cost(b.decode()))
 
 
-def reused(result, inspections, current):
+def reused(result, inspections, current, previous, cache):
     """Render exact references only when requested and cheaper than the original."""
     from .inspections import source_rows
 
+    if not isinstance(current, dict) or not current.get("versions"):
+        return None
     rows = list(source_rows(result["items"], current.get("path")))
     cwd = result["cwd"]
     hits = []
     if result["code"] == "selections":
-        if result["offset"] or result["next"] or not inspections.hits:
+        if not current.get("hits"):
             return None
-        hits = inspections.hits
+        here = {(r["path"], r["line"]) for r in rows}
+        hits = [h for h in current["hits"] if (h["path"], h["line"]) in here]
     elif result["schema"] == "match.v1":
         hits = result["items"]
     if any(not safe(relative(r["path"], cwd)) or relative(r["path"], cwd).startswith("@")
            or r.get("text", "").startswith(("@seen", "@page", "@reuse"))
            or UNSAFE.search(r.get("text", "").replace("\t", "")) for r in rows):
         return None
-    seen = inspections.previous_lines(current, rows)
+    key = id(current)
+    if key not in cache:
+        cache[key] = inspections.previous_lines(current, rows)
+    seen = cache[key].copy()
+    if previous and result["schema"] == "match.v1":
+        # Only the preceding window can overlap the leading edge of this page.
+        prior = {(r["path"], r["line"]): r["text"] for r in source_rows([previous], None)}
+        seen.update((r["path"], r["line"]) for r in rows
+                    if prior.get((r["path"], r["line"])) == r["text"])
     if not seen:
         return None
     out = ["@reuse"]
@@ -411,12 +593,18 @@ def reused(result, inspections, current):
         out.append("Lexical")
     if hits:
         for path, group in groupby(hits, key=lambda r: r["path"]):
+            entries = list(group)
             spans = [f'{r["line"]}:byte{r["byte_column"]}' if "byte_column" in r
-                     else f'{r["line"]}:{r["column"]}-{r["end_column"]}' for r in group]
+                     else f'{r["line"]}:{r["column"]}-{r["end_column"]}' for r in entries]
             label = relative(path, cwd)
             if not safe(label):
                 return None
-            out.append(f'Matches {label} ' + " ".join(spans))
+            first = entries[0]["line"]
+            column = spans[0].split(":", 1)[1]
+            if len(entries) >= 5 and all(s == f"{first+i}:{column}" for i, s in enumerate(spans)):
+                out.append(f"Matches {label} each line {first}-{entries[-1]['line']}:{column}")
+            else:
+                out.append(f'Matches {label} ' + " ".join(spans))
     for (path, known), group in groupby(rows, key=lambda r: (
             r["path"], "text" in r and (r["path"], r["line"]) in seen)):
         if known:
@@ -437,7 +625,7 @@ def reused(result, inspections, current):
 
 def render(result, view, reuse=None):
     if "groups" in result:
-        return batch(result)
+        return batch(result, reuse)
     if result["status"] != "ok":
         warning = partial(result)
         return brick.encode(warning) if warning else error_view(result, view)
@@ -485,8 +673,8 @@ def render(result, view, reuse=None):
             text = None
     if text and reuse and not extra and not result["steps"][0].get("numbered"):
         candidate = reused(result, *reuse)
-        if candidate and cost(candidate) < cost(text):
-            text = candidate
+        if candidate:
+            text = preferred(text, candidate)
     if text and extra:
         text = "@details " + brick.encode(extra).decode() + "\n" + text
     if text and result["next"]:
@@ -495,12 +683,13 @@ def render(result, view, reuse=None):
         # A short table can cost more with a header. Compare only safe alternatives.
         choices = [brick.encode(view).decode()]
         prefixed = path_table(view)
-        for factored in (prefixed, shared_fields(prefixed or view)):
+        common = shared_fields(prefixed or view)
+        for factored in (prefixed, common, metadata(common or prefixed or view)):
             if factored:
                 choices.append(brick.encode(factored).decode())
         if text:
             choices.insert(0, text)
-        text = min(choices, key=cost) if len(choices) > 1 else choices[0]
+        text = min(enumerate(choices), key=lambda pair: cost(pair[1]) + 3 * bool(pair[0]))[1]
     if not text:
         return None
     return text.encode("utf8")

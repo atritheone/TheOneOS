@@ -21,6 +21,17 @@ COMPARE = {
     **{"show changes to " + k + " of": "show " + k + " of" for k in ("outline", "dependencies")},
 }
 HELP = {
+    "combined": ["in FILE show signatures and dependencies", "in PATH show largest 10 files and total size",
+                 "inspect NAME in FILE including callers and conditions",
+                 "inspect NAME in FILE including calls and error handling",
+                 "show calls and return statements of NAME in FILE",
+                 "search TERM in PATH giving locations and enclosing definitions",
+                 "search TERM in PATH giving matches and counts by file",
+                 "find callers of NAME in PATH giving signatures and counts",
+                 "find references to NAME in PATH grouped by file",
+                 "read FILE as csv then summarize total price and count where price exceeds 30",
+                 "verify change ID checking syntax and showing affected definitions",
+                 "show differences and affected definitions for change ID"],
     "behavior": ["show calls made by NAME in FILE", "show conditions in NAME in FILE",
                  "show return statements of NAME in FILE", "show error handling in NAME in FILE",
                  "show assignments to FIELD in FILE", "show uses of FIELD in NAME in FILE"],
@@ -72,6 +83,8 @@ class Inspections:
         self.defer = False
         self.pending = None
         self.hits = None
+        self.positions = None
+        self.by_source = {}
 
     def capture(self, row):
         """Keep positions for implementation searches only while rendering the request."""
@@ -87,10 +100,20 @@ class Inspections:
         versions = current["versions"]
         wanted = {(r["path"], r["line"]): r["text"] for r in rows if "text" in r}
         seen = set()
-        for saved in reversed(self.history.values()):
-            prior = saved.get("versions")
-            if not prior or not any(prior.get(p) == v for p, v in versions.items()):
+        candidates = set()
+        bounds = {}
+        for path, line in wanted:
+            lo, hi = bounds.get(path, (line, line))
+            bounds[path] = min(lo, line), max(hi, line)
+        for label, (lo, hi) in bounds.items():
+            for uid, (start, end) in self.by_source.get((label, versions.get(label)), {}).items():
+                if start <= hi and lo <= end:
+                    candidates.add(uid)
+        for uid in reversed(self.history):
+            if uid not in candidates:
                 continue
+            saved = self.history[uid]
+            prior = saved["versions"]
             for r in source_rows(json.loads(saved["rows"]), saved.get("path")):
                 path = r["path"]
                 key = path, r["line"]
@@ -113,8 +136,18 @@ class Inspections:
         self.last = uid
         size = len(saved["rows"])
         while self.history and (len(self.history) >= 128 or self.size + size > 8 * 1024 * 1024):
-            self.size -= len(self.history.popitem(last=False)[1]["rows"])
+            old, entry = self.history.popitem(last=False)
+            self.size -= len(entry["rows"])
+            for key in entry.get("versions", {}).items():
+                self.by_source[key].pop(old, None)
+                if not self.by_source[key]:
+                    del self.by_source[key]
+        if not saved["rows"]:
+            saved = dict(saved, versions={})
+        for key in saved.get("versions", {}).items():
+            self.by_source.setdefault(key, {})[uid] = saved["ranges"][key[0]]
         self.history[uid] = dict(saved, time=time.monotonic())
+        self.history[uid].pop("hits", None)
         self.size += size
 
     def delivered(self, cursor, success):
@@ -144,6 +177,7 @@ class Inspections:
                               items=response["items"][start:start + group["rows"]])
                 entry = self.prepare(ctx, steps[i:end], branch)
                 if entry:
+                    entry["first_step"] = i + 1
                     saved.append(entry)
             return saved
         if original not in SOURCES:
@@ -177,13 +211,18 @@ class Inspections:
                 prior = None
         raw = encode(response["items"])
         saved = dict(key=key, rows=raw, schema=response["schema"])
-        if len(raw) > 256 * 1024:
+        if self.positions and first.span in self.positions:
+            saved["hits"] = self.positions[first.span]
+        large = len(raw) > 256 * 1024
+        if large:
             if delta:
                 raise Fault("snapshot_too_large", "Narrow the selection or request the complete result.")
             # Publish an unavailable marker only when the large read finishes.
             # An older, smaller baseline must not survive as the latest version.
-            return dict(saved, rows=b"") if key else None
-        if prior and prior["rows"] == raw:
+            if not key:
+                return None
+            saved["rows"] = b""
+        elif prior and prior["rows"] == raw:
             response.update(items=[], code="not_modified")
             response["steps"][0].update(code="not_modified", rows=0)
         elif delta or (updates and prior):
@@ -215,7 +254,15 @@ class Inspections:
                         if len(versions) == len(labels):
                             break
                 if versions:
-                    saved.update(versions=versions, path=path)
+                    ranges = {}
+                    for row in response["items"]:
+                        if "text" in row:
+                            label = row.get("path", path)
+                            line = row["line"]
+                            lo, hi = ranges.get(label, (line, line))
+                            ranges[label] = (min(lo, line - len(row.get("before", ()))),
+                                             max(hi, line + len(row.get("after", ()))))
+                    saved.update(versions=versions, path=path, ranges=ranges)
         return saved
 
     def value(self, ctx, name, a):
@@ -274,7 +321,14 @@ class Inspections:
         if name in ("read context for", "show signatures of", "show public definitions in"):
             return context.inspect(ctx, self.index, name, a)
         if name in ("search", "find callers of") and (a.get("implementations") or a.get("signatures")):
-            return context.matches(ctx, self.index, name, a)
+            self.hits = [] if self.positions is not None and a.get("implementations") else None
+            try:
+                answer = context.matches(ctx, self.index, name, a)
+                if self.hits and len(encode(self.hits)) <= 128 * 1024:
+                    self.positions[step.span] = self.hits
+                return answer
+            finally:
+                self.hits = None
         if name in ("verify change", "show affected definitions for change"):
             return context.verify(ctx, name, a)
         return NotImplemented

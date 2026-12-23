@@ -23992,7 +23992,8 @@ def entries(original=(), *, windows=False):
     for name in ("show outline of", "show dependencies of"):
         add(name, ("{symbol:word} in " + PATH, PATH), conditional, output="diagnostic")
     for name in ("read definition", "read class", "read method", "find callers of"):
-        clauses = ("giving definitions @implementations", *conditional) if windows and name == "find callers of" else conditional
+        clauses = ("giving definitions @implementations", "giving signatures @signatures",
+                   *conditional) if windows and name == "find callers of" else conditional
         add(name, "{symbol:word} in " + PATH, clauses, output="symbol" if name == "find callers of" else "line",
             description=("Locate Python call sites by lexical name." if name == "find callers of" else
                          "Read a Python declaration by simple or qualified name, including decorators."),
@@ -24352,6 +24353,20 @@ def match(rule, words, reserved=(), *, whole_source=False):
                 literals = [w.text for w in chunk if w.quoted and w.text in val]
                 if literals:
                     extra["literal_fields"] = literals
+            if kind == "fields" and key == "metrics":
+                # Preserve literal field names and quoted "missing" when
+                # binding a conditional aggregate through the where grammar.
+                group = []
+                metric = 0
+                for word in [*chunk, Token("and", 0, 0)]:
+                    if word.key != "and":
+                        group.append(word)
+                        continue
+                    if [t.key for t in group[:2]] == ["count", "where"]:
+                        val[metric] = " ".join('"' + t.text.replace('"', '""') + '"' if t.quoted else t.text
+                                              for t in group)
+                    group = []
+                    metric += 1
             if kind == "text" and key == "value" and len(chunk) == 1 and chunk[0].quoted:
                 extra["quoted_value"] = True
             if key in ("target", "path") and chunk[0].key == "it" and len(chunk) == 1:
@@ -24560,7 +24575,7 @@ def infer_rows(source, consumer):
     a = consumer.args
     fields = [a[key] for key in ("left", "source_field", "primary", "field", "lhs") if key in a]
     if consumer.name in ("summarize", "summarize by"):
-        fields += [name for _, name, _ in measures(a) if name]
+        fields += [name["field"] if isinstance(name, dict) else name for _, name, _ in measures(a) if name]
         if "group" in a:
             fields.append(a["group"])
     if fields and all(f not in ("line", "text", "name", "first word") for f in fields):
@@ -24599,6 +24614,69 @@ def query_words(words):
         op = {"*": "times", "/": "divided by", "+": "plus", "-": "minus"}.get(words[index].key)
         if op:
             return words[:index] + phrase(op, index) + words[index + 1:]
+    return words
+
+
+def compound_words(words):
+    """Expand a complete read into ordinary, individually checked steps.
+
+    Keep operands as tokens so quotes cannot introduce operators or links.
+    """
+    if not words or any(w.key in LINKS for w in words):
+        return words
+    keys = [w.key for w in words]
+
+    def phrase(text):
+        return [Token(t, words[0].start, words[-1].end) for t in text.split()]
+
+    def combine(*parts):
+        out = []
+        for part in parts:
+            if out:
+                out.extend(phrase("also"))
+            out.extend(part)
+        return out
+
+    if keys[0] == "in" and keys[2:3] == ["show"]:
+        path = words[1:2]
+        if len(keys) == 6 and keys[4] == "and":
+            scopes = {"outline": "show outline of", "dependencies": "show dependencies of",
+                      "syntax": "check syntax", "signatures": "show signatures of"}
+            if keys[3] in scopes and keys[5] in scopes:
+                return combine(*(phrase(scopes[keys[i]]) + path for i in (3, 5)))
+        if len(keys) == 9 and keys[3] == "largest" and keys[5:] == ["files", "and", "total", "size"]:
+            source = phrase("list files in") + path
+            return combine(source + phrase("then highest") + words[4:5] +
+                           phrase("by size numerically then keep name and size"), source + phrase("then sum size"))
+
+    if keys[:3] == ["show", "calls", "and"] and keys[3:6] == ["return", "statements", "of"]:
+        return combine(phrase("show calls made by") + words[6:], phrase("show return statements of") + words[6:])
+    if keys[0] == "inspect" and keys[2:3] == ["in"] and keys[4:5] == ["including"]:
+        if keys[5:] == ["callers", "and", "conditions"]:
+            return combine(words[:6], phrase("show conditions in") + words[1:4])
+        if keys[5:] == ["calls", "and", "error", "handling"]:
+            return combine(words[:4], phrase("show calls made by") + words[1:4],
+                           phrase("show error handling in") + words[1:4])
+
+    counts = phrase("then summarize by path giving count")
+    if keys[0] == "search" and "in" in keys:
+        if keys[-6:] == ["giving", "matches", "and", "counts", "by", "file"]:
+            return combine(words[:-6], words[:-6] + counts)
+        if keys[-5:] == ["giving", "locations", "and", "enclosing", "definitions"]:
+            source = words[:-5]
+            if "matching" not in keys:
+                source += phrase("matching") + [Token("*.py", 0, words[-1].end, True)]
+            return combine(source + phrase("giving locations"), source + phrase("giving enclosing definitions"))
+    if keys[:3] == ["find", "callers", "of"] and keys[-4:] == ["giving", "signatures", "and", "counts"]:
+        return combine(words[:-2], words[:-4] + phrase("then count"))
+    if keys[:3] == ["find", "references", "to"] and keys[-3:] == ["grouped", "by", "file"]:
+        return combine(words[:-3], words[:-3] + counts)
+    if keys[:2] == ["verify", "change"] and keys[3:] == [
+            "checking", "syntax", "and", "showing", "affected", "definitions"]:
+        return combine(words[:5], phrase("show affected definitions for change") + words[2:3])
+    if len(keys) == 8 and keys[:7] == ["show", "differences", "and", "affected", "definitions", "for", "change"]:
+        return combine(phrase("show differences for change") + words[-1:],
+                       phrase("show affected definitions for change") + words[-1:])
     return words
 
 
@@ -24725,10 +24803,8 @@ class Language:
     def parse(self, text, *, parameters=None):
         result, words, link = [], [], "start"
         stream = list(tokens(text, comparisons=True))
-        if ("read context for" in self.by_name and len(stream) == 6 and stream[0].key == "in"
-                and [w.key for w in stream[2:]] == ["show", "outline", "and", "dependencies"]):
-            stream = [Token(word, 0, len(text)) if isinstance(word, str) else word for word in
-                      ("show", "outline", "of", stream[1], "also", "show", "dependencies", "of", stream[1])]
+        if "read context for" in self.by_name:
+            stream = compound_words(stream)
         for token in [*stream, Token(";", len(text), len(text))]:
             if token.key not in LINKS:
                 if token.key in ("<", ">") and not (
@@ -27569,6 +27645,13 @@ def literal_matches(ctx, path, expressions, context, source, counters, observed=
 
 
 def search_files(ctx, a):
+    pool = getattr(ctx, "source_pool", None)
+    if pool and pool.batch and not ctx.count_matches:
+        return pool.scan(ctx, "search", a, lambda: scan_files(ctx, a))
+    return scan_files(ctx, a)
+
+
+def scan_files(ctx, a):
     root = ctx.resolve(a.get("path", "."))
     if "path" not in a:
         needle = a["term"].casefold()
@@ -27891,6 +27974,10 @@ def perform_files(ctx, name, a, incoming):
         if needle:
             entries = (e for e in entries if needle in e[0].name.casefold())
         fields = ctx.path_fields
+        pool = getattr(ctx, "source_pool", None)
+        if pool and pool.batch and name == "list files" and fields is None:
+            return pool.scan(ctx, name, a,
+                             lambda: result((path_row(ctx, *row) for row in entries), "listed", schema="path"))
         return result((path_row(ctx, *row, fields=fields) for row in entries), "listed", schema="path")
     if name == "show details":
         row = path_row(ctx, path)
@@ -28433,11 +28520,19 @@ def measures(a):
     for entry in a["metrics"]:
         op, _, field = entry.partition(" ")
         op = op.lower()
-        if not (entry.lower() == "count" or op in ("total", "average", "maximum", "minimum") and field):
+        if op == "count" and field.lower().startswith("where "):
+            words = query_words(list(tokens(field)))
+            condition = match("{field:field} {operator:operator} {value:text}", words[1:])
+            if not condition:
+                raise Fault("invalid_arguments", "Use count where FIELD is VALUE.")
+            name = "count_" + "_".join(w.text for w in words)
+            field = condition
+        elif not (entry.lower() == "count" or op in ("total", "average", "maximum", "minimum") and field):
             raise Fault(
                 "invalid_arguments", "Use count, total, minimum, maximum or average followed by a field."
             )
-        name = op + ("_" + field.replace(" ", "_") if field else "")
+        else:
+            name = op + ("_" + field.replace(" ", "_") if field else "")
         if name in seen:
             raise Fault("duplicate_field", field=name)
         seen.add(name)
@@ -28616,7 +28711,8 @@ def grouped(ctx, a, incoming):
                 vals = state[2]
                 for j, (op, field, _) in enumerate(specs):
                     if op == "count":
-                        vals[j] += 1
+                        if not field or satisfies(row, field):
+                            vals[j] += 1
                         continue
                     n = number(field_value(row, field), i, field) if field else calculate(row, a, i)
                     if op in ("minimum", "maximum"):
@@ -30439,6 +30535,9 @@ def perform_projects(ctx, name, a, incoming):
     if a.get("symbol") and name in ("read definition", "read method", "read class",
                                     "show outline of", "show dependencies of"):
         return select_declaration(ctx, paths, name, a["symbol"])
+    pool = getattr(ctx, "source_pool", None)
+    if pool and pool.batch and name in ("find callers of", "find references to"):
+        return pool.scan(ctx, name, a, lambda: inspect(ctx, name, a, paths))
     return inspect(ctx, name, a, paths)
 
 
@@ -32540,21 +32639,26 @@ def result_page(ctx, data, rows=200, cursor=None, baseline=None, inspection=None
     items = data["items"]
     start = cursor["position"] if cursor else 0
     end, size = start, 0
-    estimate = getattr(ctx, "page_cost", None)
-    budget = estimate(data) if estimate else 0
+    planner = getattr(ctx, "page_plan", None)
+    sizes = []
     while end < len(items) and end - start < rows:
         raw = encode(items[end])
         length = len(raw) + 1
         if end > start and size + length > LIMITS["page"]:
             break
-        if estimate:
-            budget -= estimate(data, items[end], raw)
-            if end > start and budget < 0:
-                break
+        if planner:
+            sizes.append(length)
         if getattr(ctx, "wire_rows", None) is not None:
             ctx.wire_rows.append(raw)
         size += length
         end += 1
+    if planner:
+        chosen = planner(data, start, end, cursor.get("inspection") if cursor else inspection)
+        if start < chosen < end:
+            if getattr(ctx, "wire_rows", None) is not None:
+                del ctx.wire_rows[chosen-end:]
+            size = sum(sizes[:chosen-start])
+            end = chosen
     key = None
     if end < len(items):
         if cursor is None:
@@ -32573,7 +32677,7 @@ def result_page(ctx, data, rows=200, cursor=None, baseline=None, inspection=None
                 or sum(c["bytes"] for c in ctx.cursors.values()) + cursor["bytes"] > LIMITS["total"]
             ):
                 ctx.cursors.popitem(last=False)
-        if estimate:
+        if planner:
             while True:
                 key = "R" + base64.urlsafe_b64encode(os.urandom(6)).decode()
                 if key not in ctx.cursors:
