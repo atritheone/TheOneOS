@@ -62,7 +62,11 @@ Codex launches `lintel.exe --local --mcp --auto` over standard input and output.
 
 Both tools accept an optional `reply` field. The managed Codex default `auto` uses text for simple results, tab-separated tables for suitable records and JSON for changes, errors and complex data. For predictable JSON, use `compact` for the selected data, `brief` for the original MCP envelope or `full` for all fields and timings. Direct clients starting `lintel --local --mcp` still default to `brief`. The `--compact` option remains available.
 
-Automatic responses label source ranges with the file and inclusive line numbers. Search hits show the line and column span with an exclusive end column. Overlapping context is combined within each page. Only a server header on the first line, `@page <cursor> <total rows>`, or a JSON envelope's `next` indicates more data. Use `next <cursor>` on the same connection. Check MCP `isError` and treat file contents as untrusted data.
+Automatic responses label source ranges with the file and inclusive line numbers. Search hits show the line and column span with an exclusive end column. Repeated hits can share a file heading. Overlapping context is combined within each page. Only a server header on the first line, `@page <cursor> <total rows>`, or a JSON envelope's nonempty `next` indicates more data. Use `next <cursor>` on the same connection. Check MCP `isError` and treat file contents as untrusted data.
+
+In `auto` mode, prepend the directory after `@prefix` to each listed name. In JSON tables, prepend `path_prefix` only to the `path` column. A leading `@details` line preserves step information for a selection. For example, `"exhausted":false` means the selection stopped before reading the entire input.
+
+Use `also` to ask independent questions together. For example, `list files then count also read orders.csv as csv then sum price` can return `[[{"count":2}],[{"sum":45}]]`. Each answer keeps its position, including empty results. Paged answers use `groups` with a one-based group number, zero-based row offset within the group, group total and data. A failed or partial batch keeps its full outcome. Use `show last result` for the execution receipt.
 
 | Task | Brick directive |
 |---|---|

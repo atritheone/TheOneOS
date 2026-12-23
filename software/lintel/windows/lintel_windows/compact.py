@@ -59,6 +59,11 @@ def by_path(rows, cwd, keys, label):
     return {"columns": keys, label: groups}
 
 
+def sliced(steps):
+    """Only these operations preserve the original row identity and order."""
+    return len(steps) > 1 and all(s["directive"] in {"take", "take last", "skip"} for s in steps[1:])
+
+
 def data(result, last):
     rows, cwd = result["items"], result["cwd"]
     name = last["directive"]
@@ -87,15 +92,15 @@ def data(result, last):
     # Slice operations change the declared schema to record.v1 but leave
     # row identity intact. Never infer a provider just from user JSON keys.
     steps = result["steps"]
-    sliced = len(steps) > 1 and all(s["directive"] in {"take", "take last", "skip"} for s in steps[1:])
+    is_slice = sliced(steps)
     if ((name == "read" and result["schema"] == "line.v1")
-            or sliced and steps[0]["directive"] == "read" and "numbered" in steps[0]):
+            or is_slice and steps[0]["directive"] == "read" and "numbered" in steps[0]):
         first, file = rows[0]["line"], rows[0]["name"]
         if all(set(r) == {"line", "name", "text"} and r["line"] == first + i and r["name"] == file
                for i, r in enumerate(rows)):
             return {"name": file, "first": first, "lines": [r["text"] for r in rows]}
     if (name == "search" and result["schema"] == "match.v1") or (
-            sliced and steps[0]["directive"] == "search" and "matched" in rows[0]):
+            is_slice and steps[0]["directive"] == "search" and "matched" in rows[0]):
         keys = ["line", "column", "end_column", "text"]
         keys.extend(k for k in ("before", "after") if any(row[k] for row in rows))
         return by_path(rows, cwd, keys, "matches")
@@ -122,6 +127,11 @@ def details(step):
     return fields
 
 
+def needs_receipt(steps):
+    return any(s["status"] != "ok" or s["code"] == "receipt" or s.get("skipped") or s.get("limited")
+               for s in steps)
+
+
 def project(result, undo=None):
     steps = result["steps"]
     if (not steps or result.keys() - ENVELOPE or result.get("reason") not in (None, "page_limit")
@@ -143,8 +153,7 @@ def project(result, undo=None):
             if key in last and (key != "message" or last[key] != result["code"].replace("_", " ")):
                 error[key] = last[key]
         return error
-    if any(s["status"] != "ok" or s["code"] == "receipt" or s.get("skipped") or s.get("limited")
-           for s in steps):
+    if needs_receipt(steps):
         return result
     if last["code"] == "not_modified":
         return {"unchanged": True}
@@ -169,3 +178,48 @@ def project(result, undo=None):
     if result["next"]:
         out.update(next=result["next"], total=result["total_rows"])
     return out
+
+
+def collection(result):
+    """Project ordered 'also' branches separately. Offsets in groups are global."""
+    if (result.keys() - ENVELOPE - {"groups"} or result["status"] != "ok"
+            or result["schema"] != "collection.v1" or result["code"] != "collected"
+            or result.get("reason") not in (None, "page_limit") or needs_receipt(result["steps"])):
+        return None
+    start = result["offset"]
+    stop = start + len(result["items"])
+    final = stop == result["total_rows"]
+    if (start < 0 or stop > result["total_rows"] or result["rows"] != stop - start
+            or final != result["complete"] or final == bool(result["next"])):
+        return None
+    paged = start > 0 or not final
+    answers = []
+    offset = step = 0
+    for number, group in enumerate(result["groups"], 1):
+        if (group.keys() != {"first_step", "last_step", "offset", "rows", "schema", "status", "code"}
+                or group["status"] != "ok" or group["offset"] != offset or group["rows"] < 0
+                or group["first_step"] != step + 1 or group["last_step"] <= step):
+            return None
+        steps = result["steps"][step:group["last_step"]]
+        step = group["last_step"]
+        first, offset = offset, offset + group["rows"]
+        # Empty groups at a page boundary belong to the following page.
+        if (first >= stop and not final) or (first < start and offset <= start):
+            continue
+        lo, hi = max(first, start), min(offset, stop)
+        rows = result["items"][lo - start:hi - start]
+        branch = dict(steps=steps, items=rows, schema=group["schema"], status="ok",
+                      code=group["code"], cwd=result["cwd"], complete=True, next=None)
+        answer = project(branch)
+        if answer is branch:
+            return None
+        if answer == {"items": rows} or (len(rows) == 1 and answer == rows[0]):
+            answer = rows
+        if paged:
+            answer = dict(group=number, offset=lo - first, total=group["rows"], data=answer)
+        answers.append(answer)
+    if not answers or offset != result["total_rows"] or step != len(result["steps"]):
+        return None
+    if paged:
+        return dict(groups=answers, next=result["next"], total=result["total_rows"])
+    return answers
