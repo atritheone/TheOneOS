@@ -19,7 +19,7 @@ def probe(exe):
         env = {k: v for k, v in os.environ.items() if not k.upper().startswith("LINTEL_")}
         env["LOCALAPPDATA"] = folder
         proc = subprocess.Popen(
-            [exe, "--local", "--mcp", "--compact"], cwd=work, env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE
+            [exe, "--local", "--mcp", "--auto"], cwd=work, env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE
         )
         try:
 
@@ -44,7 +44,8 @@ def probe(exe):
                 )
                 if result.get("isError", False) != denied:
                     raise RuntimeError(f"Unexpected result for {command!r}: {result}")
-                return json.loads(result["content"][0]["text"])
+                text = result["content"][0]["text"]
+                return json.loads(text) if change else text
 
             send(
                 "initialize",
@@ -66,7 +67,7 @@ def probe(exe):
             call("read windows system", 8)
             call("create tier demo", 9, change=True)
             call("ct demo", 10)
-            if not call("tier", 11)["cwd"].endswith("/demo"):
+            if not call("tier", 11).endswith("/demo"):
                 raise RuntimeError("Session lost current tier")
             answer = call("create test.txt", 12, change=True)
             if not (work / "demo/test.txt").is_file():
@@ -100,30 +101,34 @@ def configure(exe, remove):
     end = "# END Lintel managed MCP\n"
     settings = {
         "command": str(exe),
-        "args": ["--local", "--mcp", "--compact"],
+        "args": ["--local", "--mcp", "--auto"],
         "default_tools_approval_mode": "writes",
         "tools": {"change": {"approval_mode": "prompt"}},
     }
-    block = (
-        header
-        + "[mcp_servers.lintel]\ncommand = "
-        + json.dumps(str(exe), ensure_ascii=False)
-        + '\nargs = ["--local", "--mcp", "--compact"]\ndefault_tools_approval_mode = "writes"\ntools.change.approval_mode = "prompt"\n'
-        + end
-    )
-    old_block = block.replace(', "--compact"]', ']')
-    legacy = current == dict(settings, args=settings["args"][:-1]) and body.count(old_block) == 1
+
+    def managed(args):
+        return (
+            header + "[mcp_servers.lintel]\ncommand = " + json.dumps(str(exe), ensure_ascii=False)
+            + "\nargs = " + json.dumps(args)
+            + '\ndefault_tools_approval_mode = "writes"\ntools.change.approval_mode = "prompt"\n' + end
+        )
+
+    block = managed(settings["args"])
+    previous = None
+    for args in (["--local", "--mcp"], ["--local", "--mcp", "--compact"], settings["args"]):
+        if current == dict(settings, args=args) and body.count(managed(args)) == 1:
+            previous = managed(args)
     if remove:
         if current is None:
             print("Lintel is already absent from Codex.")
             return
-        if not legacy and (current != settings or body.count(block) != 1):
+        if previous is None:
             raise RuntimeError(
                 "Lintel registration was customized. Preserve the custom settings and remove it manually."
             )
-        body = body.replace(old_block if legacy else block, "", 1)
-    elif legacy:
-        body = body.replace(old_block, block, 1)
+        body = body.replace(previous, "", 1)
+    elif previous and previous != block:
+        body = body.replace(previous, block, 1)
     else:
         if current == settings:
             print("Lintel already configured.")

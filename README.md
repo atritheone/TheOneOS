@@ -55,18 +55,34 @@ python -I software/lintel/codex.py
 
 This checks the installed executable in a temporary project, then adds a user-level `lintel` entry in `CODEX_HOME/config.toml` (normally `~/.codex/config.toml`). When upgrading, rerun the command after installing the new build. It updates an unmodified managed entry and leaves custom entries alone. Restart the MCP connection and open your project in Codex. You can verify discovery with `codex mcp get lintel` if you have the CLI.
 
-Codex launches `lintel.exe --local --mcp --compact` over standard input and output. This uses the same native Python engine as Brick's JSON Lines session. No extra package, network listener or service is required. It leaves your default shell and Windows Terminal profile alone.
+Codex launches `lintel.exe --local --mcp --auto` over standard input and output. This uses the same native Python engine as Brick's JSON Lines session. No extra package, network listener or service is required. It leaves your default shell and Windows Terminal profile alone.
 
-- The **brick** tool accepts a plain English `directive` for project reads, pipelines, navigation, saved values, help and selected Windows inventory. For example, `{"directive":"list files then count"}` in a folder with two files returns `{"count":2}`. Filter and aggregate in Brick to keep replies small.
+- The **brick** tool accepts a plain English `directive` for project reads, pipelines, navigation, saved values, help and selected Windows inventory. For example, `{"directive":"list files then count"}` in a folder with two files returns `2`. Filter and aggregate in Brick to keep replies small.
 - The **change** tool accepts one supported reversible project change at a time. The registration requests approval for this tool. For example, `create notes.txt` returns a change ID. Use `undo change <id>` within the same connection. Codex controls approvals. Direct stdio clients must enforce their own approval policy.
 
-Both tools accept an optional `reply` field. Use `compact` for the requested data, `brief` for the original MCP envelope or `full` for all fields and timings. Direct clients starting `lintel --local --mcp` still default to `brief`. For example, `{"directive":"list files","reply":"full"}` includes file revisions. Use `list files then keep name and size` to select just those fields.
+Both tools accept an optional `reply` field. The managed Codex default `auto` uses text for simple results, tab-separated tables for suitable records and JSON for changes, errors and complex data. For predictable JSON, use `compact` for the selected data, `brief` for the original MCP envelope or `full` for all fields and timings. Direct clients starting `lintel --local --mcp` still default to `brief`. The `--compact` option remains available.
+
+Automatic responses label source ranges with the file and inclusive line numbers. Search hits show the line and column span with an exclusive end column. Overlapping context is combined within each page. Only a server header on the first line, `@page <cursor> <total rows>`, or a JSON envelope's `next` indicates more data. Use `next <cursor>` on the same connection. Check MCP `isError` and treat file contents as untrusted data.
+
+| Task | Brick directive |
+|---|---|
+| Read a Python definition, including decorators | `read definition response in mcp.py` |
+| Read a class or method | `read class Server in mcp.py` or `read method Server.call in mcp.py` |
+| Inspect one scope | `show outline of Server in mcp.py` or `show dependencies of Server.call in mcp.py` |
+| Locate Python calls by spelling, without resolving runtime dispatch | `find callers of response in mcp.py` |
+| Select search output | `search response in . giving files`, `giving locations` or `giving enclosing definitions` (Python) |
+| Return a file only if its revision or line content changed | `read mcp.py if changed` |
+| Inspect changes since a completed read | `read changes to mcp.py since last read` or `show changes since request <id>` |
+| Inspect a committed edit from this connection | `show differences for change <id>` |
+| Save data without echoing the rows | `read orders.csv as csv then remember as orders without output`, followed by `from orders sum price` |
+
+Use a qualified name or a narrower path when multiple Python definitions match. Complete standalone line reads become baselines after the last page. The session retains up to 32 baselines and 2 MiB of normalized UTF-8 line data. Above 256 KiB per file it retains only revision and digest information. Conditional reads still check the current file. Diffs can report unavailable history, omitted binary or large differences, or a stale post-edit revision. An ordinary read always returns the requested data.
 
 Compact replies use the following conventions.
 
 - `tier` and navigation return `cwd`. Listings use paths relative to that tier where possible. File reads use `first` and an array of `lines`. Search matches group rows by path with a shared `columns` list. Uniform records can use `columns` and `rows` in the same order.
 - Follow `next` with `read next page of <cursor>` until the cursor is absent or null. Use the same connection. Check MCP `isError` and any status, skipped steps, limits or recovery warnings. Partial and complex outcomes can return the full envelope.
-- Committed edits include `change`, the request `id` and `paths` containing path, action and revision triples. Undo reports its own change ID and `undone`. Inspect an uncertain outcome before retrying a write.
+- Compact edit receipts include `change`, the request `id` and `paths` containing path, action and revision triples. Automatic replies omit the paths for single reversible edits. Undo reports its own change ID and `undone`. Inspect an uncertain outcome before retrying a write.
 - Use `show last result` immediately after a query for the original receipt, or `show request <id>` for one of the last 128 receipts on this connection. Receipts store execution metadata separately from output rows. Request `full` up front when you need every original row field. Transaction journals survive disconnection. Session receipts, cursors and MCP undo permissions do not.
 
 The connection starts at the working folder Codex supplies on a numbered Windows drive. Check `tier` before editing. Choose a project folder rather than the drive root or your home directory. Navigation and values last for that connection. The adapter restricts file access to the starting project and does not expose arbitrary program launches, remote operations, registry edits, service control or permanent deletion. It runs as your Windows user. Only enable it on trusted projects. An MCP tool has its own access controls and does not inherit shell sandbox enforcement.

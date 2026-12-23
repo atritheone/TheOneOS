@@ -23078,6 +23078,13 @@ BRIEF = {
     "check project": "check Python files for syntax errors",
     "list tests in": "find Python tests in a tier",
     "show outline of": "list definitions in a Python file",
+    "read definition": "read a Python declaration",
+    "read method": "read a Python method",
+    "read class": "read a Python class",
+    "find callers of": "find Python call sites by name",
+    "read changes to": "diff against the last complete read",
+    "show changes since request": "diff against a saved read",
+    "show differences for change": "inspect a committed edit",
     "show dependencies of": "list the modules a Python file imports",
     "find definition": "find where a Python name is defined",
     "find references to": "find uses of a Python name",
@@ -23582,7 +23589,7 @@ def entries(original=(), *, windows=False):
     add("show request", TARGET)
     add("show receipt for", TARGET)
     add("forget receipt for", TARGET, ("permanently @confirmed",), effect="irreversible")
-    add("read next page of", TARGET)
+    add("read next page of", TARGET, aliases=("next",))
     add("show limits")
 
     family = "files"
@@ -23621,6 +23628,7 @@ def entries(original=(), *, windows=False):
             "as lines @lines",
             "as a table @table",
             "as {format:word}",
+            "if changed @conditional",
         ),
         "line",
         description="Read a file. Line and byte ranges are 1-based and inclusive. Use attached input for data, never protocol stdin.",
@@ -23632,8 +23640,18 @@ def entries(original=(), *, windows=False):
             "read invoices.jsonl as rows",
             "read orders.csv as lines",
             "read orders.csv as csv streaming",
+            "read app.log if changed",
         ),
     )
+    add("read changes to", PATH + " since last read", output="difference",
+        description="Compare a text file with its last complete session read.",
+        examples=("read changes to app.log since last read",))
+    add("show changes since request", TARGET, output="difference",
+        description="Compare a file with a retained read request in this session.",
+        examples=("show changes since request Q9",))
+    add("show differences for change", TARGET, output="difference",
+        description="Inspect the diff of a committed change while its revisions still match.",
+        examples=("show differences for change C8",))
     for name in ("search files", "search tiers", "search names"):
         add(
             name,
@@ -23659,6 +23677,9 @@ def entries(original=(), *, windows=False):
             HIDDEN,
             "with {context:int} lines around",
             "with {context:int} line around",
+            "giving files @files",
+            "giving locations @locations",
+            "giving enclosing definitions @enclosing",
             LIMIT,
         ),
         "match",
@@ -23870,7 +23891,7 @@ def entries(original=(), *, windows=False):
     change("save as", PATH, (REPLACING,), accepts=stream)
     change("append to", PATH, accepts=stream)
     add("copy to clipboard", accepts=stream, effect="gui")
-    add("remember as", DIRECTIVE_NAME, accepts=stream, effect="session")
+    add("remember as", DIRECTIVE_NAME, ("without output @quiet",), accepts=stream, effect="session")
     add("show value", DIRECTIVE_NAME, ("twice @twice",))
     add("forget value", DIRECTIVE_NAME, effect="session")
 
@@ -23933,11 +23954,16 @@ def entries(original=(), *, windows=False):
         "show project",
         "check project",
         "list tests in",
-        "show outline of",
-        "show dependencies of",
         "check syntax",
     ):
         add(name, ("", PATH) if name in ("show project", "check project") else PATH, output="diagnostic")
+    for name in ("show outline of", "show dependencies of"):
+        add(name, ("{symbol:word} in " + PATH, PATH), output="diagnostic")
+    for name in ("read definition", "read class", "read method", "find callers of"):
+        add(name, "{symbol:word} in " + PATH, output="symbol" if name == "find callers of" else "line",
+            description=("Locate Python call sites by lexical name." if name == "find callers of" else
+                         "Read a Python declaration by simple or qualified name, including decorators."),
+            examples=(name + (" Server.call" if name == "read method" else " Server") + " in mcp.py",))
     for name in ("find definition", "find references to"):
         add(name, "{symbol:word} in " + PATH, output="symbol")
     add("format project", ("", PATH), (PREVIEW,), effect="write")
@@ -24362,6 +24388,11 @@ def bind(spec, args):
         raise Fault("invalid_arguments", "Check the arguments for " + spec.name + ".")
     for keys in EXCLUSIVE:
         if sum(k in args for k in keys) > 1:
+            raise Fault("conflicting_clauses")
+    if spec.name == "read" and args.get("conditional") and args.keys() - {"path", "conditional"}:
+        raise Fault("conflicting_clauses")
+    if spec.name == "search" and {"locations", "files", "enclosing"} & args.keys():
+        if "path" not in args or len({"locations", "files", "enclosing", "context"} & args.keys()) != 1:
             raise Fault("conflicting_clauses")
     if args.get("from", 0) > args.get("to", 2**31) or args.get("byte", 0) > args.get("end", 2**31):
         raise Fault("invalid_range")
@@ -24917,6 +24948,7 @@ class Context:
         self.path_fields = None
         self.plans = OrderedDict()
         self.receipts = OrderedDict()
+        self.read_history = OrderedDict()
         self.cursors = OrderedDict()
         self.uploads = {}
         self.runs = {}
@@ -27572,10 +27604,133 @@ def observe(ctx, name, a):
     return result(changes(), "observed")
 
 
+# Only complete standalone text reads can become comparison baselines.
+# Store normalized line data, never file handles or durable copies.
+READ_SNAPSHOT = 256 * 1024
+
+
+def previous_read(ctx, label):
+    return next((v for v in reversed(ctx.read_history.values()) if v[0] == label), None)
+
+
+def read_baseline(ctx, steps, response):
+    if (len(steps) != 1 or steps[0].name != "read" or response["status"] != "ok"
+            or steps[0].args.keys() - {"path", "conditional", "numbers", "lines"}
+            or response.get("schema") != "line.v1" or not response["steps"]):
+        return None
+    step = response["steps"][0]
+    if not step.get("revision") or not step.get("path"):
+        return None
+    rows = response["items"]
+    label, rev = step["path"], step["revision"]
+    # Retain just the digest for large files. A timestamp alone can miss
+    # same-size edits with a restored modification time.
+    checksum = hashlib.sha256()
+    data = bytearray()
+    for row in rows:
+        line = (row["text"] + "\n").encode("utf8")
+        checksum.update(line)
+        if data is not None:
+            if len(data) + len(line) <= READ_SNAPSHOT:
+                data.extend(line)
+            else:
+                data = None
+    saved = label, rev, bytes(data) if data is not None else None, checksum.digest()
+    if steps[0].args.get("conditional") and previous_read(ctx, label) == saved:
+        response.update(items=[], code="not_modified")
+        step.update(rows=0, code="not_modified")
+    return saved
+
+
+def remember_read(ctx, uid, saved):
+    history = ctx.read_history
+    size = sum(len(v[2] or b"") for v in history.values()) + len(saved[2] or b"")
+    while history and (len(history) >= 32 or size > 2 * MIB):
+        size -= len(history.popitem(last=False)[1][2] or b"")
+    history[uid] = saved
+
+
+def text_difference(label, before, after):
+    row = {"path": label}
+    if max(len(before), len(after)) > READ_SNAPSHOT or b"\0" in before or b"\0" in after:
+        return dict(row, diff_omitted=True)
+    try:
+        left, right = (raw.decode("utf8").splitlines(keepends=True) for raw in (before, after))
+    except UnicodeDecodeError:
+        return dict(row, diff_omitted=True)
+    # Bound worst-case sequence matching for highly repetitive input.
+    if len(left) * len(right) > 16_000_000:
+        return dict(row, diff_omitted=True)
+    lines = difflib.unified_diff(left, right, label, label)
+    row["diff"] = "".join(s if s.endswith("\n") else s + "\n\\ No newline at end of file\n" for s in lines)
+    return row
+
+
+def read_difference(ctx, a):
+    ctx.verify()
+    if "target" in a:
+        saved = ctx.read_history.get(a["target"])
+    else:
+        saved = previous_read(ctx, ctx.display(ctx.resolve(a["path"])))
+    if not saved or saved[2] is None:
+        raise Fault("snapshot_unavailable", "Read the complete text file first. Snapshots retain up to 256 KiB.")
+    label, rev, before, _ = saved
+    path = ctx.resolve(label, links=False)
+    key = ctx.record(path)
+    if not key:
+        raise Fault("not_found", path=label)
+    if rev.partition("-")[0] != revision(key).partition("-")[0]:
+        raise Fault("drive_changed", status="denied")
+    if key[2] > READ_SNAPSHOT:
+        raise Fault("file_too_large", path=label)
+    after = "".join(text + "\n" for _, text in text_lines(ctx, path)).encode("utf8")
+    row = text_difference(label, before, after)
+    row["state"] = "unchanged" if before == after and rev == revision(key) else "changed"
+    return result([row], "compared", schema="difference")
+
+
+def change_differences(ctx, key):
+    ctx.verify()
+    doc = read_record(ctx, key)
+    if doc["state"] != "committed":
+        raise Fault("change_not_committed", change=key)
+    boot = boot_id(ctx)
+    after_boot = boot and doc.get("boot") and boot != doc["boot"]
+    for entry in doc["entries"]:
+        ctx.tick()
+        label = entry["path"]
+        path = ctx.resolve(label, links=False)
+        if entry.get("drive") != drive_id(ctx, path):
+            raise Fault("drive_changed", status="denied")
+        ctx.record(path)
+        actual = snapshot(ctx, path)
+        if fingerprint(actual) != entry["after"] or (
+            actual is not DIRECTORY and not revision_matches(path, entry, journal_stamp(ctx, path) or (), after_boot)
+        ):
+            raise Fault("stale_revision", path=label)
+        old = entry["before"]
+        state = "created" if old is None else "removed" if actual is None else "changed"
+        if old == "tier" or actual is DIRECTORY:
+            yield {"path": label, "state": state, "kind": "tier"}
+            continue
+        before = None if old is None else base64.b64decode(entry["original"], validate=True)
+        if fingerprint(before) != old:
+            raise Fault("invalid_journal")
+        yield dict(text_difference(label, before or b"", actual or b""), state=state,
+                   revision=revision(ctx.versions[path]))
+
+
+
 def perform_files(ctx, name, a, incoming):
+    if name in ("read changes to", "show changes since request"):
+        return read_difference(ctx, a)
+    if name == "show differences for change":
+        return result(change_differences(ctx, a["target"]), "compared", schema="difference")
     if name == "read":
         return read_file(ctx, a, incoming)
     if name == "search":
+        if {"files", "locations", "enclosing"} & a.keys():
+            return project_search(ctx, a)
         return search_files(ctx, a)
     if name in ("watch", "follow"):
         return observe(ctx, name, a)
@@ -28028,6 +28183,8 @@ def perform_records(ctx, name, a, incoming):
         return result([{"valid": True}], "valid")
     if name == "remember as":
         ctx.keep(a["name"], incoming)
+        if a.get("quiet"):
+            return result([{"saved": a["name"], "rows": len(incoming)}], "saved_value")
         return result(incoming, "remembered", value=a["name"], schema=ctx.incoming_schema)
     if name in ("show value", "forget value", "join with value", "combine with value"):
         saved = ctx.values.get(a["name"])
@@ -29883,19 +30040,126 @@ def sources(ctx, root, matching="*.py", *, hidden=False):
     ]
 
 
-def inspect(ctx, name, a, paths):
-    definitions = (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)
+DECLARATIONS = (ast.ClassDef, ast.FunctionDef, ast.AsyncFunctionDef)
+
+
+def scoped_nodes(tree):
+    """Track lexical owners. Decorators and default arguments belong to the outer scope."""
+    pending = [(tree, "", False)]
+    while pending:
+        node, owner, in_class = pending.pop()
+        yield node, owner, in_class
+        if isinstance(node, DECLARATIONS):
+            qualified = owner + "." + node.name if owner else node.name
+            for child in ast.iter_child_nodes(node):
+                if isinstance(child, ast.stmt):
+                    pending.append((child, qualified, isinstance(node, ast.ClassDef)))
+                else:
+                    pending.append((child, owner, in_class))
+        else:
+            pending.extend((child, owner, in_class) for child in ast.iter_child_nodes(node))
+
+
+def declarations(tree):
+    for node, owner, in_class in scoped_nodes(tree):
+        if isinstance(node, DECLARATIONS):
+            qualified = owner + "." + node.name if owner else node.name
+            kind = "class" if isinstance(node, ast.ClassDef) else "method" if in_class else "function"
+            start = min([node.lineno] + [d.lineno for d in node.decorator_list])
+            yield qualified, kind, start, node
+
+
+def python_tree(ctx, path):
+    raw = ctx.read(path)
+    try:
+        return ast.parse(raw, filename=ctx.display(path))
+    except (SyntaxError, ValueError) as error:
+        raise Fault("syntax_error", str(error), path=ctx.display(path), line=getattr(error, "lineno", None)) from None
+
+
+def select_declaration(ctx, paths, name, symbol):
+    wanted = {"read method": "method", "read class": "class"}.get(name)
+    matches = []
+    selected = None
+    for path in paths:
+        tree = python_tree(ctx, path)
+        for qualified, kind, start, node in declarations(tree):
+            if symbol not in (qualified, node.name) or wanted and kind != wanted:
+                continue
+            matches.append(dict(path=ctx.display(path), name=qualified, kind=kind, line=start, end_line=node.end_lineno))
+            if len(matches) == 1:
+                selected = path, node, start
+            if len(matches) >= LIMITS["rows"]:
+                raise Fault("limit_exceeded")
+    if not selected:
+        raise Fault("definition_not_found", symbol=symbol)
+    if len(matches) > 1:
+        return result(matches, "ambiguous_definition", status="failed", schema="symbol")
+    path, node, start = selected
+    if name.startswith("read "):
+        return read_file(ctx, {"path": ctx.display(path), "from": start, "to": node.end_lineno}, ())
+    return inspect(ctx, name, {}, [path], scope=node)
+
+
+def project_search(ctx, a):
+    """Project matches before downstream reducers, preserving skip and limit signals."""
+    if a.get("enclosing") and "matching" not in a:
+        a = dict(a, matching="*.py")
+    answer = search_files(ctx, a)
+    stream = answer.items
+    answer.schema = "path" if a.get("files") else "symbol"
+
+    def generate():
+        current = None
+        for row in stream:
+            label = row["path"]
+            if a.get("locations"):
+                yield {k: row[k] for k in ("path", "line", "column", "end_column")}
+                continue
+            if label != current:
+                current = label
+                if a.get("files"):
+                    yield {"path": label}
+                    continue
+                path = ctx.resolve(label)
+                if path.suffix.casefold() != ".py":
+                    raise Fault("python_source_required", path=label)
+                scopes = iter(sorted(declarations(python_tree(ctx, path)), key=lambda x: x[2]))
+                pending = next(scopes, None)
+                stack = []
+                emitted = set()
+            if a.get("files"):
+                continue
+            line = row["line"]
+            while pending and pending[2] <= line:
+                stack.append(pending)
+                pending = next(scopes, None)
+            while stack and stack[-1][3].end_lineno < line:
+                stack.pop()
+            if stack:
+                qualified, kind, start, node = stack[-1]
+                if start not in emitted:
+                    emitted.add(start)
+                    yield dict(path=label, name=qualified, kind=kind, line=start, end_line=node.end_lineno)
+            else:
+                yield dict(path=label, name="<module>", kind="module", line=line, end_line=line)
+
+    answer.items = generate()
+    return answer
+
+
+
+def inspect(ctx, name, a, paths, scope=None):
     diagnostics, rows = [], []
     symbol = a.get("symbol")
     for path in paths:
         ctx.tick()
         location = ctx.display(path)
-        raw = ctx.read(path)
         try:
             if name in ("check syntax", "check project"):
-                compile(raw, str(path), "exec", dont_inherit=True)
+                compile(ctx.read(path), str(path), "exec", dont_inherit=True)
                 continue
-            tree = ast.parse(raw, filename=location)
+            tree = scope if scope is not None else ast.parse(ctx.read(path), filename=location)
         except (SyntaxError, ValueError) as error:
             diagnostics.append(
                 {
@@ -29907,10 +30171,25 @@ def inspect(ctx, name, a, paths):
                 }
             )
             continue
+        if name == "find callers of":
+            for node, owner, _ in scoped_nodes(tree):
+                if not isinstance(node, ast.Call):
+                    continue
+                target = node.func
+                parts = []
+                while isinstance(target, ast.Attribute):
+                    parts.append(target.attr)
+                    target = target.value
+                if isinstance(target, ast.Name):
+                    parts.append(target.id)
+                if parts and symbol in (parts[0], ".".join(reversed(parts))):
+                    rows.append(dict(path=location, name=symbol, kind="call", caller=owner or "<module>",
+                                     line=node.lineno, byte_column=node.col_offset + 1, end_line=node.end_lineno))
+            continue
         for node in ast.walk(tree):
             label, kind = None, None
             if name in ("show outline of", "find definition"):
-                if isinstance(node, definitions):
+                if isinstance(node, DECLARATIONS):
                     label, kind = node.name, "class" if isinstance(node, ast.ClassDef) else "function"
                 elif (
                     name == "find definition"
@@ -29942,7 +30221,7 @@ def inspect(ctx, name, a, paths):
                         "kind": kind,
                     }
                 )
-    rows.sort(key=lambda r: (r["path"], r["line"]))
+    rows.sort(key=lambda r: (r["path"], r["line"], r.get("byte_column", 0)))
     return result(
         diagnostics + rows,
         "syntax_error" if diagnostics else "checked",
@@ -30058,6 +30337,9 @@ def perform_projects(ctx, name, a, incoming):
         raise Fault("no_python_files")
     if name == "format project":
         return format_project(ctx, paths, a.get("preview"))
+    if a.get("symbol") and name in ("read definition", "read method", "read class",
+                                    "show outline of", "show dependencies of"):
+        return select_declaration(ctx, paths, name, a["symbol"])
     return inspect(ctx, name, a, paths)
 
 
@@ -31301,6 +31583,8 @@ def validate(ctx, steps):
             raise Fault("unknown_value", span=step.span)
         if step.name == "read next page of" and len(steps) > 1:
             raise Fault("page_request_required", span=step.span)
+        if step.name == "read" and step.args.get("conditional") and len(steps) > 1:
+            raise Fault("standalone_read_required", span=step.span)
         if step.name == "cancel request" and len(steps) > 1:
             raise Fault("control_frame_required", span=step.span)
         if (step.spec.effect == "remote" or step.spec.family in ctx.language.services) and not available(
@@ -31510,7 +31794,8 @@ def chain(ctx, steps):
         ctx.bound = dict(ctx.versions)
         next_step = steps[index + 1] if index + 1 < len(steps) else None
         ctx.path_fields = None
-        ctx.count_matches = (step.name == "search" and can_pipe(step, next_step)
+        ctx.count_matches = (step.name == "search" and not {"files", "locations", "enclosing"} & step.args.keys()
+                             and can_pipe(step, next_step)
                              and next_step.name == "count" and not next_step.args)
         if step.spec.returns == "path" and can_pipe(step, next_step):
             if next_step.name == "count":
@@ -32149,15 +32434,21 @@ def upload(ctx, op, frame):
     return {"status": "ok", "code": op, "upload": key, "index": ctx.uploads[key]["next"]}
 
 
-def result_page(ctx, data, rows=200, cursor=None):
+def result_page(ctx, data, rows=200, cursor=None, baseline=None):
     items = data["items"]
     start = cursor["position"] if cursor else 0
     end, size = start, 0
+    estimate = getattr(ctx, "page_cost", None)
+    budget = estimate(data) if estimate else 0
     while end < len(items) and end - start < rows:
         raw = encode(items[end])
         length = len(raw) + 1
         if end > start and size + length > LIMITS["page"]:
             break
+        if estimate:
+            budget -= estimate(data, items[end], raw)
+            if end > start and budget < 0:
+                break
         if getattr(ctx, "wire_rows", None) is not None:
             ctx.wire_rows.append(raw)
         size += length
@@ -32170,6 +32461,7 @@ def result_page(ctx, data, rows=200, cursor=None):
                 "cwd": ctx.cwd,
                 "versions": dict(ctx.versions),
                 "origin": ctx.id,
+                "baseline": baseline,
                 "bytes": len(encode(items)),
                 "expires": time.monotonic() + LIMITS["retention"],
             }
@@ -32181,6 +32473,10 @@ def result_page(ctx, data, rows=200, cursor=None):
         key = ident("R")
         cursor["position"] = end
         ctx.cursors[key] = cursor
+    elif cursor and cursor.get("baseline"):
+        remember_read(ctx, cursor["origin"], cursor["baseline"])
+    elif baseline:
+        remember_read(ctx, ctx.id, baseline)
     return {
         **data,
         "items": items[start:end],
@@ -32582,7 +32878,8 @@ class Engine:
                 response["receipt_error"] = "outcome_unknown"
                 if response["status"] == "ok":
                     response.update(status="partial", code="receipt_unavailable")
-        return result_page(ctx, response, rows)
+        baseline = read_baseline(ctx, steps, response) if not reservation and not frame.get("stream_rows") else None
+        return result_page(ctx, response, rows, baseline=baseline)
 
 
 def events(response, *, seq=1, encoded=None):
@@ -32857,6 +33154,9 @@ def display_rows(reply):
                 )
         return
     last = next((s for s in reversed(reply["steps"]) if s["status"] != "skipped"), {})
+    if last.get("code") == "not_modified":
+        yield "Unchanged"
+        return
     if schema == "difference" and last.get("directive") == "compare" and "equal" in last:
         yield "> " + last["kind"] + (" are identical" if last["equal"] else " are different")
         for row in reply["items"]:
@@ -32909,7 +33209,7 @@ def display_rows(reply):
             yield action + "  " + row["path"]
             if row.get("diff"):
                 yield row["diff"].rstrip("\n")
-        elif schema == "match" and "line" in row:
+        elif schema == "match" and "line" in row and "before" in row:
             yield f"{row['path']}  line {row['line']}, column {row['column']}"
             for context in row["before"]:
                 yield "    " + context

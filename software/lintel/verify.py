@@ -39,7 +39,7 @@ def check(program, lab):
 
     status = json.loads(call("--status"))
     assert status["runtime"] == "windows-native"
-    assert status["directives"] == 261 and status["headless"] == 239
+    assert status["directives"] == 268 and status["headless"] == 246
     assert status["drives"][0]["source"] == "local"
     target = cwd / "orders.csv"
     target.write_bytes(b"price,units\n2,3\n10,4\n")

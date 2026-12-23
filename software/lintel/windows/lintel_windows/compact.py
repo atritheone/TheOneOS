@@ -94,7 +94,8 @@ def data(result, last):
         if all(set(r) == {"line", "name", "text"} and r["line"] == first + i and r["name"] == file
                for i, r in enumerate(rows)):
             return {"name": file, "first": first, "lines": [r["text"] for r in rows]}
-    if (name == "search" and result["schema"] == "match.v1") or sliced and steps[0]["directive"] == "search":
+    if (name == "search" and result["schema"] == "match.v1") or (
+            sliced and steps[0]["directive"] == "search" and "matched" in rows[0]):
         keys = ["line", "column", "end_column", "text"]
         keys.extend(k for k in ("before", "after") if any(row[k] for row in rows))
         return by_path(rows, cwd, keys, "matches")
@@ -103,7 +104,7 @@ def data(result, last):
 
 def details(step):
     fields = {k: v for k, v in step.items() if k not in STEP}
-    if step["directive"] == "read":
+    if step["directive"] in ("read", "read definition", "read class", "read method"):
         for key in ("path", "revision", "encoding", "numbered"):
             fields.pop(key, None)
     if step["directive"] == "search":
@@ -113,7 +114,7 @@ def details(step):
             del fields["skipped"]
     if step["directive"] in ("check file", "check path", "check tier"):
         fields.pop("value", None)
-    if step["directive"] in PROJECTS and fields.get("failures") == 0:
+    if (step["directive"] in PROJECTS or step["directive"] == "find callers of") and fields.get("failures") == 0:
         for key in ("checked", "failures", "resolution"):
             fields.pop(key, None)
     if fields.get("exhausted") is True:
@@ -145,6 +146,8 @@ def project(result, undo=None):
     if any(s["status"] != "ok" or s["code"] == "receipt" or s.get("skipped") or s.get("limited")
            for s in steps):
         return result
+    if last["code"] == "not_modified":
+        return {"unchanged": True}
     if last["code"] == "unchanged":
         out = {"id": result["id"], "code": "unchanged", **details(last), "items": result["items"]}
     elif last.get("change"):
