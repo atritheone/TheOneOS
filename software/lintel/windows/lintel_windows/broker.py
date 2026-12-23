@@ -35,6 +35,7 @@ class Native:
         self.host = providers.Host(mapping(descriptors))
         self.host.console = sys.stdout.isatty()
         self.reservations = {}
+        self.held = {}
         self.features = self.call("hello")
 
     def call(self, op, **args):
@@ -46,6 +47,10 @@ class Native:
                 cost = self.metrics.setdefault(op, dict(calls=0, ms=0, bytes=0))
                 cost["calls"] += 1
                 cost["ms"] += (time.perf_counter() - before) * 1000
+                if op == "stage":
+                    cost["bytes"] += len(args["payload"])
+                elif op == "prepare_tree":
+                    cost["bytes"] += sum(len(data) for _, data, _ in args["entries"] if data is not None)
 
     def invoke(self, op, args):
         host = self.host
@@ -105,17 +110,16 @@ class Native:
         elif op == "files":
             value = files.run(volumes, args)
         elif op == "prepare_tree":
-            self.reserved = transactions.prepare(volumes, **args)
-            value = True
+            self.reserved, value = transactions.prepare(volumes, held=self.held, **args)
         elif op == "publish_tree":
             if not self.reserved or self.reserved[:2] != (args["target"], args["scratch"]):
                 raise PermissionError()
             owned, self.reserved = self.reserved, None
-            value = transactions.publish(volumes, owned)
+            value = transactions.publish(volumes, owned, self.held)
         elif op == "stage":
-            value = transactions.stage_file(volumes, self.reservations, **args)
+            value = transactions.stage_file(volumes, self.reservations, self.held, **args)
         elif op == "commit_file":
-            value = transactions.commit_file(volumes, self.reservations, **args)
+            value = transactions.commit_file(volumes, self.reservations, self.held, **args)
         elif op == "verify":
             value = files.verify(volumes, args["records"])
         elif op == "windows":

@@ -7,9 +7,10 @@ import time
 from pathlib import Path, PureWindowsPath
 
 from windows_brick import Context, Fault, inside
-from .roots import DATA, APP, MOUNTED, PROTECTED, INTERNAL, checked_stat
+
 from .drives import guid
-from .files import pinned
+from .files import hold_parents, pinned
+from .roots import APP, DATA, INTERNAL, MOUNTED, PROTECTED, checked_stat
 
 
 def translate(drives, name):
@@ -57,6 +58,32 @@ class LintelContext(Context):
             "software",
         )
 
+    def release_prepared(self):
+        from .transactions import close_held
+
+        channel = self.host.windows
+        channel.reservations.clear()
+        channel.reserved = None
+        close_held(channel.held)
+
+    def publication_scope(self, tx):
+        # Keep ancestor names stable for the complete transaction. Never
+        # pin a directory which the transaction itself needs to remove.
+        if (
+            len(tx.changes) == 1
+            and isinstance(next(iter(tx.changes.values()))["new"], bytes)
+            or getattr(tx, "private_tree", False)
+        ):
+            return hold_parents()
+        from contextlib import nullcontext
+
+        return nullcontext()
+
+    def refresh(self):
+        if not self.drives:
+            super().refresh()
+            self.numbers = {root.anchor.lower(): n for n, root in self.drives.items() if n != 1}
+
     def physical_system(self, path):
         media = self.host.DRIVES[1]
         if media.get("overlay") and path.is_relative_to(media["base"]):
@@ -85,24 +112,44 @@ class LintelContext(Context):
         super().__init__(root=host.data, host=host, language=language, gui=gui)
         self.cwd = self.drives[1]
         self.writer_lock = DATA / "writer.lock"
+        if host.windows and any(
+            root.anchor.lower() == self.state.anchor.lower() for root, _ in host.windows.host.volumes.values()
+        ):
+            from .transactions import WindowsSegment
+
+            self.segment_writer = WindowsSegment
         self.legacy = lambda name, args: host.service(self, name, args)
 
     def identity(self):
         return "lintel", os.getpid()
 
     def drive(self, path):
-        path = Path(path)
-        if inside(path, self.rubbish_root) or self.physical_system(path):
+        if not isinstance(path, Path):
+            path = Path(path)
+        known = self.drive_cache.get(path)
+        if known is not None:
+            return known
+        number = self.find_drive(path)
+        if len(self.drive_cache) < 256:
+            self.drive_cache[path] = number
+        return number
+
+    def find_drive(self, path):
+        if inside(path, self.drives[1]) or inside(path, self.rubbish_root) or self.physical_system(path):
             return 1
+        number = self.numbers.get(path.anchor.lower())
+        if number is not None and inside(path, self.drives[number]):
+            return number
         return super().drive(path)
 
     def check_components(self, target):
-        if target.resolve(strict=False) != target:
-            raise Fault("link_target_required", status="denied")
         try:
             checked_stat(target)
+            actual = target
         except FileNotFoundError:
-            pass
+            actual = target.parent
+        if actual.resolve(strict=False) != actual:
+            raise Fault("link_target_required", status="denied")
 
     def recheck(self, versions, code="stale_revision"):
         native = {self.display(p): key[1:] for p, key in versions.items() if key and key[0] == "win"}
@@ -131,13 +178,13 @@ class LintelContext(Context):
         # st_dev is assigned per mount namespace. Windows volume GUIDs survive
         # a fresh launch. Including the storage mode keeps a local edit from
         # being replayed against the underlying USB after its ACLs change.
-        if inside(path, self.root / ".rubbish"):
+        if inside(path, self.rubbish_root):
             return "rubbish/" + self.host.DRIVES[1]["uuid"]
         info = self.host.DRIVES[self.drive(path)]
         return ("overlay/" if info.get("overlay") else "volume/") + info["uuid"]
 
     def display(self, path=None):
-        target = Path(path) if path is not None else self.cwd
+        target = self.cwd if path is None else path if isinstance(path, Path) else Path(path)
         if inside(target, self.rubbish_root):
             return "1/" + target.relative_to(self.root).as_posix()
         if self.physical_system(target):
@@ -182,6 +229,8 @@ class LintelContext(Context):
     def _scope(self, target, write=False, *, metadata=False):
         if not isinstance(target, Path):
             target = Path(target)
+        if hasattr(self, "workspace") and not inside(target, self.workspace):
+            raise Fault("outside_workspace", status="denied")
         if inside(target, self.rubbish_root):
             if ".." in target.parts or target.resolve(strict=False) != target:
                 raise Fault("protected_target", status="denied")
@@ -191,7 +240,7 @@ class LintelContext(Context):
         if drive.get("letter") and guid(drive["base"]) != drive["uuid"]:
             raise Fault("drive_unavailable")
         root = drive["base"] if self.physical_system(target) else self.drives[number]
-        parts = target.relative_to(root).parts
+        parts = target.parts[len(root.parts) :]
         first = parts[0].casefold() if parts else ""
         if number == 1:
             if first in INTERNAL | {".rubbish"} or write and first in PROTECTED:
@@ -210,7 +259,8 @@ class LintelContext(Context):
         return number
 
     def authorize(self, target, write=False):
-        target = Path(target)
+        if not isinstance(target, Path):
+            target = Path(target)
         if self.drive(target) == 1:
             return super().authorize(target, write)
         number = self._scope(target, write)
@@ -226,8 +276,10 @@ class LintelContext(Context):
 
     def begin(self):
         super().begin()
+        self.drive_cache = {}
         if self.metrics is not None:
             self.host.windows.metrics = self.metrics["windows_calls"] = {}
+            self.metrics.update(getattr(self, "queue_metrics", {}))
 
     def read_pipeline(self, steps):
         channel = getattr(self.host, "windows", None)
@@ -276,7 +328,6 @@ class LintelContext(Context):
         return data
 
     def read_for_edit(self, path):
-        import base64
 
         channel = getattr(self.host, "windows", None)
         if (
@@ -290,13 +341,12 @@ class LintelContext(Context):
         reply = channel.call("edit_source", path=self.display(path))
         if reply is None:
             return self.read(path)
-        data = base64.b64decode(reply["data"], validate=True)
+        data = reply["data"]
         self.tick(len(data))
         self.record(path, ("win", *reply["key"]))
         return data
 
     def copy_files(self, tx, source, destination, wildcard):
-        import base64
 
         folder, sep, pattern = source.rpartition("/")
         channel = getattr(self.host, "windows", None)
@@ -343,14 +393,13 @@ class LintelContext(Context):
                 raise Fault("invalid_destination")
             tx.put(
                 dest,
-                base64.b64decode(raw, validate=True),
+                raw,
                 source=src,
                 mode=stat.S_IMODE(checked_stat(src).st_mode) & 0o777,
             )
         return True
 
     def pack_windows(self, source, dest, args):
-        import base64
 
         channel = getattr(self.host, "windows", None)
         if (
@@ -367,12 +416,15 @@ class LintelContext(Context):
         self.tick(reply["bytes"], reply["entries"])
         for name, key in reply["observations"].items():
             self.record(self.lexical_path(name), ("win", *key))
-        return base64.b64decode(reply["data"], validate=True)
+        return reply["data"]
 
     def tree_child(self, path):
         # Only valid below an absent tree root. The parent is checked at
         # publication and Windows exclusively creates every private member.
-        self._scope(path, metadata=True)
+        # The absent parent and destination were authorized by Change.put.
+        # Check each new leaf. The provider rechecks containment and spelling.
+        if os.path.isreserved(path.name) or path.name in (".", ".."):
+            raise Fault("protected_target", status="denied")
         return self.display(path)
 
     def can_stage(self, path):
@@ -382,7 +434,6 @@ class LintelContext(Context):
         )
 
     def prepare_windows_tree(self, root, temp, changes):
-        import base64
 
         rows = []
         for path, change in changes.items():
@@ -391,17 +442,17 @@ class LintelContext(Context):
                 self.authorize(temp, write=True)
                 continue
             scratch = temp / path.relative_to(root)
-            self.tree_child(path)
-            self.tree_child(scratch)
+            # The final path was checked by put_tree_member. This sibling
+            # is private and must pass the provider's rooted manifest checks.
             data = change["new"]
             rows.append(
                 [
                     self.display(scratch),
-                    base64.b64encode(data).decode() if isinstance(data, bytes) else None,
+                    data if isinstance(data, bytes) else None,
                     change["after"],
                 ]
             )
-        self.host.windows.call(
+        return self.host.windows.call(
             "prepare_tree", target=self.display(root), scratch=self.display(temp), entries=rows
         )
 
@@ -413,22 +464,20 @@ class LintelContext(Context):
 
     def windows_stage(self, path, temp, change):
         data = change["new"]
-        import base64
-        import hashlib
 
         channel = getattr(self.host, "windows", None)
         if not self.can_stage(temp):
             return False
         self.authorize(temp, write=True)
-        expected = hashlib.sha256(data).hexdigest()
+        expected = change["after"]
         actual = channel.call(
             "stage",
             target=self.display(path),
             scratch=self.display(temp),
             before=change["before"],
-            payload=base64.b64encode(data).decode(),
+            payload=data,
         )
-        if actual != expected or self.metadata(temp).st_size != len(data):
+        if actual != expected:
             raise Fault("stale_revision")
         return True
 

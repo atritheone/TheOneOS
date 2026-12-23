@@ -24817,7 +24817,19 @@ def ident(prefix):
 
 
 def inside(path, root):
-    return (path if isinstance(path, Path) else Path(path)).is_relative_to(root)
+    path = path if isinstance(path, Path) else Path(path)
+    if os.name == "nt" and isinstance(root, Path):
+        # pathlib stores components as parsed strings. An exact prefix also
+        # covers the common case of relative paths constructed from a root.
+        if root.anchor and len(path.parts) >= len(root.parts) and path.parts[:len(root.parts)] == root.parts:
+            return True
+        # Avoid constructing every ancestor for each containment query.
+        # Non-ASCII names keep pathlib's exact case-normalisation semantics.
+        name, prefix = str(path), str(root)
+        if name.isascii() and prefix.isascii() and root.root and root.drive and path.root and path.drive:
+            name, prefix = name.lower(), prefix.lower()
+            return name == prefix or name.startswith(prefix if prefix.endswith("\\") else prefix + "\\")
+    return path.is_relative_to(root)
 
 
 def statkey(st):
@@ -25383,6 +25395,13 @@ class Segment:
         raw, checksum = segment_frame(self.number, self.last, self.cid, phase, values)
         if self.position + len(raw) > SEGMENT_LIMIT:
             raise Fault("journal_full")
+        self.write_frame(phase, raw)
+        self.last = checksum
+        self.position += len(raw)
+        self.number += 1
+        self.uncertain = False
+
+    def write_frame(self, phase, raw):
         fd = os.open(self.path, os.O_WRONLY | os.O_APPEND | os.O_NOFOLLOW)
         try:
             info = os.fstat(fd)
@@ -25405,10 +25424,6 @@ class Segment:
             os.fsync(fd)
         finally:
             os.close(fd)
-        self.last = checksum
-        self.position += len(raw)
-        self.number += 1
-        self.uncertain = False
 
     def prepare(self, doc):
         self.append("prepared", [[e["staged"], e["attributes"]] for e in doc["entries"]])
@@ -25444,13 +25459,12 @@ def state_dir(ctx):
     if ctx.host and not ctx.host.bricklsmmutationallowed(str(ctx.state)):
         raise Fault("permission_denied", status="denied")
     try:
-        ctx.state.mkdir(mode=0o700)
-    except FileExistsError:
-        pass
-    else:
+        info = ctx.state.lstat()
+    except FileNotFoundError:
+        ctx.state.mkdir(mode=0o700, exist_ok=True)
         syncdir(ctx.state.parent)
-    info = ctx.state.lstat()
-    if not stat.S_ISDIR(info.st_mode) or (
+        info = ctx.state.lstat()
+    if not stat.S_ISDIR(info.st_mode) or getattr(info, "st_file_attributes", 0) & 1024 or (
         os.name != "nt" and (info.st_mode & 0o077 or info.st_uid != os.geteuid())
     ):
         raise Fault("unsafe_journal", status="denied")
@@ -25539,6 +25553,7 @@ def locked(ctx):
             elif os.name == "nt":
                 import msvcrt
 
+                delay = 0.001
                 while True:
                     try:
                         msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
@@ -25546,7 +25561,8 @@ def locked(ctx):
                     except OSError as error:
                         if error.errno not in (errno.EACCES, errno.EDEADLK):
                             raise
-                        ctx.pause(0.025)
+                        ctx.pause(delay)
+                        delay = min(delay * 2, 0.025)
             yield
         finally:
             release_admission(ctx)
@@ -25978,7 +25994,7 @@ def tree_candidate(tx):
         return False
     root = next(iter(tx.changes))
     if (getattr(tx.ctx, "can_stage", lambda p: False)(root) and len(tx.changes) > 1
-            and tx.changes[root]["new"] is DIRECTORY and tx.size < 16 * 1024**2):
+            and tx.changes[root]["new"] is DIRECTORY and tx.size <= LIMITS["output"]):
         return all(v["old"] is None and inside(p, root) for p, v in tx.changes.items())
     if not sys.platform.startswith("linux"):
         return False
@@ -26083,7 +26099,7 @@ def rollback_tree(ctx, doc):
 
 def tree_evidence(ctx, paths, parallel):
     """Collect independent metadata under the transaction lock, in manifest order."""
-    if not parallel:
+    if not parallel or (os.name == "nt" and len(paths) <= 16):
         for p in paths:
             yield p.stat(follow_symlinks=False)
         return
@@ -26115,19 +26131,20 @@ def publish_tree(tx, doc, record, segment=None):
     dirs = []
     files = []
     native = ctx.drive(root) != 1
-    if native:
-        ctx.prepare_windows_tree(root, temp, tx.changes)
+    evidence = ctx.prepare_windows_tree(root, temp, tx.changes) if native else None
     for (path, change), entry in zip(tx.changes.items(), doc["entries"]):
         ctx.tick()
+        if native:
+            entry["state"] = "publishing"
+            continue
         p = temp / path.relative_to(root)
-        if not native:
-            ctx.authorize(path, write=True)
-            ctx.authorize(p, write=True)
+        ctx.authorize(path, write=True)
+        ctx.authorize(p, write=True)
         if change["new"] is DIRECTORY:
-            if not native and p != temp:
+            if p != temp:
                 p.mkdir(mode=change["mode"])
             dirs.append(p)
-        elif not native:
+        else:
             files.append((p, change))
         entry["state"] = "publishing"
     # Only independent, private file syncs overlap. No worker touches the session.
@@ -26156,7 +26173,11 @@ def publish_tree(tx, doc, record, segment=None):
             finally:
                 join_workers(pending)
     staged_paths = [temp / path.relative_to(root) for path in tx.changes]
-    for p, entry, info in zip(staged_paths, doc["entries"], tree_evidence(ctx, staged_paths, native), strict=True):
+    if evidence:
+        observed = (evidence.get(p) or p.stat(follow_symlinks=False) for p in staged_paths)
+    else:
+        observed = tree_evidence(ctx, staged_paths, native)
+    for p, entry, info in zip(staged_paths, doc["entries"], observed, strict=True):
         entry["staged"], entry["attributes"] = staged_evidence(ctx, p, info)
     tree["ready"] = True
     if segment:
@@ -26164,7 +26185,8 @@ def publish_tree(tx, doc, record, segment=None):
     else:
         persist(record, doc)
     ctx.tick()
-    ctx.recheck(tx.guards)
+    if not native:
+        ctx.recheck(tx.guards)
     if list(journal_stamp(ctx, root.parent)[:2]) != tree["parent"] or drive_id(ctx, root) != tx.volumes[root]:
         raise Fault("stale_revision")
     if native:
@@ -26343,7 +26365,8 @@ class Change:
         if observed is not None and guard and guard[0] == "win":
             if prior is None or not stat.S_ISREG(prior.st_mode):
                 raise Fault("stale_revision", path=ctx.display(path))
-            ctx.recheck({path: guard})
+            if tuple(guard[1:]) != statkey(prior):
+                raise Fault("stale_revision", path=ctx.display(path))
             before = guard
         else:
             before = ctx.record(path)
@@ -26380,8 +26403,7 @@ class Change:
             self.sources[path] = ctx.display(source)
 
     def put_tree_member(self, root, path, data, source=None):
-        # A no-overwrite directory rename guards all names below an absent
-        # root. Do not probe every nonexistent descendant over DrvFs.
+        # One no-clobber rename covers all members below the absent root.
         if not getattr(self, "private_tree", False):
             return self.put(path, data, source=source)
         ctx = self.ctx
@@ -26468,7 +26490,10 @@ class Change:
             checked.add(volume)
             if shutil.disk_usage(parent).free < self.size:
                 raise Fault("insufficient_space")
-        ctx.recheck(self.guards)
+        # Immediate native writes validate the entire plan under the writer
+        # lock. Preview and subsequently applied plans also check at preview.
+        if preview or not getattr(ctx, "segment_writer", None):
+            ctx.recheck(self.guards)
         if preview:
             used = sum(plan.size for plan in ctx.plans.values())
             if len(ctx.plans) >= LIMITS["plans"] or used + self.size > LIMITS["total"]:
@@ -26509,14 +26534,16 @@ class Change:
         # transition. A preview never has to create its journal in advance.
         parent = ctx.state.parent
         before = journal_siblings(ctx) if parent in self.guards and not ctx.state.exists() else None
-        ctx.recheck(self.guards)
+        if hasattr(self, "digest") or not getattr(ctx, "segment_writer", None):
+            ctx.recheck(self.guards)
         # Encode immutable before-images concurrently with unrelated writers.
         # No target, marker or staging file is touched before the final lock.
         self.before_images = [base64.b64encode(c["old"]).decode() if isinstance(c["old"], bytes) else None
                               for c in self.changes.values()]
         # Recheck the complete plan after scheduling and again at publication.
         admitted = time.perf_counter()
-        with publication(self):
+        pins = getattr(ctx, "publication_scope", None)
+        with publication(self), (pins(self) if pins else contextlib.nullcontext()):
             check = getattr(ctx, "check_other_journals", None)
             if check:
                 check(self.volumes.values())
@@ -26535,7 +26562,7 @@ class Change:
             ctx.recheck(guards)
             return self._commit()
 
-    def _publish_files(self, doc, temps, cid, log):
+    def _publish_files(self, doc, temps, cid, log, segment=None):
         ctx = self.ctx
         overlap = (
             len(self.changes) == 1
@@ -26587,11 +26614,14 @@ class Change:
                 # Prior child removals legitimately change this timestamp.
                 if not stamp(path) or stamp(path)[:2] != self.guards[path][:2]:
                     raise Fault("stale_revision", path=ctx.display(path))
-            else:
+            elif not segment:
                 ctx.recheck({path: self.guards[path]})
             if not overlap:
                 entry["state"] = "publishing"
-                progress(log, index, entry)
+                if segment:
+                    segment.prepare(doc)
+                else:
+                    progress(log, index, entry)
             publishing_windows = False
             try:
                 if data is DIRECTORY:
@@ -26752,13 +26782,26 @@ class Change:
         if eligible and not tree:
             for path, e in zip(self.changes, doc["entries"]):
                 e["parent"] = list(journal_stamp(ctx, path.parent)[:2])
-        space(ctx, len(encode(doc)) + 4096 + (768 if eligible else 512) * len(self.changes))
+        native_segment = None
+        if doc.get("provider") and (tree or (len(self.changes) == 1 and isinstance(
+                next(iter(self.changes.values()))["new"], bytes))):
+            native_segment = getattr(ctx, "segment_writer", None)
+        if native_segment:
+            if not tree:
+                doc["entries"][0]["parent"] = list(journal_stamp(ctx, next(iter(self.changes)).parent)[:2])
+            raw, checksum = segment_frame(0, "", cid, "intent", doc)
+        else:
+            raw = encode(doc)
+        space(ctx, len(raw) + 4096 + (768 if eligible or native_segment else 512) * len(self.changes))
         marker = step_log(ctx, cid)
-        with marker.open("xb") as log:
+        with marker.open("xb") as log, contextlib.ExitStack() as streams:
             segment = None
             try:
                 if eligible:
                     segment = Segment(record_path, doc, install_intent)
+                elif native_segment:
+                    segment = native_segment(record_path, doc, raw, checksum)
+                    streams.callback(segment.output.close)
                 else:
                     persist(record_path, doc)
             except BaseException:
@@ -26771,6 +26814,8 @@ class Change:
                     except FileNotFoundError:
                         marker.unlink(missing_ok=True)
                 raise
+            if hasattr(ctx, "release_prepared"):
+                streams.callback(ctx.release_prepared)
             release_admission(ctx)
             if ctx.metrics is not None:
                 ctx.metrics["intent_ms"] = elapsed(phase)
@@ -26779,22 +26824,25 @@ class Change:
                 parent = None
                 if tree:
                     publish_tree(self, doc, record_path, segment)
-                elif segment:
+                elif eligible:
                     self._publish_batch(doc, segment)
                 else:
-                    parent = self._publish_files(doc, temps, cid, log)
+                    parent = self._publish_files(doc, temps, cid, log, segment)
                 if ctx.metrics is not None:
                     ctx.metrics["stage_and_publish_ms"] = elapsed(phase)
                     phase = time.perf_counter()
                 doc["state"] = "committed"
                 if segment:
                     segment.commit(doc)
+                    if ctx.metrics is not None:
+                        ctx.metrics.update(journal_frames=segment.number, journal_bytes=segment.position)
                 elif parent is None:
                     persist(record_path, doc)
                 else:
                     persist_after(record_path, doc, parent)
             except (Exception, KeyboardInterrupt) as error:
                 log.close()
+                streams.close()
                 if segment and segment.uncertain:
                     # The commit might be durable. Never compensate a possibly
                     # committed effect or let a keyed request run it twice.
@@ -26857,6 +26905,11 @@ def control(ctx, name, a):
                 if doc["state"] in ("pending", "recovery_required"):
                     recover(ctx, doc)
                     rows.append(public(doc))
+                elif os.name == "nt":
+                    # A crash after the terminal frame can leave a stale marker.
+                    # Only remove it after validating the terminal journal under lock.
+                    with contextlib.suppress(OSError):
+                        step_log(ctx, doc["id"]).unlink(missing_ok=True)
             ok = all(v["state"] == "rolled_back" for v in rows)
             return result(
                 rows,
@@ -27309,7 +27362,7 @@ def pattern(text, case=False):
         raise Fault("invalid_pattern", str(error), column=(error.pos or 0) + 1) from None
 
 
-def literal_matches(ctx, path, expressions, context, source, counters, observed=None):
+def literal_matches(ctx, path, expressions, context, source, counters, observed=None, count_only=False):
     """Search the entire bounded text in C. Touch individual lines only for hits."""
     raw = ctx.read(path, observed=observed)
     if b"\0" in raw:
@@ -27356,6 +27409,9 @@ def literal_matches(ctx, path, expressions, context, source, counters, observed=
                 after.append(text[following:nxt].removesuffix("\r"))
                 following = nxt + 1
         counters["matches"] += 1
+        if count_only and not context:
+            yield {}
+            continue
         if source is None:
             label = ctx.display(path)
             source = dict(path=label, file=label, name=path.name, revision=revision(ctx.versions[path]))
@@ -27393,6 +27449,7 @@ def search_files(ctx, a):
             escaped = re.escape(term)
             expressions.append(re.compile(r"\b" + escaped + r"\b" if a.get("whole") else escaped, flags))
     context = a.get("context", 0)
+    count_only = getattr(ctx, "count_matches", False)
     out = result(code="searched", schema="match", scanned=0, lines=0, matches=0, skipped=[])
 
     def matches():
@@ -27411,7 +27468,7 @@ def search_files(ctx, a):
                 and all("\n" not in s and "\r" not in s for s in terms)
             ):
                 try:
-                    for row in literal_matches(ctx, path, expressions, context, source, out.data, info):
+                    for row in literal_matches(ctx, path, expressions, context, source, out.data, info, count_only):
                         yield row
                         if out.data["matches"] == a.get("limit"):
                             out.data["limited"] = True
@@ -29321,7 +29378,7 @@ def perform_archives(ctx, name, a, incoming):
         tx.private_tree = bool(entries and dest in tx.changes and not a.get("preview")
                                and getattr(ctx, "can_stage", lambda p: False)(dest)
                                and hasattr(ctx, "tree_child") and not hasattr(ctx, "workspace")
-                               and sum(len(data) for _, data in entries if isinstance(data, bytes)) < 16 * 1024**2)
+                               and sum(len(data) for _, data in entries if isinstance(data, bytes)) <= LIMITS["output"])
         directories = set()
         for key, data in entries:
             rel = Path(key)
@@ -31431,6 +31488,8 @@ def chain(ctx, steps):
         ctx.bound = dict(ctx.versions)
         next_step = steps[index + 1] if index + 1 < len(steps) else None
         ctx.path_fields = None
+        ctx.count_matches = (step.name == "search" and can_pipe(step, next_step)
+                             and next_step.name == "count" and not next_step.args)
         if step.spec.returns == "path" and can_pipe(step, next_step):
             if next_step.name == "count":
                 ctx.path_fields = {next_step.args["field"]} if "field" in next_step.args else set()
@@ -32073,9 +32132,12 @@ def result_page(ctx, data, rows=200, cursor=None):
     start = cursor["position"] if cursor else 0
     end, size = start, 0
     while end < len(items) and end - start < rows:
-        length = len(encode(items[end])) + 1
+        raw = encode(items[end])
+        length = len(raw) + 1
         if end > start and size + length > LIMITS["page"]:
             break
+        if getattr(ctx, "wire_rows", None) is not None:
+            ctx.wire_rows.append(raw)
         size += length
         end += 1
     key = None
@@ -32334,15 +32396,14 @@ class Engine:
             elapsed_ms=elapsed(started),
             cpu_ms=round(1000 * (time.process_time() - cpu_start), 3),
         )
-        try:
-            import resource
-            import sys
+        if os.name == "posix":
+            try:
+                import resource
 
-            peak = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
-            response["peak_rss_bytes"] = peak * 1024 if sys.platform.startswith("linux") else peak
-        except (ImportError, AttributeError, OSError):
-            # Some hosts expose a namespace named resource, without getrusage.
-            pass
+                peak = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
+                response["peak_rss_bytes"] = peak * 1024 if sys.platform.startswith("linux") else peak
+            except (ImportError, AttributeError, OSError):
+                pass
         if (
             request_id
             and isinstance(request_id, str)
@@ -32370,15 +32431,16 @@ class Engine:
         # Reuse syntax only within this session. Every call still validates,
         # resolves the live value by name, checks quotas and emits receipts.
         language = self.ctx.language
-        if (not isinstance(text, str) or len(text) > 512 or not text.startswith("from ")
-                or language.services):
+        if (not isinstance(text, str) or len(text) > 512 or language.services
+                or not text.startswith(("from ", "hash ", "list files", "list tiers", "search ", "read "))):
             return language.parse(text)
         cached = self.query_plans.get(text)
         if cached is not None and cached[0] is language:
             self.query_plans.move_to_end(text)
             return cached[1]
         steps = language.parse(text)
-        if steps and all(s.spec.family == "records" and s.spec.effect == "read" for s in steps):
+        if steps and all(s.spec.effect == "read" and (s.spec.family == "records" or s.name in
+                         ("hash", "list files", "list tiers", "search", "read")) for s in steps):
             self.query_plans[text] = language, steps
             if len(self.query_plans) > 128:
                 self.query_plans.popitem(last=False)
@@ -32501,7 +32563,7 @@ class Engine:
         return result_page(ctx, response, rows)
 
 
-def events(response, *, seq=1):
+def events(response, *, seq=1, encoded=None):
     """Only emit whole JSON objects. Oversize rows carry contiguous byte offsets."""
     batch, size = [], 0
     base = {
@@ -32513,10 +32575,16 @@ def events(response, *, seq=1):
         "untrusted": True,
     }
     maximum = LIMITS["event"] - 1024
-    for i, row in enumerate(response["items"], response.get("offset", 0)):
-        raw = encode(row)
+    def packet():
+        if encoded is None:
+            return dict(base, seq=seq, items=batch)
+        return encode(dict(base, seq=seq))[:-1] + b',"items":[' + b",".join(batch) + b"]}"
+
+    for index, row in enumerate(response["items"]):
+        i = index + response.get("offset", 0)
+        raw = encode(row) if encoded is None else encoded[index]
         if batch and size + len(raw) + 1 > maximum:
-            yield dict(base, seq=seq, items=batch)
+            yield packet()
             batch, size, seq = [], 0, seq + 1
         if len(raw) > maximum:
             for start in range(0, len(raw), 22000):
@@ -32532,10 +32600,10 @@ def events(response, *, seq=1):
                 )
                 seq += 1
         else:
-            batch.append(row)
+            batch.append(row if encoded is None else raw)
             size += len(raw) + 1
     if batch:
-        yield dict(base, seq=seq, items=batch)
+        yield packet()
         seq += 1
     final = {k: v for k, v in response.items() if k != "items"}
     if len(encode(final)) > maximum:
@@ -33022,14 +33090,19 @@ def dispatch_frame(session, engine, frame):
 
     def send(value):
         nonlocal encoded_bytes, encode_ns
-        if value["terminal"]:
+        if not isinstance(value, bytes) and value["terminal"]:
             value["encode_before_final_ms"] = round(encode_ns / 1e6, 3)
             value["bytes_before_final"] = encoded_bytes
         started_ns = time.perf_counter_ns()
-        raw = encode(value)
+        raw = value if isinstance(value, bytes) else encode(value)
         encoded_bytes += len(raw) + 1
         encode_ns += time.perf_counter_ns() - started_ns
-        print(raw.decode(), file=session.output, flush=True)
+        binary = getattr(session, "binary", None)
+        if binary is None:
+            print(raw.decode(), file=session.output, flush=True)
+        else:
+            binary.write(raw + b"\n")
+            binary.flush()
 
     identity = frame.get("id")
     started = False
@@ -33057,7 +33130,14 @@ def dispatch_frame(session, engine, frame):
                 seq += 1
         sent += 1
 
-    reply = engine.request(frame, on_start=start, on_log=on_log)
+    encoded = [] if getattr(session, "binary", None) is not None else None
+    if encoded is not None:
+        engine.ctx.wire_rows = encoded
+    try:
+        reply = engine.request(frame, on_start=start, on_log=on_log)
+    finally:
+        if encoded is not None:
+            engine.ctx.wire_rows = None
     if not started:
         start()
     if sent:
@@ -33068,7 +33148,9 @@ def dispatch_frame(session, engine, frame):
             reply = dict(reply, items=reply["items"][sent:], rows=max(sent, len(reply["items"])))
         else:
             reply = dict(reply, items=[], rows=sent)
-    for event in events(reply, seq=seq):
+    if encoded is not None and (sent or len(encoded) != len(reply["items"])):
+        encoded = None
+    for event in events(reply, seq=seq, encoded=encoded):
         send(event)
     return reply["code"] != "closed"
 

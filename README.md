@@ -45,6 +45,27 @@ For an upgrade from the old distribution, close old sessions and save a trusted 
 
 Reopen Windows Terminal and select **The One OS**, or type `lintel` in a new console. Brick opens at `1/` on a USB drive containing The One OS when present, or in persistent local storage. Windows is `2/`. Other local drives start at `3/`. Use `lintel execute "list drives"` for JSON or `lintel session --jsonl` for a persistent agent session.
 
+### Use Brick directly in Codex
+
+Install Lintel using the Windows steps above. From this checkout run the following once with your normal Windows account.
+
+```text
+python -I software/lintel/codex.py
+```
+
+This checks the installed executable in a temporary project, then adds a user-level `lintel` entry in `CODEX_HOME/config.toml` (normally `~/.codex/config.toml`). Open a new Codex thread in a project folder. You can verify discovery with `codex mcp get lintel` if you have the CLI. Try asking Codex to “Use Lintel to run read windows system processors” or “Use Lintel to search TODO in . then count”.
+
+Codex launches `lintel.exe --local --mcp` over standard input and output. This uses the same native Python engine as Brick's JSON Lines session. No extra package, network listener or service is required. It leaves your default shell and Windows Terminal profile alone.
+
+- The **brick** tool accepts a plain English `directive` for project reads, pipelines, navigation, saved values, help and selected Windows inventory. For example, `{"directive":"list windows services then count"}`. Responses include the current tier, status, items and a cursor when more data is available. Use `read next page of <cursor>` to continue.
+- The **change** tool accepts one supported reversible project change at a time. The registration requests approval for this tool. For example, `create notes.txt` returns a change ID. Use `undo change <id>` within the same connection. Codex controls approvals. Direct stdio clients must enforce their own approval policy.
+
+The connection starts at the working folder Codex supplies on a numbered Windows drive. Check `tier` before editing. Choose a project folder rather than the drive root or your home directory. Navigation and values last for that connection. The adapter restricts file access to the starting project and does not expose arbitrary program launches, remote operations, registry edits, service control or permanent deletion. It runs as your Windows user. Only enable it on trusted projects. An MCP tool has its own access controls and does not inherit shell sandbox enforcement.
+
+Run `python -I software/lintel/codex.py --check` to test the integration without changing settings. To disconnect before uninstalling Lintel, run `python -I software/lintel/codex.py --remove` and start a fresh thread. The script only removes its own unmodified registration. Close active Lintel connections before updating the installed files.
+
+To test journal recovery on an isolated install, run `python -I software/lintel/check_recovery.py --exe PATH_TO_LAB_LINTEL_EXE`. The check deliberately interrupts disposable child processes and verifies recovery and undo inside temporary test folders.
+
 ### Querying files from an agent
 
 ```text

@@ -9,7 +9,8 @@ from pathlib import Path
 BOOT = time.monotonic()
 HERE = Path(__file__).parent
 import windows_brick as brick
-from windows_brick import Engine, Fault, Language, available, quote
+from windows_brick import Engine, Fault, available, quote
+from .files import language as windows_language
 from .host import Host
 from .volumes import LintelContext, translate
 
@@ -28,6 +29,8 @@ HELP = """Lintel    The One OS on Windows
 
 Use --local first to ignore media containing The One OS, or --usb [D:] to require it.
 Use --here for the caller's current directory. --json is an alias for execute.
+  lintel --local --mcp                   Serve project tools for Codex on stdio
+
 With piped stdin and no directive, each line is a Brick directive.
 Inside Brick, enter help, list drives or help run. Press Ctrl+D to leave."""
 
@@ -100,10 +103,13 @@ def run(drives, current, args, channel, language=None):
     if args == ["--version"]:
         print(f"Lintel · The One OS {release['version']} · Brick · Python {release['python']}")
         return 0
-    mode, start, words = ("status", "1/", []) if args == ["--status"] else configure(args, current, drives)
+    if args == ["--mcp"]:
+        mode, start, words = "mcp", translate(drives, current), []
+    else:
+        mode, start, words = ("status", "1/", []) if args == ["--status"] else configure(args, current, drives)
     host = Host(drives, release, shared=mode == "json" or bool(words))
     host.windows = channel
-    lang = language or Language(json.loads((HERE / "directives.json").read_bytes()), windows=True)
+    lang = language or windows_language()
     if lang.digest != release["catalogue"]:
         raise Fault("catalogue_mismatch")
     ctx = LintelContext(host=host, language=lang, gui=mode == "interactive")
@@ -118,6 +124,10 @@ def run(drives, current, args, channel, language=None):
         if mode == "status":
             print(json.dumps(status(engine), ensure_ascii=True, separators=(",", ":")))
             return 0
+        if mode == "mcp":
+            from .mcp import serve
+
+            return serve(engine)
         if mode == "session":
             from .session import Session
 

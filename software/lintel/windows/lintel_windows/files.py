@@ -4,13 +4,13 @@ import contextlib
 import ctypes as c
 import json
 import msvcrt
+import os
+import struct
+import threading
 import time
 from functools import lru_cache
-import os
-import threading
-import struct
-from types import SimpleNamespace
 from pathlib import Path
+from types import SimpleNamespace
 
 import windows_brick as brick
 
@@ -82,18 +82,53 @@ def handle(path, access):
     return h
 
 
+_pins = threading.local()
+
+
 @contextlib.contextmanager
-def pinned(path, *, base=None):
+def hold_parents():
+    previous = getattr(_pins, "active", None)
+    cache = _pins.active = {}
+    try:
+        yield
+    finally:
+        _pins.active = previous
+        for h in reversed(cache.values()):
+            k.CloseHandle(h)
+
+
+@contextlib.contextmanager
+def pinned(path, *, base=None, parent_only=False):
     # Open one component at a time without following a reparse point. Keep
     # ancestors open without FILE_SHARE_DELETE through the operation.
-    with contextlib.ExitStack() as stack:
-        for parent in (*reversed(path.parents), path):
-            if parent == Path(parent.anchor) or (base is not None and base.is_relative_to(parent)):
-                continue
-            h = handle(parent, 0x80)
-            stack.callback(k.CloseHandle, h)
-            check_handle(h)
+    cache = getattr(_pins, "active", None)
+    if cache is not None and str(path) in cache:
         yield
+        return
+    held = []
+    try:
+        start = len(base.parts) if base is not None else 1
+        if base is not None and not brick.inside(path, base):
+            raise PermissionError()
+        for index in range(start, len(path.parts)):
+            part = path if index + 1 == len(path.parts) else path.parents[len(path.parts) - index - 2]
+            key = str(part)
+            if cache is not None and key in cache:
+                continue
+            h = handle(part, 0x80)
+            held.append(h)
+            check_handle(h)
+            if (
+                cache is not None
+                and base is None
+                and (parent_only or index + 1 < len(path.parts))
+                and len(cache) < 64
+            ):
+                cache[key] = held.pop()
+        yield
+    finally:
+        for h in reversed(held):
+            k.CloseHandle(h)
 
 
 def check_handle(h):
@@ -187,10 +222,11 @@ class Reader(brick.Context):
         return self.drive_order[0]
 
     def omit_entry(self, root, entry):
-        from .roots import DATA, APP
+        from .roots import APP, DATA
 
         return (
-            (root / entry.name) in (DATA, APP)
+            (root == DATA.parent and entry.name.lower() == DATA.name.lower())
+            or (root == APP.parent and entry.name.lower() == APP.name.lower())
             or (root == self.root and entry.name.casefold() in HIDDEN)
             or (
                 entry.tag in (0xA000000C, 0xA0000003)
@@ -203,7 +239,7 @@ class Reader(brick.Context):
         if self.metrics is not None:
             self.metrics["metadata"] = self.metrics.get("metadata", 0) + 1
         self._scope(path)
-        cached = self.scanned.pop(path, None)
+        cached = self.scanned.pop((path.parent, path.name), None) if self.scanned else None
         if cached is not None:
             return cached
         if self.anchor is not None and (path == self.anchor or path.parent == self.anchor):
@@ -225,6 +261,31 @@ class Reader(brick.Context):
             except BaseException:
                 k.CloseHandle(h)
                 raise
+
+    def read(self, path, maximum=brick.LIMITS["file"], *, observed=None):
+        # Enumeration gives us a bounded size. Check it on the open object
+        # and after reading. recheck() still checks the live name before return.
+        if (
+            observed is None
+            or observed.st_size > min(65536, maximum)
+            or self.saved_source is not None
+            or not brick.stat.S_ISREG(observed.st_mode)
+        ):
+            return super().read(path, maximum, observed=observed)
+        key = self.record(path, brick.statkey(observed))
+        if self.metrics is not None:
+            self.metrics["content_opens"] = self.metrics.get("content_opens", 0) + 1
+        fd = self.open_observed(path)
+        try:
+            if brick.statkey(os.fstat(fd)) != key:
+                raise brick.Fault("stale_revision")
+            raw = os.read(fd, observed.st_size + 1)
+            if len(raw) != observed.st_size or brick.statkey(os.fstat(fd)) != key:
+                raise brick.Fault("stale_revision")
+            self.tick(len(raw))
+            return raw
+        finally:
+            os.close(fd)
 
     def open(self, path, *, observed=None):
         if self.saved_source is not None and path == self.source:
@@ -265,7 +326,7 @@ class Reader(brick.Context):
                     for name, tag, info in directory_info(folder, self.versions[folder][0]):
                         started = True
                         if info is not None:
-                            self.scanned[folder / name] = info
+                            self.scanned[folder, name] = info
                         yield SimpleNamespace(name=name, tag=tag)
                     return
                 except OSError as exc:
@@ -296,7 +357,6 @@ class Reader(brick.Context):
 
 def edit_source(volumes, path):
     """An immutable before-image. Publication must still recheck the live revision."""
-    import base64
 
     number, root, target = translate(volumes, path)
     reader = Reader(number, root)
@@ -309,11 +369,10 @@ def edit_source(volumes, path):
         if data.startswith(b"T1OS link\n"):
             return None
         reader.recheck(reader.versions)
-        return dict(data=base64.b64encode(data).decode(), key=reader.versions[target])
+        return dict(data=data, key=reader.versions[target])
 
 
 def copy_files(volumes, path, pattern, wildcard):
-    import base64
 
     number, root, folder = translate(volumes, path)
     reader = Reader(number, root)
@@ -332,7 +391,7 @@ def copy_files(volumes, path, pattern, wildcard):
             data = reader.read(source)
             if reader.bytes > brick.LIMITS["output"]:
                 raise brick.Fault("change_too_large")
-            items.append((source.name, base64.b64encode(data).decode()))
+            items.append((source.name, data))
         reader.recheck(reader.versions)
         return dict(
             bytes=reader.bytes,
@@ -343,7 +402,6 @@ def copy_files(volumes, path, pattern, wildcard):
 
 
 def pack(volumes, path, target, options):
-    import base64
 
     number, root, source = translate(volumes, path)
     drive, _, destination = translate(volumes, target)
@@ -359,7 +417,7 @@ def pack(volumes, path, target, options):
         return dict(
             bytes=reader.bytes,
             entries=reader.entries,
-            data=base64.b64encode(payload).decode(),
+            data=payload,
             observations={reader.display(p): key for p, key in reader.versions.items()},
         )
 
@@ -462,44 +520,68 @@ def run(volumes, request):
 def verify(volumes, records):
     from itertools import groupby
 
-    for prefix, group in groupby(records, lambda name: name.rpartition("/")[0]):
-        first = next(group)
-        number, root, path = translate(volumes, first)
-        reader = Reader(number, root)
-        reader.anchor = path.parent
-        with pinned(path.parent):
-            for name in (first, *group):
-                child = path.parent / name.rpartition("/")[2]
-                if child.parent != path.parent or reader.display(child) != name:
+    for _, names in groupby(records, lambda name: name.rpartition("/")[0]):
+        first = next(names)
+        number, _, path = translate(volumes, first)
+        parent = path.parent
+        with pinned(parent, parent_only=True):
+            for name in (first, *names):
+                child = path if name == first else parent / name.rpartition("/")[2]
+                if (
+                    child.parent != parent
+                    or os.path.isreserved(child.name)
+                    or name != str(number) + "/" + "/".join(child.parts[1:])
+                ):
                     raise brick.Fault("stale_revision")
-                if brick.statkey(reader.metadata(child)) != tuple(records[name]):
+                current = child.lstat()
+                if current.st_file_attributes & 1024 or brick.statkey(current) != tuple(records[name]):
                     raise brick.Fault("stale_revision", path=name)
     return True
 
 
-def stage(volumes, target, payload):
-    """Only create an exclusive journal-owned temporary. Brick publishes it."""
-    import base64
-    import hashlib
+def durable_stream(path, *, rename=False, journal=False):
+    # CREATE_NEW inside a pinned directory. NTFS write-through
+    # flushes each write before it returns. Share reads only, never deletion.
+    access = (0x40000000 if journal else 0xC0000000) | (0x10000 if rename else 0)
+    h = k.CreateFileW(str(path), access, 1, None, 1, 0x80200080, None)
+    if h == BAD:
+        raise c.WinError(c.get_last_error())
+    try:
+        check_handle(h)
+        fd = msvcrt.open_osfhandle(h, (os.O_WRONLY if journal else os.O_RDWR) | os.O_BINARY)
+    except BaseException:
+        k.CloseHandle(h)
+        raise
+    return os.fdopen(fd, "wb" if journal else "r+b", buffering=0)
+
+
+def write_all(stream, data):
+    view = memoryview(data)
+    while view:
+        size = stream.write(view)
+        if not size:
+            raise OSError("short write")
+        view = view[size:]
+
+
+def stage(path, payload, *, rename):
+    """The caller has translated the destination and pinned its parent."""
     import re
 
-    number, root, path = translate(volumes, target)
-    temporary = re.fullmatch(r"\.brick-C[0-9a-f]{16}-[0-9]{1,4}\.tmp", path.name)
-    if not temporary:
+    if not re.fullmatch(r"\.brick-C[0-9a-f]{16}-[0-9]{1,4}\.tmp", path.name):
         raise PermissionError()
-    data = base64.b64decode(payload, validate=True)
-    if len(data) > brick.LIMITS["file"]:
+    if not isinstance(payload, bytes):
+        raise PermissionError()
+    if len(payload) > brick.LIMITS["file"]:
         raise brick.Fault("file_too_large")
-    with pinned(path.parent):
-        if guid(root) != volumes[number][1]:
-            raise brick.Fault("drive_unavailable")
-        with path.open("xb") as stream:
-            stream.write(data)
-            stream.flush()
-            os.fsync(stream.fileno())
-            key = os.fstat(stream.fileno())
-            if key.st_size != len(data) or key.st_nlink != 1:
-                raise brick.Fault("stale_revision")
-        if path.lstat().st_ino != key.st_ino:
+    stream = durable_stream(path, rename=rename)
+    try:
+        write_all(stream, payload)
+        key = os.fstat(stream.fileno())
+        if key.st_size != len(payload) or key.st_nlink != 1:
             raise brick.Fault("stale_revision")
-    return hashlib.sha256(data).hexdigest()
+        stream.seek(0)
+        return stream, key
+    except BaseException:
+        stream.close()
+        raise
