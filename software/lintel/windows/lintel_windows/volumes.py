@@ -7,7 +7,7 @@ import time
 from nt import _getfinalpathname
 from pathlib import Path, PureWindowsPath
 
-from windows_brick import Context, Fault, inside
+from windows_brick import Context, Fault, LIMITS, inside
 
 from .drives import guid
 from .files import hold_parents, pinned
@@ -304,6 +304,21 @@ class LintelContext(Context):
     def keep(self, name, rows):
         super().keep(name, rows)
         self.inspections.sources.pop(name, None)
+
+    def read(self, path, maximum=LIMITS["file"], *, observed=None):
+        pool = getattr(self, "source_pool", None)
+        if pool is None:
+            return super().read(path, maximum, observed=observed)
+        if path in pool.entries:
+            # Reopen even on a hit to enforce current access and descriptor identity.
+            with self.open(path, observed=observed):
+                raw = pool.get(self, path)
+                if len(raw) > maximum:
+                    raise Fault("file_too_large", path=self.display(path))
+                return raw
+        raw = super().read(path, maximum, observed=observed)
+        pool.put(self, path, raw)
+        return raw
 
     def read_pipeline(self, steps):
         channel = getattr(self.host, "windows", None)

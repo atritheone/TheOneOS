@@ -190,11 +190,42 @@ def project(result, undo=None):
     return out
 
 
+def search_warning(step, cwd):
+    if (step["directive"] != "search" or step["status"] != "partial" or step["code"] != "searched"
+            or step.keys() - STEP - {"scanned", "lines", "matches", "skipped"}
+            or not step.get("skipped")):
+        return None
+    return dict(scanned=step["scanned"], lines=step["lines"], matches=step["matches"],
+                skipped=[dict(r, path=relative(r["path"], cwd)) for r in step["skipped"]])
+
+
+def partial(result):
+    """Only an ordinary search with explicitly reported skips is projectable."""
+    if (result.keys() - ENVELOPE or result["status"] != "partial" or result["code"] != "searched"
+            or len(result["steps"]) != 1 or result.get("reason") not in (None, "page_limit")
+            or result["complete"] == bool(result["next"])):
+        return None
+    step = result["steps"][0]
+    warning = search_warning(step, result["cwd"])
+    if not warning:
+        return None
+    rows = result["items"]
+    if rows and all(set(r) == {"path", "line", "column", "end_column"} for r in rows):
+        payload = by_path(rows, result["cwd"], ["line", "column", "end_column"], "files")
+    elif rows and all(set(r) == {"path"} for r in rows):
+        payload = {"files": [relative(r["path"], result["cwd"]) for r in rows]}
+    else:
+        payload = data(result, step)
+    out = dict(status="partial", code="searched", id=result["id"], **warning, data=payload)
+    if result["next"] or result["offset"]:
+        out.update(next=result["next"], offset=result["offset"], total=result["total_rows"])
+    return out
+
+
 def collection(result, parts=None):
     """Project ordered 'also' branches separately. Offsets in groups are global."""
-    if (result.keys() - ENVELOPE - {"groups"} or result["status"] != "ok"
-            or result["schema"] != "collection.v1" or result["code"] != "collected"
-            or result.get("reason") not in (None, "page_limit") or needs_receipt(result["steps"])):
+    if (result.keys() - ENVELOPE - {"groups"} or result["schema"] != "collection.v1"
+            or result.get("reason") not in (None, "page_limit")):
         return None
     start = result["offset"]
     stop = start + len(result["items"])
@@ -203,15 +234,35 @@ def collection(result, parts=None):
             or final != result["complete"] or final == bool(result["next"])):
         return None
     paged = start > 0 or not final
-    answers = []
+    answers, issues = [], []
     offset = step = 0
     for number, group in enumerate(result["groups"], 1):
         if (group.keys() != {"first_step", "last_step", "offset", "rows", "schema", "status", "code"}
-                or group["status"] != "ok" or group["offset"] != offset or group["rows"] < 0
+                or group["offset"] != offset or group["rows"] < 0
                 or group["first_step"] != step + 1 or group["last_step"] <= step):
             return None
         steps = result["steps"][step:group["last_step"]]
         step = group["last_step"]
+        if group["status"] == "ok":
+            if needs_receipt(steps):
+                return None
+        else:
+            # Report every affected group on every page, even before its rows arrive.
+            if len(steps) != 1 or (steps[0]["status"], steps[0]["code"]) != (group["status"], group["code"]):
+                return None
+            failed = steps[0]
+            warning = search_warning(failed, result["cwd"])
+            if warning:
+                steps = [dict(failed, status="ok", skipped=[])]
+            elif (group["status"] in ("failed", "denied") and not group["rows"]
+                  and group["code"] in ("not_found", "not_a_file", "definition_not_found", "permission_denied")
+                  and not failed.keys() - STEP - {"path", "message", "symbol"}):
+                warning = {k: v for k, v in failed.items() if k not in STEP}
+                if "path" in warning:
+                    warning["path"] = relative(warning["path"], result["cwd"])
+            else:
+                return None
+            issues.append(dict(group=number, step=step, status=failed["status"], code=failed["code"], **warning))
         first, offset = offset, offset + group["rows"]
         # Empty groups at a page boundary belong to the following page.
         if (first >= stop and not final) or (first < start and offset <= start):
@@ -220,22 +271,32 @@ def collection(result, parts=None):
         rows = result["items"][lo - start:hi - start]
         branch = dict(steps=steps, items=rows, schema=group["schema"], status="ok",
                       code=group["code"], cwd=result["cwd"], complete=True, next=None)
-        answer = project(branch)
+        answer = project(branch) if group["status"] in ("ok", "partial") else {"items": []}
         if answer is branch:
             return None
+        if (rows and group["status"] == "partial"
+                and all(set(r) == {"path", "line", "column", "end_column"} for r in rows)):
+            answer = by_path(rows, result["cwd"], ["line", "column", "end_column"], "files")
         if (paged and rows and steps[-1]["directive"] in ("read definition", "read method", "read class")
                 and branch["schema"] == "line.v1" and set(answer) == {"columns", "rows"}
                 and all(set(r) == {"name", "line", "text"} and r["name"] == rows[0]["name"]
                         and r["line"] == rows[0]["line"] + i for i, r in enumerate(rows))):
             answer = dict(name=rows[0]["name"], first=rows[0]["line"], lines=[r["text"] for r in rows])
-        if parts is not None and not paged:
+        if parts is not None:
             parts.append((branch, answer))
         if answer == {"items": rows} or (len(rows) == 1 and answer == rows[0]):
             answer = rows
-        if paged:
+        if paged or result["status"] != "ok":
             answer = dict(group=number, offset=lo - first, total=group["rows"], data=answer)
         answers.append(answer)
     if not answers or offset != result["total_rows"] or step != len(result["steps"]):
+        return None
+    if issues:
+        if (result["status"], result["code"]) != (issues[0]["status"], issues[0]["code"]):
+            return None
+        return dict(status=result["status"], code=result["code"], id=result["id"], issues=issues,
+                    groups=answers, next=result["next"], total=result["total_rows"])
+    if result["status"] != "ok" or result["code"] != "collected":
         return None
     if paged:
         return dict(groups=answers, next=result["next"], total=result["total_rows"])

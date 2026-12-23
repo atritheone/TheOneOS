@@ -14,14 +14,17 @@ SOURCES = {
     "read", "list files", "list tiers", "search", "search files", "search names", "search tiers",
     "show outline of", "show dependencies of", "find references to", "find definition", "find callers of",
     "read definition", "read method", "read class", "read context for", "show signatures of",
-    "show public definitions in", "hash", "check syntax",
+    "show public definitions in", "hash", "check syntax", *context.BEHAVIOR,
 }
 COMPARE = {
     **{"read changes to " + k: "read " + k for k in ("definition", "method", "class")},
     **{"show changes to " + k + " of": "show " + k + " of" for k in ("outline", "dependencies")},
 }
 HELP = {
-    "code": ["inspect NAME in FILE including callers", "show signatures of FILE",
+    "behavior": ["show calls made by NAME in FILE", "show conditions in NAME in FILE",
+                 "show return statements of NAME in FILE", "show error handling in NAME in FILE",
+                 "show assignments to FIELD in FILE", "show uses of FIELD in NAME in FILE"],
+    "code": ["inspect NAME in FILE including callers", "show signatures of FILE", "help behavior",
              "read definition NAME in FILE giving updates",
              "search TERM in PATH giving implementations", "find callers of NAME in PATH giving definitions"],
     "reuse": ["read definition NAME in FILE if changed", "from last result then count",
@@ -68,6 +71,35 @@ class Inspections:
         self.size = 0
         self.defer = False
         self.pending = None
+        self.hits = None
+
+    def capture(self, row):
+        """Keep positions for implementation searches only while rendering the request."""
+        if self.hits is not None:
+            if len(self.hits) >= 1024:
+                self.hits = None
+            else:
+                self.hits.append({k: row[k] for k in ("path", "line", "column", "end_column", "byte_column")
+                                  if k in row})
+
+    def previous_lines(self, current, rows):
+        """Compare only delivered, same-revision lines at their exact locations."""
+        versions = current["versions"]
+        wanted = {(r["path"], r["line"]): r["text"] for r in rows if "text" in r}
+        seen = set()
+        for saved in reversed(self.history.values()):
+            prior = saved.get("versions")
+            if not prior or not any(prior.get(p) == v for p, v in versions.items()):
+                continue
+            for r in source_rows(json.loads(saved["rows"]), saved.get("path")):
+                path = r["path"]
+                key = path, r["line"]
+                if (path in versions and prior.get(path) == versions[path] and "text" in r
+                        and wanted.get(key) == r["text"]):
+                    seen.add(key)
+            if len(seen) == len(wanted):
+                break
+        return seen
 
     def commit(self, uid, saved):
         if self.defer:
@@ -169,6 +201,21 @@ class Inspections:
                 response.update(items=[dict(state="moved", path=args["path"], line=new[0]["line"],
                                             end_line=new[-1]["line"])], code="relocated", schema="difference.v1")
                 response["steps"][0].update(code="relocated", rows=1)
+        if (self.defer and len(steps) == 1 and response["items"]
+                and response["schema"] in ("line.v1", "context.v1", "match.v1")
+                and response["code"] in ("read", "context", "selections", "behavior", "searched")):
+            path = response["steps"][0].get("path")
+            labels = {r.get("path", path) for r in response["items"] if "text" in r}
+            if labels and None not in labels and len(labels) <= 256:
+                versions = {}
+                names = {label.rsplit("/", 1)[-1] for label in labels}
+                for file, stamp in ctx.versions.items():
+                    if stamp and file.name in names and (label := ctx.display(file)) in labels:
+                        versions[label] = stamp
+                        if len(versions) == len(labels):
+                            break
+                if versions:
+                    saved.update(versions=versions, path=path)
         return saved
 
     def value(self, ctx, name, a):
@@ -222,6 +269,8 @@ class Inspections:
             return self.value(ctx, name, a)
         if name in COMPARE:
             return brick.perform_projects(ctx, COMPARE[name], a, incoming)
+        if name in context.BEHAVIOR:
+            return context.behavior(ctx, self.index, name, a)
         if name in ("read context for", "show signatures of", "show public definitions in"):
             return context.inspect(ctx, self.index, name, a)
         if name in ("search", "find callers of") and (a.get("implementations") or a.get("signatures")):
@@ -229,6 +278,23 @@ class Inspections:
         if name in ("verify change", "show affected definitions for change"):
             return context.verify(ctx, name, a)
         return NotImplemented
+
+
+def source_rows(rows, path):
+    """Expand search windows without duplicating overlapping source lines."""
+    seen = set()
+    for row in rows:
+        if "before" in row:
+            text = [*row["before"], row["text"], *row["after"]]
+            for n, line in enumerate(text, row["line"] - len(row["before"])):
+                key = row["path"], n
+                if key not in seen:
+                    seen.add(key)
+                    yield dict(path=row["path"], line=n, text=line)
+        elif "name" in row:
+            yield dict(path=path, line=row["line"], text=row["text"])
+        else:
+            yield row
 
 
 def delivery_cost(response):

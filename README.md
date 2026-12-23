@@ -66,7 +66,9 @@ Automatic responses label source ranges with the file and inclusive line numbers
 
 In `auto` mode, prepend the directory after `@prefix` to each listed name. In JSON tables, prepend `path_prefix` only to the `path` column. A leading `@details` line preserves step information for a selection. For example, `"exhausted":false` means the selection stopped before reading the entire input.
 
-Use `also` to ask independent questions together. For example, `list files then count also read orders.csv as csv then sum price` can return `[[{"count":2}],[{"sum":45}]]`. Each answer keeps its position, including empty results. Automatic replies can separate larger results with `@group 1`, `@group 2` and so on. Paged answers use JSON `groups` with a one-based group number, zero-based row offset within the group, group total and data. A failed or partial batch keeps its full outcome. Use `show last result` for the execution receipt.
+Use `also` to ask independent questions together. For example, `list files then count also read orders.csv as csv then sum price` can return `[[{"count":2}],[{"sum":45}]]`. Each answer keeps its position, including empty results. Automatic replies can separate larger results with `@group 1`, `@group 2` and so on. Paged groups use `@group <number> <offset> <total>` or JSON `groups` with the same one-based group number, zero-based row offset within the group and group total. Read each page according to its own format.
+
+Check `isError` even when a reply includes useful rows. A partial search can include counts, skipped paths and reasons alongside the data. For ordinary failures in a batch, `issues` identifies the affected groups and steps on each page. Complicated failures and uncertain changes retain the full outcome. Use `show last result` or `show request <id>` for the execution receipt. A reversible edit can report multiple paths as pairs of path and action, or include each action with its difference. Use `reply: "full"` for revision details.
 
 When a JSON table includes `common`, merge those shared fields into each record after pairing `columns` with the row values. Use `field_order` for the original order. Choose `reply: "compact"` for stable JSON instead of automatic formatting.
 
@@ -97,7 +99,29 @@ read definition response in mcp.py also find callers of response in mcp.py
 
 Inspection parses Python without running it. It follows lexical names, local imports and aliases. Dynamic dispatch, shadowed names and external packages can leave relationships ambiguous or unresolved. Callers and references are spelling matches within the selected file or tier. Depth 0 includes imports, depth 1 adds direct dependency signatures by default, and depths 2 and 3 follow further declarations. Optional clauses in order include `including callers`, `including dependencies`, `including constants`, `including references`, `including implementations`, then `within N tokens`. The budget estimates supplementary context. It always keeps the requested definition, even if that exceeds the budget. If `deferred` is positive, repeat with a larger budget or omit it. Follow all page cursors.
 
+For a narrower question, `help behavior` lists six Python queries. Each returns the matching source lines and their positions. The analysis is static and does not run the file or resolve runtime dispatch. A scoped query searches the body of the named declaration and skips nested declarations. Multiline statements can include surrounding source.
+
+~~~text
+show calls made by response in mcp.py
+show conditions in Server.call in mcp.py
+show return statements of response in mcp.py
+show assignments to reply in mcp.py
+show error handling in response in mcp.py
+show uses of project in response in mcp.py
+~~~
+
+Assignments and uses accept either a file or a named scope within it. A bare name also matches an attribute with that spelling. Use a qualified name such as `self.reply` to narrow the match. Error handling includes explicit raises, exception handlers and cleanup blocks.
+
 #### Reuse completed selections
+
+The MCP `brick` tool supports an optional `reply` value of `reuse` for overlapping queries. For example, send these arguments on the same connection.
+
+~~~json
+{"directive":"read definition response in mcp.py"}
+{"directive":"search response_too_large in mcp.py giving implementations","reply":"reuse"}
+~~~
+
+After a complete delivery, the second reply can start with `@reuse`. Within that reply, `@seen mcp.py 129-154` refers to the exact lines previously delivered at those positions. Lintel checks the current path, revision and text, keeps new ranges and notes, and reports search spans or caller byte columns. It sends ordinary results when the reference would cost more or the history is unavailable. Reuse applies only to the requested call. After context compaction or whenever you need the source again, repeat the ordinary read without `reuse`, `if changed` or a difference clause.
 
 | Task | Example |
 |---|---|

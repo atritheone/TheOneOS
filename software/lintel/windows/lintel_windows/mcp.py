@@ -4,11 +4,13 @@ import os
 import queue
 import sys
 import threading
+import time
 from pathlib import Path
 
 import windows_brick as brick
 
 from .compact import page_rows, project
+from .context import BEHAVIOR, SourcePool
 from .render import page_cost, render
 from .session import decode
 
@@ -49,6 +51,7 @@ READS = {
         "show differences for change",
     },
     "projects": {
+        *BEHAVIOR,
         "show outline of",
         "show dependencies of",
         "find definition",
@@ -114,7 +117,7 @@ def tool(name, description, read):
                     "minLength": 1,
                     "maxLength": 8192,
                 },
-                "reply": {"type": "string", "enum": ["auto", "compact", "brief", "full"]},
+                "reply": {"type": "string", "enum": ["auto", "compact", "brief", "full"] + (["reuse"] if read else [])},
             },
         },
         "annotations": {"readOnlyHint": read, "destructiveHint": not read, "openWorldHint": False},
@@ -124,10 +127,8 @@ def tool(name, description, read):
 TOOLS = [
     tool(
         "brick",
-        "Project queries and Windows inventory. Chain with then, batch with also. "
-        "Try inspect NAME in FILE, show signatures of FILE, read definition NAME in FILE if changed. "
-        "Use help code, changes, reuse or analysis. "
-        "next CURSOR continues @page or JSON next. Use show last result for receipts.",
+        "Project reads and Windows inventory. Chain then, batch also. Try help code, behavior, changes or reuse. "
+        "reply=reuse may reference delivered lines. next CURSOR continues @page or JSON next. Receipt: show last result.",
         True,
     ),
     tool(
@@ -138,11 +139,11 @@ TOOLS = [
 ]
 
 
-def response(value, error=False, *, compact=False, auto=False, undo=None):
+def response(value, error=False, *, compact=False, auto=False, undo=None, reuse=None):
     if compact:
         try:
             view = project(value, undo)
-            text = (render(value, view) if auto else None) or brick.encode(view)
+            text = (render(value, view, reuse) if auto else None) or brick.encode(view)
         except (KeyError, IndexError, TypeError, ValueError, AttributeError):
             # A new provider shape must never obscure a completed transaction.
             text = brick.encode(value)
@@ -185,13 +186,15 @@ class Server:
         if not isinstance(args, dict) or "directive" not in args or args.keys() - {"directive", "reply"}:
             raise ValueError("One directive is required")
         reply = args.get("reply", self.reply)
-        if reply not in ("auto", "compact", "brief", "full"):
+        if reply not in ("auto", "compact", "brief", "full") and not (name == "brick" and reply == "reuse"):
             raise ValueError("Invalid reply mode")
         text = args["directive"]
         if not isinstance(text, str) or not 0 < len(text) <= 8192 or "\0" in text:
             raise ValueError("Invalid directive")
         try:
-            steps = self.ctx.language.parse(text)
+            start = time.perf_counter()
+            steps = self.engine.parse_request(text)
+            parse_ms = brick.elapsed(start)
             if not steps:
                 raise ValueError("Empty directive")
             for step in steps:
@@ -220,24 +223,37 @@ class Server:
                         },
                         True,
                     )
-            auto = reply == "auto"
+            auto = reply in ("auto", "reuse")
             compact = auto or reply == "compact"
             self.ctx.page_cost = page_cost if auto else None
             inspections = self.ctx.inspections
             inspections.defer = True
             inspections.pending = None
+            inspections.hits = [] if reply == "reuse" and len(steps) == 1 else None
+            if all(s.spec.effect == "read" for s in steps) and any(
+                    s.spec.family == "projects" or s.args.get("enclosing") or s.args.get("implementations")
+                    or s.args.get("signatures") for s in steps):
+                self.ctx.source_pool = SourcePool(inspections.index)
             try:
-                result = self.engine.run(text, reply="full" if compact else reply,
+                result = self.engine.run(text, _parsed=(steps, parse_ms), reply="full" if compact else reply,
                                          page_rows=200 if auto else page_rows(steps, self.ctx) if compact else 50)
             finally:
+                self.ctx.source_pool = None
                 self.ctx.page_cost = None
                 inspections.defer = False
             for item in result["steps"]:
                 if name == "change" and item.get("change") and item["code"] == "committed":
                     self.changes.add(item["change"])
             undo = steps[0].args["target"] if steps[0].name == "undo change" else None
-            packet = response(result, result["status"] != "ok", compact=compact, auto=auto, undo=undo)
-            inspections.delivered(self.ctx.cursors.get(result.get("next")), not packet["isError"])
+            cursor = self.ctx.cursors.get(result.get("next"))
+            reuse = None
+            if reply == "reuse":
+                saved = cursor.get("inspection") if cursor else inspections.pending and inspections.pending[1]
+                if isinstance(saved, dict) and saved.get("versions"):
+                    reuse = inspections, saved
+            packet = response(result, result["status"] != "ok", compact=compact, auto=auto, undo=undo, reuse=reuse)
+            inspections.hits = None
+            inspections.delivered(cursor, not packet["isError"])
             return packet
         except brick.Fault as exc:
             return response({"code": exc.code, "message": str(exc)}, True)

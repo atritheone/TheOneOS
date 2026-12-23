@@ -10,7 +10,7 @@ from itertools import groupby
 
 import windows_brick as brick
 
-from .compact import PROJECTS, STEP, collection, project, relative, sliced
+from .compact import PROJECTS, STEP, collection, partial, project, relative, sliced
 
 SOURCE = {"read", "read definition", "read class", "read method"}
 UNSAFE = re.compile(r"[\x00-\x1f\x7f-\x9f\u2028\u2029\u202a-\u202e\u2066-\u2069]")
@@ -24,7 +24,9 @@ def page_cost(data, item=None, raw=None):
                                     and steps[0]["directive"] in SOURCE and "numbered" in steps[0])
     if item is None:
         return 12000 if source or schema in ("collection.v1", "context.v1") else 6000
-    if schema == "context.v1":
+    if schema == "context.v1" or (schema == "collection.v1" and isinstance(item, dict)
+            and set(item) in ({"path", "line", "note"}, {"path", "line", "text"})
+            and isinstance(item.get("text", item.get("note")), str)):
         return len(item.get("note", item.get("text", "")).encode()) + 8
     if (schema == "collection.v1" and isinstance(item, dict) and set(item) == {"name", "line", "text"}
             and isinstance(item["text"], str)):
@@ -104,11 +106,13 @@ def path_table(view):
 def shared_fields(view):
     """Factor constant metadata out of uniform records, preserving column order."""
     keys, rows = view.get("columns", ()), view.get("rows", ())
-    if len(rows) < 4 or len(keys) < 2 or "path" in keys:
+    if len(rows) < 4 or len(keys) < 2:
         return None
     # Compare wire values so false, zero, 0.0 and "0" never collapse into one.
     fixed = {}
     for i, (key, cell) in enumerate(zip(keys, rows[0])):
+        if key == "path":
+            continue
         encoded = brick.encode(cell)
         if len(encoded) >= 8 and all(brick.encode(r[i]) == encoded for r in rows[1:]):
             fixed[key] = cell
@@ -254,7 +258,13 @@ def body(result, view):
     if last["code"] == "relocated":
         return None
     if rows and result["schema"] == "context.v1":
-        return context_rows(rows, cwd, last["code"])
+        text = context_rows(rows, cwd, last["code"])
+        if text and last["code"] == "behavior" and all(
+                r["path"] == rows[0]["path"] and "text" in r for r in rows):
+            numbered = "\n".join(["Lexical", relative(rows[0]["path"], cwd),
+                                  *(f'{r["line"]}:{r["text"]}' for r in rows)])
+            return min((text, numbered), key=cost)
+        return text
     if name == "help" and last["code"] == "examples":
         return "\n".join(r["example"] for r in rows)
     if last["code"] == "verified":
@@ -356,35 +366,104 @@ def batch(result):
     if answers is None:
         return None
     plain = brick.encode(answers)
-    if not parts or not any(len(r["items"]) > 1 for r, _ in parts):
+    if result["status"] != "ok" or not any(len(r["items"]) > 1 for r, _ in parts):
         return plain
     blocks = []
+    if result["next"]:
+        blocks.append(f'@page {result["next"]} {result["total_rows"]}'.encode())
     for number, (branch, answer) in enumerate(parts, 1):
         data = render(branch, answer) or brick.encode(answer)
         # User content must never forge a group boundary.
         if any(line.startswith((b"@group", b"@page")) for line in data.splitlines()):
             return plain
-        blocks.append(f"@group {number}\n".encode() + data)
+        if isinstance(answers, dict):
+            group = answers["groups"][number - 1]
+            header = f'@group {group["group"]} {group["offset"]} {group["total"]}'
+        else:
+            header = f"@group {number}"
+        blocks.append(header.encode() + b"\n" + data)
     text = b"\n".join(blocks)
     return min((plain, text), key=lambda b: cost(b.decode()))
 
 
-def render(result, view):
-    if result["status"] != "ok":
-        return error_view(result, view)
+def reused(result, inspections, current):
+    """Render exact references only when requested and cheaper than the original."""
+    from .inspections import source_rows
+
+    rows = list(source_rows(result["items"], current.get("path")))
+    cwd = result["cwd"]
+    hits = []
+    if result["code"] == "selections":
+        if result["offset"] or result["next"] or not inspections.hits:
+            return None
+        hits = inspections.hits
+    elif result["schema"] == "match.v1":
+        hits = result["items"]
+    if any(not safe(relative(r["path"], cwd)) or relative(r["path"], cwd).startswith("@")
+           or r.get("text", "").startswith(("@seen", "@page", "@reuse"))
+           or UNSAFE.search(r.get("text", "").replace("\t", "")) for r in rows):
+        return None
+    seen = inspections.previous_lines(current, rows)
+    if not seen:
+        return None
+    out = ["@reuse"]
+    if result["schema"] == "context.v1":
+        out.append("Lexical")
+    if hits:
+        for path, group in groupby(hits, key=lambda r: r["path"]):
+            spans = [f'{r["line"]}:byte{r["byte_column"]}' if "byte_column" in r
+                     else f'{r["line"]}:{r["column"]}-{r["end_column"]}' for r in group]
+            label = relative(path, cwd)
+            if not safe(label):
+                return None
+            out.append(f'Matches {label} ' + " ".join(spans))
+    for (path, known), group in groupby(rows, key=lambda r: (
+            r["path"], "text" in r and (r["path"], r["line"]) in seen)):
+        if known:
+            last = None
+            for row in group:
+                if last is None or row["line"] != last + 1:
+                    first = row["line"]
+                    out.append("")
+                last = row["line"]
+                out[-1] = f'@seen {relative(path, cwd)} {first}-{last}'
+        else:
+            block = context_rows(group, cwd, "signatures")
+            if not block:
+                return None
+            out.append(block)
+    return "\n".join(out)
+
+
+def render(result, view, reuse=None):
     if "groups" in result:
         return batch(result)
+    if result["status"] != "ok":
+        warning = partial(result)
+        return brick.encode(warning) if warning else error_view(result, view)
     if view is result or "code" in view:
         return None
     if "change" in view:
-        if view.get("changed") == 1 and view.get("reversible") and not result["next"]:
+        if (view.get("changed") and view.get("reversible") and not result["next"]
+                and not result.get("offset") and result["complete"]
+                and not view.keys() - {"id", "change", "changed", "reversible", "undone", "paths", "differences"}):
             # Revision evidence stays in the journal and the full diff view.
             out = {k: v for k, v in view.items() if k != "paths"}
+            if view["changed"] > 1:
+                if len(view.get("paths", ())) != view["changed"]:
+                    return None
+                out["paths"] = [[path, action] for path, action, revision in view["paths"]]
             if "differences" in out:
-                out["differences"] = [dict({k: v for k, v in r.items() if k != "revision"},
-                                           path=relative(r["path"], result["cwd"]),
-                                           diff=r["diff"].split("\n", 2)[2] if r["diff"] else "")
-                                      if "diff" in r else r for r in out["differences"]]
+                diffs = []
+                for row in out["differences"]:
+                    if "diff" not in row or row.keys() - {"revision", "path", "state", "diff"}:
+                        return None
+                    diff = row["diff"].split("\n", 2)[2] if row["diff"] else ""
+                    diffs.append(dict(path=relative(row["path"], result["cwd"]), state=row["state"], diff=diff))
+                out["differences"] = diffs
+                if len(diffs) > 1 and [d["path"] for d in diffs] == [p for p, _ in out.get("paths", ())]:
+                    for d, (_, action) in zip(diffs, out.pop("paths")):
+                        d["action"] = action
             return brick.encode(out)
         return None
     extra = view.get("details", ())
@@ -404,6 +483,10 @@ def render(result, view):
         change_header = text and result["code"] == "differences" and text.startswith("@change ")
         if not text or (not change_header and text.startswith(("@", "{", "["))):
             text = None
+    if text and reuse and not extra and not result["steps"][0].get("numbered"):
+        candidate = reused(result, *reuse)
+        if candidate and cost(candidate) < cost(text):
+            text = candidate
     if text and extra:
         text = "@details " + brick.encode(extra).decode() + "\n" + text
     if text and result["next"]:
@@ -411,8 +494,10 @@ def render(result, view):
     if "rows" in view or extra:
         # A short table can cost more with a header. Compare only safe alternatives.
         choices = [brick.encode(view).decode()]
-        if factored := path_table(view) or shared_fields(view):
-            choices.append(brick.encode(factored).decode())
+        prefixed = path_table(view)
+        for factored in (prefixed, shared_fields(prefixed or view)):
+            if factored:
+                choices.append(brick.encode(factored).decode())
         if text:
             choices.insert(0, text)
         text = min(choices, key=cost) if len(choices) > 1 else choices[0]

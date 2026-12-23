@@ -23967,6 +23967,12 @@ def entries(original=(), *, windows=False):
         add(name, ("", PATH) if name in ("show project", "check project") else PATH, output="diagnostic")
     conditional = ("if changed @conditional", "giving changes @delta", "giving updates @updates") if windows else ()
     if windows:
+        for name in ("show calls made by", "show conditions in", "show return statements of", "show error handling in"):
+            add(name, "{symbol:word} in " + PATH, conditional,
+                description="Show matching Python source lines inside one declaration.")
+        for name in ("show assignments to", "show uses of"):
+            add(name, ("{field:word} in {symbol:word} in " + PATH, "{field:word} in " + PATH), conditional,
+                description="Locate Python names or attributes in a declaration or file.")
         add("read context for", "{symbols:words} in " + PATH,
             ("to depth {depth:natural}", "including callers @callers", "including dependencies @dependencies",
              "including constants @constants", "including references @references",
@@ -27367,8 +27373,16 @@ def line_index(ctx, path):
 def text_lines(ctx, path, start=1, end=None, tail=None):
     """Yield absolute line numbers, preserving text and removing only the terminator."""
     with ctx.open(path) as source:
+        pool = getattr(ctx, "source_pool", None)
+        cached = pool.get(ctx, path) if pool is not None else None
+        capture = None
+        if cached is not None:
+            source = io.BytesIO(cached)
+        elif (pool is not None and start == 1 and end is None and tail is None
+              and ctx.versions[path][2] <= pool.limit):
+            capture = bytearray()
         offset = 0
-        if start > 512 or tail and ctx.versions[path][2] > 4096:
+        if cached is None and (start > 512 or tail and ctx.versions[path][2] > 4096):
             offset = line_index(ctx, path).locate(ctx, source, start - 1, tail)
             tail = None
 
@@ -27380,7 +27394,11 @@ def text_lines(ctx, path, start=1, end=None, tail=None):
                     break
                 if len(line) > LIMITS["file"]:
                     raise Fault("line_too_long", line=num + 1)
-                ctx.tick(len(line))
+                ctx.tick(len(line) if cached is None else 0)
+                if capture is not None:
+                    if len(capture) + len(line) > pool.limit:
+                        raise Fault("stale_revision", path=ctx.display(path))
+                    capture.extend(line)
                 num += 1
                 if num < start:
                     continue
@@ -27396,6 +27414,8 @@ def text_lines(ctx, path, start=1, end=None, tail=None):
 
         yield from deque(generate(), maxlen=tail) if tail else generate()
     ctx.record(path)
+    if capture is not None:
+        pool.put(ctx, path, bytes(capture))
 
 
 def read_file(ctx, a, incoming):
@@ -30139,10 +30159,17 @@ def declarations(tree):
             yield qualified, kind, start, node
 
 
-def python_tree(ctx, path):
+def parse_python(ctx, path):
     raw = ctx.read(path)
+    pool = getattr(ctx, "source_pool", None)
+    if pool is not None:
+        return pool.index.parse(ctx, path, raw)
+    return ast.parse(raw, filename=ctx.display(path))
+
+
+def python_tree(ctx, path):
     try:
-        return ast.parse(raw, filename=ctx.display(path))
+        return parse_python(ctx, path)
     except (SyntaxError, ValueError) as error:
         raise Fault("syntax_error", str(error), path=ctx.display(path), line=getattr(error, "lineno", None)) from None
 
@@ -30171,7 +30198,7 @@ def select_declaration(ctx, paths, name, symbol):
     return inspect(ctx, name, {}, [path], scope=node)
 
 
-def project_search(ctx, a):
+def project_search(ctx, a, on_match=None):
     """Project matches before downstream reducers, preserving skip and limit signals."""
     if a.get("enclosing") and "matching" not in a:
         a = dict(a, matching="*.py")
@@ -30182,6 +30209,8 @@ def project_search(ctx, a):
     def generate():
         current = None
         for row in stream:
+            if on_match is not None:
+                on_match(row)
             label = row["path"]
             if a.get("locations"):
                 yield {k: row[k] for k in ("path", "line", "column", "end_column")}
@@ -30229,7 +30258,7 @@ def inspect(ctx, name, a, paths, scope=None):
             if name in ("check syntax", "check project"):
                 compile(ctx.read(path), str(path), "exec", dont_inherit=True)
                 continue
-            tree = scope if scope is not None else ast.parse(ctx.read(path), filename=location)
+            tree = scope if scope is not None else parse_python(ctx, path)
         except (SyntaxError, ValueError) as error:
             diagnostics.append(
                 {
@@ -32544,7 +32573,13 @@ def result_page(ctx, data, rows=200, cursor=None, baseline=None, inspection=None
                 or sum(c["bytes"] for c in ctx.cursors.values()) + cursor["bytes"] > LIMITS["total"]
             ):
                 ctx.cursors.popitem(last=False)
-        key = ident("R")
+        if estimate:
+            while True:
+                key = "R" + base64.urlsafe_b64encode(os.urandom(6)).decode()
+                if key not in ctx.cursors:
+                    break
+        else:
+            key = ident("R")
         cursor["position"] = end
         ctx.cursors[key] = cursor
     elif cursor and cursor.get("baseline"):
@@ -32687,10 +32722,10 @@ class Engine:
             "pending_changes": self.recovery,
         }
 
-    def run(self, text=None, **fields):
+    def run(self, text=None, *, _parsed=None, **fields):
         frame = dict(id=ident("Q"), v=2, op="submit", **({"text": text} if text is not None else {}))
         frame.update(fields)
-        return self.request(frame)
+        return self.request(frame, _parsed=_parsed)
 
     def interrupt(self, frame):
         """The sole input reader may signal an active request while dispatch is busy.
@@ -32738,7 +32773,7 @@ class Engine:
             if entry.get("thread"):
                 entry["thread"].join(timeout=2)
 
-    def request(self, frame, on_start=None, on_log=None):
+    def request(self, frame, on_start=None, on_log=None, *, _parsed=None):
         ctx = self.ctx
         started = time.perf_counter()
         cpu_start = time.process_time()
@@ -32761,7 +32796,7 @@ class Engine:
             trim(ctx)
             if frame.get("op") != "close":
                 ctx.drive(ctx.cwd)
-            response = self._handle(frame, on_log)
+            response = self._handle(frame, on_log, _parsed)
             if ctx.metrics is not None:
                 response["io"] = dict(ctx.metrics, bytes_read=ctx.bytes, entries=ctx.entries,
                                       total_ms=elapsed(started))
@@ -32840,7 +32875,7 @@ class Engine:
                 self.query_plans.popitem(last=False)
         return steps
 
-    def _handle(self, frame, on_log=None):
+    def _handle(self, frame, on_log=None, parsed=None):
         ctx = self.ctx
         op = frame.get("op")
         if (
@@ -32895,10 +32930,13 @@ class Engine:
             if not isinstance(ctx.input, str):
                 raise Fault("invalid_input")
         start = time.perf_counter()
-        steps = (
-            self.parse_request(frame.get("text")) if op == "submit" else ctx.language.call(frame.get("call"))
-        )
-        parse_ms = elapsed(start)
+        # Trusted in-process adapters may already have parsed this directive
+        # for authorization. Parsed steps are never accepted from wire frames.
+        if parsed is not None and op == "submit":
+            steps, parse_ms = parsed
+        else:
+            steps = self.parse_request(frame.get("text")) if op == "submit" else ctx.language.call(frame.get("call"))
+            parse_ms = elapsed(start)
         if len(steps) == 1 and steps[0].name == "read next page of":
             return resume(ctx, steps[0].args["target"], rows)
         start = time.perf_counter()

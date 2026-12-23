@@ -9,6 +9,9 @@ from collections import OrderedDict, defaultdict, deque
 import windows_brick as brick
 from windows_brick import Fault, result
 
+BEHAVIOR = {"show calls made by", "show conditions in", "show return statements of",
+            "show error handling in", "show assignments to", "show uses of"}
+
 
 def signature(qualified, node):
     if isinstance(node, ast.ClassDef):
@@ -30,12 +33,39 @@ def expressions(node):
         pending.extend(reversed(list(ast.iter_child_nodes(item))))
 
 
+class SourcePool:
+    """Request-local bytes. Independent MCP branches run serially."""
+    limit = 8 * 1024 * 1024
+
+    def __init__(self, index):
+        self.index = index
+        self.entries = OrderedDict()
+        self.size = 0
+
+    def put(self, ctx, path, raw):
+        if len(raw) > self.limit:
+            return
+        if path in self.entries:
+            self.size -= len(self.entries.pop(path)[1])
+        while self.entries and (self.size + len(raw) > self.limit or len(self.entries) >= 256):
+            self.size -= len(self.entries.popitem(last=False)[1][1])
+        self.entries[path] = ctx.versions[path], raw
+        self.size += len(raw)
+
+    def get(self, ctx, path):
+        if path not in self.entries:
+            return None
+        ctx.tick()
+        stamp, raw = self.entries[path]
+        ctx.record(path, stamp)
+        ctx.recheck({path: stamp})
+        self.entries.move_to_end(path)
+        return raw
+
+
 class Module:
-    def __init__(self, path, raw):
-        try:
-            self.tree = ast.parse(raw, filename=path.name)
-        except (SyntaxError, ValueError) as exc:
-            raise Fault("syntax_error", str(exc), line=getattr(exc, "lineno", None)) from None
+    def __init__(self, path, raw, tree):
+        self.tree = tree
         self.path = path
         self.lines = raw.decode("utf-8-sig").replace("\r\n", "\n").replace("\r", "\n").split("\n")
         self.defs = sorted(brick.declarations(self.tree), key=lambda d: d[2])
@@ -66,24 +96,140 @@ class Index:
         self.entries = OrderedDict()
         self.size = 0
 
-    def load(self, ctx, path):
-        raw = ctx.read(path)
-        key = (path, brick.digest(raw))
-        if key in self.entries:
-            self.entries.move_to_end(key)
-            return self.entries[key]
-        try:
-            module = Module(path, raw)
-        except Fault as error:
-            error.fields["path"] = ctx.display(path)
-            raise
+    def resolve(self, ctx, path, raw):
+        digest = brick.digest(raw)
+        cached = self.entries.get(path)
+        if cached and cached.digest == digest:
+            self.entries.move_to_end(path)
+            return cached
+        if cached:
+            self.size -= self.entries.pop(path).weight
+        tree = ast.parse(raw, filename=ctx.display(path))
+        module = Module(path, raw, tree)
+        module.digest = digest
+        ctx.tick()
         limit = 16 * 1024 * 1024
         if module.weight <= limit:
-            while self.entries and self.size + module.weight > limit:
+            while self.entries and (len(self.entries) >= 512 or self.size + module.weight > limit):
                 self.size -= self.entries.popitem(last=False)[1].weight
-            self.entries[key] = module
+            self.entries[path] = module
             self.size += module.weight
         return module
+
+    def parse(self, ctx, path, raw):
+        try:
+            return self.resolve(ctx, path, raw).tree
+        except UnicodeDecodeError:
+            # Plain AST consumers also support Python encoding declarations.
+            return ast.parse(raw, filename=ctx.display(path))
+
+    def load(self, ctx, path):
+        try:
+            return self.resolve(ctx, path, ctx.read(path))
+        except (SyntaxError, ValueError) as exc:
+            raise Fault("syntax_error", str(exc), path=ctx.display(path), line=getattr(exc, "lineno", None)) from None
+
+
+def named(node, field):
+    if isinstance(node, ast.Name):
+        return node.id == field
+    if isinstance(node, ast.Attribute):
+        return node.attr == field or "." in field and ast.unparse(node) == field
+    if isinstance(node, (ast.Tuple, ast.List)):
+        return any(named(child, field) for child in node.elts)
+    if isinstance(node, ast.Starred):
+        return named(node.value, field)
+    return False
+
+
+def spans(name, node, field, lines):
+    if name == "show conditions in":
+        if isinstance(node, (ast.If, ast.While)):
+            # Include a closing parenthesis and colon on a separate line.
+            end = node.test.end_lineno
+            for line in range(end + 1, node.body[0].lineno + 1):
+                if lines[line - 1].lstrip().startswith((")", ":")):
+                    end = line
+            yield node.lineno, end
+        elif isinstance(node, ast.Assert):
+            yield node.lineno, node.test.end_lineno
+        elif isinstance(node, ast.IfExp):
+            yield node.test.lineno, node.test.end_lineno
+        elif isinstance(node, ast.comprehension):
+            for test in node.ifs:
+                yield test.lineno, test.end_lineno
+        elif isinstance(node, ast.Match):
+            yield node.lineno, node.subject.end_lineno
+        elif isinstance(node, ast.match_case):
+            yield node.pattern.lineno, (node.guard or node.pattern).end_lineno
+    elif name == "show error handling in":
+        if isinstance(node, (ast.Try, ast.TryStar)):
+            yield node.lineno, node.lineno
+            for body, keyword in ((node.orelse, "else"), (node.finalbody, "finally")):
+                if body:
+                    for line in range(body[0].lineno, node.lineno, -1):
+                        if lines[line - 1].lstrip().startswith(keyword):
+                            yield line, body[-1].end_lineno
+                            break
+        elif isinstance(node, ast.ExceptHandler):
+            yield node.lineno, node.end_lineno
+        elif isinstance(node, ast.Raise):
+            yield node.lineno, node.end_lineno
+    elif name == "show assignments to":
+        if isinstance(node, ast.Assign) and any(named(t, field) for t in node.targets):
+            yield node.lineno, node.end_lineno
+        elif isinstance(node, (ast.AnnAssign, ast.AugAssign, ast.NamedExpr)) and named(node.target, field):
+            yield node.lineno, node.end_lineno
+    elif name == "show uses of":
+        if (isinstance(node, (ast.Name, ast.Attribute)) and isinstance(node.ctx, ast.Load)
+                and named(node, field)):
+            yield node.lineno, node.end_lineno
+        elif isinstance(node, ast.AugAssign) and named(node.target, field):
+            yield node.target.lineno, node.target.end_lineno
+    elif ((name == "show calls made by" and isinstance(node, ast.Call))
+          or (name == "show return statements of" and isinstance(node, ast.Return))):
+        yield node.lineno, node.end_lineno
+
+
+def body_nodes(root):
+    pending = list(root.body)
+    while pending:
+        node = pending.pop()
+        if isinstance(node, (*brick.DECLARATIONS, ast.Lambda)):
+            continue
+        yield node
+        pending.extend(ast.iter_child_nodes(node))
+
+
+def behavior(ctx, index, name, args):
+    """Static source lines only. A scoped query excludes nested declarations."""
+    path = ctx.resolve(args["path"])
+    if path.suffix.casefold() != ".py":
+        raise Fault("python_source_required", path=ctx.display(path))
+    module = index.load(ctx, path)
+    if symbol := args.get("symbol"):
+        found = module.select(symbol)
+        if not found:
+            raise Fault("definition_not_found", symbol=symbol)
+        if len(found) > 1:
+            return result([dict(path=ctx.display(path), name=q, line=n) for q, _, n, _ in found],
+                          "ambiguous_definition", status="failed")
+        root = found[0][3]
+        nodes = body_nodes(root)
+    else:
+        nodes = ast.walk(module.tree)
+    ranges = []
+    for node in nodes:
+        ctx.tick()
+        ranges.extend(spans(name, node, args.get("field"), module.lines))
+    rows, end, seen = [], 0, set()
+    for start, stop in sorted(ranges):
+        if stop > end:
+            if len(rows) + stop - max(start, end + 1) + 1 > brick.LIMITS["rows"]:
+                raise Fault("limit_exceeded", limit="rows")
+            rows.extend(source(ctx, module, max(start, end + 1), stop, seen))
+            end = stop
+    return result(rows, "behavior", schema="context")
 
 
 def imported(ctx, load, module, node, alias, suffix):
@@ -310,8 +456,9 @@ def inspect(ctx, index, name, args):
 
 
 def matches(ctx, index, name, args):
+    capture = ctx.inspections.capture if ctx.inspections.hits is not None and args.get("implementations") else None
     if name == "search":
-        selection = brick.project_search(ctx, dict(args, enclosing=True))
+        selection = brick.project_search(ctx, dict(args, enclosing=True), capture)
     else:
         selection = brick.perform_projects(ctx, name, args, ())
     if selection.status != "ok":
@@ -321,6 +468,8 @@ def matches(ctx, index, name, args):
         return matches
     seen, rows, current = set(), [], None
     for match in matches.items:
+        if capture and name == "find callers of":
+            capture(match)
         if current != match["path"]:
             current = match["path"]
             module = index.load(ctx, ctx.resolve(current))
