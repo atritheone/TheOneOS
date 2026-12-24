@@ -24450,6 +24450,8 @@ def bind(spec, args):
     if spec.name == "read" and args.get("conditional") and args.keys() - {"path", "conditional"}:
         raise Fault("conflicting_clauses")
     if spec.name == "search" and SEARCH_PROJECTIONS & args.keys():
+        if "path" not in args and ("sites" in args or "trace" in args):
+            raise Fault("conflicting_clauses", "Specify the search scope with in PATH before giving.")
         if "path" not in args or len((SEARCH_PROJECTIONS | {"context"}) & args.keys()) != 1:
             raise Fault("conflicting_clauses")
     if len({"conditional", "delta", "updates"} & args.keys()) > 1:
@@ -24600,12 +24602,62 @@ def infer_rows(source, consumer):
         source.args["format"] = fmt
 
 
-def query_words(words):
+def comparison_words(words):
+    """Translate an unquoted numeric predicate while quotes are still available."""
+    if len(words) == 5 and re.fullmatch(r"[+-]?\d+(?:\.\d+)?", words[-1].key or ""):
+        phrase = [w.key for w in words[1:4]]
+        if phrase in (["is", "greater", "than"], ["is", "less", "than"]):
+            op = "exceeds" if phrase[1] == "greater" else "is below"
+            return words[:1] + [Token(s, words[1].start, words[3].end) for s in op.split()] + words[-1:]
+    return words
+
+
+def summary_words(words):
+    """An 'and' may start a metric or continue the preceding conditional count."""
+    start = 4 if words[1].key == "by" else 1
+    out = words[:start]
+    conditional = False
+    aliases = {"max": "maximum", "min": "minimum", "avg": "average",
+               "largest": "maximum", "smallest": "minimum"}
+    for stop in range(start, len(words) + 1):
+        if stop < len(words) and words[stop].key != "and":
+            continue
+        group = words[start:stop]
+        if (len(group) == 2 and group[0].key in aliases
+                and not (group[0].key in ("largest", "smallest") and (group[1].key or "").isdigit())):
+            op = group[0]
+            group[0] = Token(aliases[op.key], op.start, op.end)
+        if group and group[0].key in MEASURE_OPS | {"count"}:
+            conditional = [w.key for w in group[:2]] == ["count", "where"]
+            if conditional:
+                group = group[:2] + comparison_words(group[2:])
+        elif conditional:
+            group = comparison_words(group)
+        out.extend(group)
+        if stop < len(words):
+            out.append(words[stop])
+        start = stop + 1
+    return out
+
+
+def query_words(words, *, windows=False):
     """Accept unambiguous shorthand only in the record position of a pipeline."""
     keys = [w.key for w in words]
+    if windows and keys[0] == "filter":
+        # Only the query head changes. Leave quoted operands and their
+        # original spans intact for the regular where parser.
+        start = 2 if keys[1:2] == ["where"] else 1
+        words = [Token("where", words[0].start, words[start - 1].end)] + words[start:]
+        keys = ["where"] + keys[start:]
     head = keys[0]
     def phrase(s, at=0):
         return [Token(word, words[at].start, words[at].end) for word in s.split()]
+    if windows and head == "summarize" and len(keys) > 1:
+        return summary_words(words)
+    if windows and keys[:2] == ["count", "where"]:
+        return words[:2] + comparison_words(words[2:])
+    if windows and head == "where" and "than" in keys:
+        words = words[:1] + comparison_words(words[1:])
     if head == "add" and len(keys) >= 6 and keys[1] != "field" and keys[2] == "as":
         words = phrase("add field") + words[1:]
         head = "add field"
@@ -24651,7 +24703,7 @@ def compound_words(words):
                 start = index + 1
         expanded.extend(compound_words(words[start:]))
         return expanded
-    if not words or any(w.key in LINKS for w in words):
+    if not words:
         return words
     keys = [w.key for w in words]
 
@@ -24665,6 +24717,14 @@ def compound_words(words):
                 out.extend(phrase("also"))
             out.extend(part)
         return out
+
+    if (keys[:2] == ["list", "files"]
+            and keys[-9:-1] == ["then", "summarize", "count", "and", "total", "size", "and", "largest"]
+            and not any(key in LINKS for key in keys[:-9]) and keys[-1] not in LINKS):
+        return combine(words[:-3], words[:-9] + phrase("then highest") + words[-1:]
+                       + phrase("by size numerically returning path and size"))
+    if any(key in LINKS for key in keys):
+        return words
 
     if keys[0] == "in" and keys[2:3] == ["show"]:
         path = words[1:2]
@@ -24689,6 +24749,8 @@ def compound_words(words):
 
     counts = phrase("then summarize by path giving count")
     if keys[0] == "search" and "in" in keys:
+        if keys[-4:] == ["giving", "counts", "by", "file"]:
+            return words[:-4] + counts
         if keys[-6:] == ["giving", "matches", "and", "counts", "by", "file"]:
             return combine(words[:-6], words[:-6] + counts)
         if keys[-5:] == ["giving", "locations", "and", "enclosing", "definitions"]:
@@ -24717,6 +24779,12 @@ def inspection_words(words):
         at = words[position]
         return [Token(s, at.start, at.end) for s in text.split()]
 
+    if keys[:2] in (["list", "directories"], ["list", "folders"]):
+        return words[:1] + phrase("tiers", 1) + words[2:]
+    if len(keys) == 4 and keys[0] == "read" and keys[2] == "lines":
+        span = re.fullmatch(r"(\d+)-(\d+)", keys[3] or "")
+        if span:
+            return words[:3] + phrase(f"{span[1]} to {span[2]}", 3)
     if keys[0] == "trace" and "in" in keys[2:]:
         # The projection precedes incremental-read and match-limit clauses.
         end = len(words)
@@ -24842,12 +24910,17 @@ class Language:
     def parse(self, text, *, parameters=None):
         result, words, link = [], [], "start"
         stream = list(tokens(text, comparisons=True))
-        if "read context for" in self.by_name:
+        windows = "read context for" in self.by_name
+        if windows:
             stream = compound_words(stream)
         for token in [*stream, Token(";", len(text), len(text))]:
             if token.key not in LINKS:
                 if token.key in ("<", ">") and not (
-                    link == "then" and len(words) == 2 and words[0].key == "where"
+                    link == "then" and (
+                        len(words) == 2 and words[0].key == "where"
+                        or windows and len(words) in (2, 3) and words[0].key == "filter"
+                        and (len(words) == 2 or words[1].key == "where")
+                    )
                 ):
                     raise Fault("unsupported_operator", "Use then to chain steps or quote a literal.",
                                 span=[token.start, token.end])
@@ -24859,7 +24932,7 @@ class Language:
                 if token.key != ";" or link in ("then", "also", "otherwise"):
                     raise Fault("missing_step", span=[token.start, token.end])
                 continue
-            if "read context for" in self.by_name:
+            if windows:
                 words = inspection_words(words)
             reuse = ("from" in self.by_name and len(words) >= 3 and (
                 [w.key for w in words[1:3]] == ["last", "result"] or words[1].key == "request"
@@ -24884,7 +24957,7 @@ class Language:
                 link = "then"
             span = (words[0].start, words[-1].end)
             if link == "then":
-                words = query_words(words)
+                words = query_words(words, windows=windows)
             spec, n = self.head(words)
             if not spec:
                 import difflib

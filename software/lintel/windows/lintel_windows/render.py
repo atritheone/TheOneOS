@@ -43,10 +43,10 @@ def cost(text):
     return total
 
 
-def preferred(original, candidate):
+def preferred(original, candidate, minimum=4):
     """Keep the simpler format for close calls."""
     saving = cost(original) - cost(candidate)
-    return candidate if saving >= 4 else original
+    return candidate if saving >= minimum else original
 
 
 class PagePlan:
@@ -148,20 +148,30 @@ def listing(paths):
     return plain if not plain.startswith(("@", "{", "[")) else None
 
 
+def shared_span(rows, title, minimum):
+    """Factor a repeated column or match width without inferring it from the query."""
+    if len(rows) < minimum:
+        return None, False
+    width = rows[0]["end_column"] - rows[0]["column"]
+    if any(r["end_column"] - r["column"] != width for r in rows):
+        return None, False
+    column = rows[0]["column"]
+    fixed = all(r["column"] == column for r in rows)
+    form = f"lines at column {column}" if fixed else "line:column"
+    return f"{title} {form} width {width}", fixed
+
+
 def locations(rows, cwd):
     output = []
-    width = rows[0]["end_column"] - rows[0]["column"]
-    uniform = len(rows) >= 16 and all(r["end_column"] - r["column"] == width for r in rows)
-    column = rows[0]["column"]
-    fixed = uniform and all(r["column"] == column for r in rows)
-    short = [f"Locations lines at column {column} width {width}" if fixed else f"Locations line:column width {width}"]
+    header, fixed = shared_span(rows, "Locations", 16)
+    short = [header] if header else []
     for path, group in groupby(rows, key=lambda r: r["path"]):
         label = relative(path, cwd)
         if not safe(label):
             return None
         entries = list(group)
         spans = [f'{r["line"]}:{r["column"]}-{r["end_column"]}' for r in entries]
-        if uniform:
+        if header:
             short.append(label + "\t" + " ".join(
                 str(r["line"]) if fixed else f'{r["line"]}:{r["column"]}' for r in entries
             ))
@@ -170,7 +180,7 @@ def locations(rows, cwd):
         else:
             output.extend([label, *spans])
     plain = "\n".join(output)
-    return preferred(plain, "\n".join(short)) if uniform else plain
+    return preferred(plain, "\n".join(short)) if header else plain
 
 
 def path_table(view):
@@ -218,12 +228,13 @@ def lines(rows, step):
     return f'{path} {first}-{first + len(rows) - 1}\n{body}'
 
 
-def matches(rows, cwd):
+def matches(rows, cwd, seen=None):
     """Merge overlapping windows per file, retaining every match span."""
-    output = []
+    header, fixed = shared_span(rows, "Matches", 8)
+    output = [header] if header else []
     for path, group in groupby(rows, key=lambda r: r["path"]):
         label = relative(path, cwd)
-        if not safe(label):
+        if not safe(label) or label.startswith("@"):
             return None
         output.append(label)
         window, hits = {}, {}
@@ -231,12 +242,17 @@ def matches(rows, cwd):
             n = row["line"]
             if n in hits:
                 return None
-            hits[n] = f'{row["column"]}-{row["end_column"]}'
+            if header:
+                hits[n] = "" if fixed else f':{row["column"]}'
+            else:
+                hits[n] = f':{row["column"]}-{row["end_column"]}'
             for i, text in enumerate([*row["before"], row["text"], *row["after"]], n - len(row["before"])):
                 if window.setdefault(i, text) != text or UNSAFE.search(text.replace("\t", "")):
                     return None
         for n, text in sorted(window.items()):
-            output.append(f"{n}:{hits[n]}:{text}" if n in hits else f"{n} {text}")
+            if seen and (path, n) in seen:
+                text = "@seen"
+            output.append(f"{n}{hits[n]}:{text}" if n in hits else f"{n} {text}")
     return "\n".join(output)
 
 
@@ -335,7 +351,37 @@ def table(rows):
     return "\n".join(output)
 
 
-def sites(rows, cwd, trace, step=None, sources=None):
+def line_runs(numbers):
+    """Group consecutive lines without treating gaps as delivered."""
+    last = None
+    for number in numbers:
+        if last is None or number != last + 1:
+            if last is not None:
+                yield first, last
+            first = number
+        last = number
+    if last is not None:
+        yield first, last
+
+
+def ranges(numbers):
+    return ",".join(str(a) if a == b else f"{a}-{b}" for a, b in line_runs(numbers))
+
+
+def sites(rows, cwd, trace, step=None, sources=None, seen=None):
+    def location(r):
+        # A continued call is one display unit, even when its first line
+        # is known. Always show explicit matches in a self-contained trace.
+        role = r["role"] if trace else "match"
+        if not r.get("continuation"):
+            if seen and (r["path"], r["line"]) in seen:
+                return role, "@seen"
+            if sources and (not trace or role in ("context", "related")):
+                source = sources.get((r["path"], r["line"], r["text"]))
+                if source:
+                    return role, f"group {source} lines"
+        return role, None
+
     out = ["Lexical excerpts (* match, > caller, + related)" if trace else "Lexical matches"]
     if step:
         matches, files = step["matches"], step["scanned"]
@@ -352,26 +398,19 @@ def sites(rows, cwd, trace, step=None, sources=None):
             if not safe(owner):
                 return None
             out.append(owner)
-            previous = None
-            for r in block:
-                if UNSAFE.search(r["text"].replace("\t", "")):
-                    return None
-                mark = {"match": "*", "context": "", "caller": ">", "related": "+"}[r["role"]] if trace else ""
-                if sources and r["role"] in ("context", "related"):
-                    source = sources.get((path, r["line"], r["text"]))
-                    if source:
-                        if previous == (source, mark):
-                            out[-1] += f',{r["line"]}'
-                        else:
-                            out.append(f'{mark}group {source} lines {r["line"]}')
-                        previous = source, mark
-                        continue
-                previous = None
-                out.append(f'{mark}{r["line"]}:{r["text"]}')
-                for line, text in enumerate(r.get("continuation", ()), r["line"] + 1):
-                    if UNSAFE.search(text.replace("\t", "")):
+            for (role, reference), group in groupby(block, key=location):
+                mark = {"match": "*", "context": "", "caller": ">", "related": "+"}[role] if trace else ""
+                if reference:
+                    out.append(f"{mark}{reference} " + ranges(r["line"] for r in group))
+                    continue
+                for r in group:
+                    if UNSAFE.search(r["text"].replace("\t", "")):
                         return None
-                    out.append(f"+{line}:{text}")
+                    out.append(f'{mark}{r["line"]}:{r["text"]}')
+                    for line, text in enumerate(r.get("continuation", ()), r["line"] + 1):
+                        if UNSAFE.search(text.replace("\t", "")):
+                            return None
+                        out.append(f"+{line}:{text}")
     return "\n".join(out)
 
 
@@ -503,6 +542,13 @@ def body(result, view):
             and steps[0]["directive"] in ("search", "find references to", "find callers of")
             and all(set(r) == {"path", "count"} for r in rows)):
         return table([dict(path=relative(r["path"], cwd), count=r["count"]) for r in rows])
+    # These operations preserve the provider's path column. A field called
+    # "path" in arbitrary user data must retain its original value.
+    if (rows and len(steps) > 1 and steps[0]["directive"] in ("list files", "list tiers")
+            and all(s["directive"] in {"highest", "lowest", "keep", "take", "take last", "skip", "where", "summarize by"}
+                    for s in steps[1:])
+            and all(isinstance(r.get("path"), str) for r in rows)):
+        return table([dict(r, path=relative(r["path"], cwd)) for r in rows])
     if last["code"] == "verified":
         if len(rows) == 1 and rows[0].get("verified") and safe(rows[0]["path"]):
             row = rows[0]
@@ -557,6 +603,16 @@ def body(result, view):
     return None
 
 
+def filter_hint(view):
+    """Suggest the pipeline order once, without reinterpreting a path or field."""
+    for issue in view.get("issues", [view]):
+        code = issue.get("error", issue.get("code"))
+        operand = {"not_found": "path", "missing_field": "field"}.get(code)
+        if operand and "where" in str(issue.get(operand, "")).casefold().split():
+            return dict(view, hint="For a row filter use read FILE then where FIELD is VALUE then summarize count.")
+    return view
+
+
 def error_view(result, view):
     """Keep actionable error fields and identify every dependent step that did not run."""
     if view is result and result["status"] == "failed":
@@ -580,7 +636,7 @@ def error_view(result, view):
     if out["error"] == "missing_field" and out.get("available"):
         if out.get("message") == "Missing field. Available fields include " + ", ".join(out["available"]) + ".":
             del out["message"]
-    return brick.encode(out)
+    return brick.encode(filter_hint(out))
 
 
 def paths(result, view):
@@ -601,11 +657,29 @@ def batch(result, reuse):
     answers = collection(result, parts)
     if answers is None:
         return None
+    if isinstance(answers, dict) and "issues" in answers:
+        return brick.encode(filter_hint(answers))
     plain = brick.encode(answers)
     if result["status"] != "ok" or not any(
-            len(r["items"]) > 1 or (r["items"] and r["schema"] == "context.v1")
+            len(r["items"]) > 1 or (r["items"] and (r["schema"] == "context.v1"
+                                    or r["steps"][0]["directive"] in {"list files", "list tiers", "search"}))
             or r["steps"][-1].get("suggestions") for r, _ in parts):
         return plain
+    text = group_text(result, parts, answers, reuse)
+    if text is None:
+        return plain
+    choices = [plain, text]
+    # Replacing a few lines in one group can force a later search to
+    # repeat them. Compare whole replies using the same evaluated rows.
+    if (reuse and not isinstance(answers, dict) and b"\n@reuse\n" in text
+            and any(r["code"] in ("sites", "trace", "behavior") for r, _ in parts[1:])):
+        standalone = group_text(result, parts, answers, None)
+        if standalone:
+            choices.insert(1, standalone)
+    return min(choices, key=lambda b: cost(b.decode()))
+
+
+def group_text(result, parts, answers, reuse):
     history = {}
     if reuse and isinstance(reuse[1], list):
         history = {s["first_step"]: s for s in reuse[1] if s.get("versions")}
@@ -631,18 +705,22 @@ def batch(result, reuse):
             # Preserve the new search's file count even when its hits coincide.
             body = data.partition(b"\n")[2] if data.startswith(b"@details ") else data
             if body.startswith((b"Lexical excerpts (", b"Lexical matches")):
-                if sources and branch["code"] == "trace":
-                    shared = sites(branch["items"], branch["cwd"], True, branch["steps"][-1], sources)
-                    if shared:
-                        data = data[:-len(body)] + preferred(body.decode(), shared).encode()
                 hits = tuple((r["path"], r["line"], r["owner"], r["text"], tuple(r.get("continuation", ())))
                              for r in branch["items"] if r["role"] == "match")
                 if hits and hits in matches and branch["code"] == "sites" and not answer.get("details"):
                     origin, mark = matches[hits]
                     header = body.split(b"\n", 1)[0].decode()
                     data = preferred(data.decode(), f"{header} = {mark}matches in group {origin}").encode()
-                elif hits:
-                    matches[hits] = group_number, "* " if branch["code"] == "trace" else ""
+                else:
+                    trace = branch["code"] == "trace"
+                    if sources:
+                        shared = sites(branch["items"], branch["cwd"], trace, branch["steps"][-1], sources)
+                        if shared:
+                            data = data[:-len(body)] + preferred(body.decode(), shared).encode()
+                    if hits:
+                        matches[hits] = group_number, "* " if trace else ""
+                for r in branch["items"]:
+                    sources.setdefault((r["path"], r["line"], r["text"]), group_number)
         if (branch["schema"] == "context.v1" and branch["items"] and not answer.get("details")
                 and data.startswith(b"Lexical\n")):
             lines = [r for r in branch["items"] if "text" in r]
@@ -662,24 +740,21 @@ def batch(result, reuse):
                     sources[(row["path"], row["line"], row["text"])] = group_number
         # User content must never forge a group boundary.
         if any(line.startswith((b"@group", b"@page")) for line in data.splitlines()):
-            return plain
+            return None
         if isinstance(answers, dict):
             group = answers["groups"][number - 1]
             header = f'@group {group["group"]} {group["offset"]} {group["total"]}'
         else:
             header = f"@group {number}"
         blocks.append(header.encode() + b"\n" + data)
-    text = b"\n".join(blocks)
-    return min((plain, text), key=lambda b: cost(b.decode()))
+    return b"\n".join(blocks)
 
 
 def reused(result, inspections, current, previous, cache):
     """Render exact references only when requested and cheaper than the original."""
     from .inspections import source_rows
 
-    # A delivered trace can supply lines to later reads. A plain source
-    # reference cannot replace a trace's declaration names and match roles.
-    if result["code"] in ("trace", "sites") or not isinstance(current, dict) or not current.get("versions"):
+    if not isinstance(current, dict) or not current.get("versions"):
         return None
     rows = list(source_rows(result["items"], current.get("path")))
     cwd = result["cwd"]
@@ -692,13 +767,14 @@ def reused(result, inspections, current, previous, cache):
     elif result["schema"] == "match.v1":
         hits = result["items"]
     if any(not safe(relative(r["path"], cwd)) or relative(r["path"], cwd).startswith("@")
-           or r.get("text", "").startswith(("@seen", "@page", "@reuse"))
+           or r.get("text", "").startswith(("@seen", "@page", "@reuse", "@group"))
            or UNSAFE.search(r.get("text", "").replace("\t", "")) for r in rows):
         return None
     key = id(current)
     if key not in cache:
         cache[key] = inspections.previous_lines(current, rows)
-    seen = cache[key].copy()
+    # A page budget probe may have indexed a longer prefix.
+    seen = cache[key].intersection((r["path"], r["line"]) for r in rows)
     if previous and result["schema"] == "match.v1":
         # Only the preceding window can overlap the leading edge of this page.
         prior = {(r["path"], r["line"]): r["text"] for r in source_rows([previous], None)}
@@ -706,6 +782,33 @@ def reused(result, inspections, current, previous, cache):
                     if prior.get((r["path"], r["line"])) == r["text"])
     if not seen:
         return None
+    if result["code"] in ("trace", "sites"):
+        text = sites(result["items"], cwd, result["code"] == "trace", result["steps"][-1], seen=seen)
+        return "@reuse\n" + text if text else None
+    alternative = None
+    if result["schema"] == "match.v1" and hits and all("before" in r and "after" in r for r in hits):
+        # The positions belong to the new query. Only the source text can
+        # be shared, and a whole window must still account for its context.
+        if len(seen) == len(rows) and all(not r["before"] and not r["after"] for r in hits):
+            positions = locations(hits, cwd)
+            if positions:
+                alternative = "@reuse\n@seen text for listed matches\n" + positions
+        elif len(seen) < len(rows):
+            window = matches(hits, cwd, seen)
+            if window:
+                alternative = "@reuse\n" + window
+    if result["schema"] == "line.v1" and len(seen) < len(rows):
+        # A range read after a search often alternates fresh and known
+        # lines. Name the file once and mark each gap in its original place.
+        path, start = rows[0]["path"], rows[0]["line"]
+        if all(r["path"] == path and r["line"] == start + i for i, r in enumerate(rows)):
+            block = ["@reuse", f'{relative(path, cwd)} {start}-{rows[-1]["line"]}']
+            for known, group in groupby(rows, key=lambda r: (path, r["line"]) in seen):
+                if known:
+                    block.append("@seen " + ranges(r["line"] for r in group))
+                else:
+                    block.extend(r["text"] for r in group)
+            return "\n".join(block)
     out = ["@reuse"]
     if result["schema"] == "context.v1":
         out.append("Lexical")
@@ -726,19 +829,20 @@ def reused(result, inspections, current, previous, cache):
     for (path, known), group in groupby(rows, key=lambda r: (
             r["path"], "text" in r and (r["path"], r["line"]) in seen)):
         if known:
-            last = None
-            for row in group:
-                if last is None or row["line"] != last + 1:
-                    first = row["line"]
-                    out.append("")
-                last = row["line"]
-                out[-1] = f'@seen {relative(path, cwd)} {first}-{last}'
+            label = relative(path, cwd)
+            numbers = (row["line"] for row in group)
+            if result["schema"] == "match.v1":
+                out.append(f"@seen {label} " + ranges(numbers))
+            else:
+                # Source and definition blocks retain one header per excerpt.
+                out.extend(f"@seen {label} {a}-{b}" for a, b in line_runs(numbers))
         else:
             block = context_rows(group, cwd, "signatures")
             if not block:
                 return None
             out.append(block)
-    return "\n".join(out)
+    text = "\n".join(out)
+    return preferred(text, alternative) if alternative else text
 
 
 def render(result, view, reuse=None):
@@ -799,10 +903,12 @@ def render(result, view, reuse=None):
         change_header = text and result["code"] == "differences" and text.startswith("@change ")
         if not text or (not change_header and text.startswith(("@", "{", "["))):
             text = None
-    if text and reuse and not extra and not result["steps"][0].get("numbered"):
+    if (text and reuse and not result["steps"][0].get("numbered")
+            and all(detail.keys() == {"step", "bare_calls"} for detail in extra)):
         candidate = reused(result, *reuse)
         if candidate:
-            text = preferred(text, candidate)
+            # Cross-referencing a short guard or call can cost a follow-up.
+            text = preferred(text, candidate, 48 if result["code"] in ("trace", "sites") else 4)
     if text and extra:
         text = "@details " + brick.encode(extra).decode() + "\n" + text
     if text and result["next"]:

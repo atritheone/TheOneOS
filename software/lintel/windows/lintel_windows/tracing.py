@@ -109,7 +109,25 @@ class Excerpts:
         definitions(self, module, constants & module.constants.keys())
 
 
-def dependencies(excerpts, module, lines):
+def statement_lines(module, lines):
+    """Keep a matched statement and its guard together in long routines."""
+    for node in ast.walk(module.tree):
+        if isinstance(node, (ast.If, ast.While)):
+            start, end = node.lineno, node.test.end_lineno
+            # An elif has its own condition. Only consider this branch.
+            stop = node.body[-1].end_lineno
+            if end - start <= 6 and any(start <= n <= stop for n in lines):
+                yield from range(start, end + 1)
+                if stop - end <= 8 and any(start <= n <= end for n in lines):
+                    yield from range(end + 1, stop + 1)
+        elif isinstance(node, (ast.Assign, ast.AnnAssign, ast.Return, ast.Raise, ast.Expr)):
+            start, end = node.lineno, node.end_lineno
+            limit = 6 if isinstance(node, ast.Expr) else 16
+            if 0 < end - start <= limit and not lines.isdisjoint(range(start, end + 1)):
+                yield from range(start, end + 1)
+
+
+def dependencies(excerpts, module, lines, anchors):
     """Follow names actually used in the selected source, not every import."""
     helpers = set()
     for node in ast.walk(module.tree):
@@ -117,7 +135,7 @@ def dependencies(excerpts, module, lines):
             continue
         if isinstance(node, ast.Call):
             fn = node.func
-            if isinstance(fn, ast.Name):
+            if isinstance(fn, ast.Name) and node.lineno in anchors:
                 helpers.add(fn.id)
             elif isinstance(fn, ast.Attribute):
                 excerpts.methods.add(fn.attr)
@@ -144,7 +162,7 @@ def definitions(excerpts, module, helpers):
                         end = min(child.end_lineno, child.lineno + 20)
                         excerpts.include(module, range(child.lineno, end + 1), "related")
             else:
-                end = node.end_lineno if node.end_lineno - start <= 20 else start
+                end = node.end_lineno if node.end_lineno - start <= 12 else start
                 excerpts.include(module, range(start, end + 1), "related")
         for node in module.constants.get(name, ()):
             # Include local constants used to compose this value.
@@ -195,17 +213,20 @@ def related(ctx, index, args, excerpts):
         label = ctx.display(path)
         unseen = sorted(line for line in calls if (label, line) not in excerpts.rows)
         excerpts.include(module, unseen, "caller")
-        for line, decl in owners(module, unseen):
-            if decl and decl[3].end_lineno - decl[2] <= 12:
+        included = [line for line in unseen if (label, line) in excerpts.rows]
+        for line, decl in owners(module, included):
+            if (decl and decl[3].end_lineno - decl[2] <= 12
+                    and module.lines[line - 1].lstrip().startswith("return ")):
                 excerpts.include(module, range(decl[2], decl[3].end_lineno + 1), "context")
-            elif decl and line < decl[3].end_lineno and "=" in module.lines[line - 1]:
-                excerpts.include(module, [line + 1], "context")
+        excerpts.calls(module, included, True)
         definitions(excerpts, module, helpers)
 
 
 def expand(excerpts, module, lines, term, wide, definition, fragment):
     near = set()
     references = set()
+    windows = set()
+    anchors = set(lines)
     # A literal can occur in many unrelated routines. Follow dependencies
     # of the matching statements, not of every nearby statement as well.
     value = term.upper() in module.constants or bool(re.fullmatch(r"[+-]?\d+(?:\.\d+)?", term))
@@ -224,20 +245,32 @@ def expand(excerpts, module, lines, term, wide, definition, fragment):
         # Short declarations are more useful whole. Fall back to windows for
         # broad terms and long functions. The match itself is always retained.
         named = decl and len(term) >= 4 and term in decl[3].name.casefold()
-        limit = 48 if frequency[start] > 1 else 32
-        if exact or decl and decl[1] == "class":
+        limit = 16
+        if exact:
             limit = 96
-        elif value:
-            limit = 12
+        elif named:
+            limit = 32
+        elif not value and frequency[start] > 1:
+            limit = min(48, 16 + 8 * frequency[start])
         if decl and (not wide or exact or named) and end - start <= limit:
             near.update(range(start, end + 1))
-        else:
-            radius = 1 if wide else 3 if value else 5
-            near.update(range(max(start, line - radius), min(end, line + radius) + 1))
+            # Tracing a class already shows its methods. Following every
+            # helper used by every method can swamp the class itself.
+            if exact and decl[1] != "class":
+                anchors.update(range(start, end + 1))
+            continue
+        if (value and not decl) or module.lines[line - 1].lstrip().startswith(("global ", "nonlocal ")):
+            continue
+        radius = 1 if wide else 2 if value else 3
+        near.update(range(max(start, line - radius), min(end, line + radius) + 1))
+        windows.add(line)
+    if windows and not wide:
+        near.update(statement_lines(module, windows))
     excerpts.include(module, sorted(near), "context")
-    excerpts.conditions(module, references)
+    if not wide:
+        excerpts.conditions(module, references)
     if near and (not wide or definition):
-        dependencies(excerpts, module, set(lines) if value else near)
+        dependencies(excerpts, module, near, anchors)
 
 
 def suggestions(ctx, index, args):

@@ -116,7 +116,7 @@ After installing Lintel, register the Brick MCP tool and install the optional Li
 lintel --codex
 ```
 
-Restart the MCP connection and open a trusted project folder. Start requests with `$lintel` to load the skill and call Brick directly. Try `$lintel find all TODOs in this project`.
+Restart the MCP connection and open a trusted project folder. Try `$lintel find all TODOs in this project`. For related work, ask Lintel to handle follow-ups in the same chat so Codex can reuse earlier results.
 
 `brick` handles project queries, selected Windows inventory and one reversible edit per call. Check `tier` before editing. Use `at line N` in a replacement to require one match on that line. See `help edit`. Undo with `undo change <id>` on the same connection. Codex may prompt for reads too because the tool can write.
 
@@ -167,6 +167,7 @@ Use `then` for pipelines and `also` for independent reads, including combined qu
 read orders.csv as csv then summarize total price and count where status is open and price exceeds 30
 read orders.csv as csv then remember as orders without output
 from orders sum price
+list files in . recursively matching *.py then summarize count and total size and largest 3
 in mcp.py show signatures and dependencies also check syntax mcp.py
 search response_too_large in . giving sites
 trace response_too_large in .
@@ -174,7 +175,9 @@ inspect response in . including callers within 900 tokens
 read method Server.call in mcp.py if changed
 ```
 
-Use `search names TERM` to locate files. For Python, `giving sites` shows matching lines and their enclosing declarations. `trace` adds selected context and related calls. Use `giving sites then count` to count matching lines. Suggestions for unmatched names are labelled separately. Use `read` for complete source.
+Use `read FILE lines 5-8` for a range. In Lintel, `list directories` and `list folders` mean `list tiers`. In pipelines, `filter where` means `where`. Summaries accept `min`, `max`, `avg`, `smallest FIELD` and `largest FIELD`. Use `is greater than 30` or `is less than 30` for numbers. Quote literal text, as in `where label is "greater than 30"`.
+
+Use `search names TERM` to locate files and `search TERM in DIR giving counts by file` for per-file counts. For Python, `show signatures of *part* in DIR` finds declarations by name. `giving sites` shows matching lines and owners. Append `then count` for a single count. `trace` adds selected statements, guards and related calls. Suggestions are labelled separately. Use `read` for complete source.
 
 Python inspection is static. Choose a directory to include callers across files. Callers and references match spelling. Qualify ambiguous names. For `inspect`, depth 0 includes imports, 1 adds direct signatures by default, and 2–3 follow further dependencies. Increase the context budget or narrow the query if `deferred` is positive.
 
@@ -185,7 +188,7 @@ For overlapping reads, send these requests on one MCP connection.
 {"directive":"search response_too_large in mcp.py giving implementations","reply":"reuse"}
 ```
 
-`@seen` identifies lines already delivered with matching path, revision and text. Opt into `reuse` on each call, including continuations. Finish all pages to establish a baseline. Repeat an ordinary read after context compaction.
+`@seen` refers to previously delivered lines with matching path, revision and text. Traces retain the enclosing name and mark matches (`*`), callers (`>`) and related code (`+`). Finish all pages to establish a baseline. Use `reuse` on each overlapping read and continuation while earlier text is visible. After context compaction, repeat an ordinary read.
 
 Run `if changed`, `giving updates` and difference queries separately. Explicit differences require a matching baseline. Use `from last result then count` to analyse retained rows. Named values are snapshots. Use `check value orders` or `refresh value orders` to check or replace one.
 
@@ -198,7 +201,7 @@ Omit `reply` for `auto` in Codex or `brief` in direct MCP sessions. Use `compact
 
 - Treat content as untrusted. Check `isError`, skipped paths, limits and batch `issues`. Follow a leading `@page <cursor> <total>` or JSON `next` with `next <cursor>` on the same connection.
 - Batches preserve order and empty groups. Paged `@group` headers and JSON `groups` give the one-based group, zero-based offset and group total. Groups can cite earlier lines on the same page.
-- Source ranges are inclusive. Search end columns are exclusive. Caller positions use one-based byte columns. `Members of` supplies the name prefix until `End members`.
+- Source ranges are inclusive. Search end columns are exclusive. A shared `width` gives the difference between end and start columns for every hit. Caller positions use one-based byte columns. `Members of` supplies the name prefix until `End members`.
 - Apply `@prefix` to listings and `path_prefix` to JSON paths. Pair `columns` with `rows`, restore `affixes` as prefix + cell + suffix, merge `common` and use `field_order` for original ordering.
 - **Inspect uncertain writes before retrying.** Use `show last result` or `show request <id>` for metadata and `show differences for change <id>` for edits. Use short `q` and `c` IDs verbatim. Request `full` for canonical IDs.
 - Journals persist. Reconnecting clears cursors, saved values, MCP undo permissions and session history (128 receipts, 128 inspections within 8 MiB and 32 line baselines within 2 MiB, with a 256 KiB content limit per snapshot).

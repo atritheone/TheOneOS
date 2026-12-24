@@ -5,6 +5,7 @@ import base64
 import builtins
 import difflib
 from collections import OrderedDict, defaultdict, deque
+from fnmatch import fnmatchcase
 
 import windows_brick as brick
 from windows_brick import Fault, result
@@ -387,16 +388,22 @@ def inspect(ctx, index, name, args):
 
     if name != "read context for":
         rows = []
+        symbol = args.get("symbol")
+        pattern = symbol if symbol and ("*" in symbol or "?" in symbol) else None
         for path in paths:
             module = index.load(ctx, path)
-            scopes = module.select(args["symbol"]) if args.get("symbol") else None
+            scopes = module.select(symbol) if symbol and not pattern else None
             for qualified, kind, start, node in module.defs:
+                # A pattern selects individual declarations. An exact class
+                # name still includes the members inside its original scope.
+                if pattern and not fnmatchcase(qualified if "." in pattern else node.name, pattern):
+                    continue
                 if scopes is not None and not any(s[2] <= start <= s[3].end_lineno for s in scopes):
                     continue
                 if name == "show public definitions in" and any(part.startswith("_") for part in qualified.split(".")):
                     continue
                 rows.append(note(ctx, module, start, signature(qualified, node)))
-        if args.get("symbol") and not rows:
+        if symbol and not pattern and not rows:
             raise Fault("definition_not_found")
         return result(rows, "signatures", schema="context")
 

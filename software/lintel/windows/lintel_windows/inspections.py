@@ -22,6 +22,7 @@ COMPARE = {
 }
 HELP = {
     "combined": ["in FILE show signatures and dependencies", "in PATH show largest 10 files and total size",
+                 "list files in DIR recursively matching *.py then summarize count and total size and largest 3",
                  "inspect NAME in FILE including callers and conditions",
                  "inspect NAME in FILE including calls and error handling",
                  "show calls and return statements of NAME in FILE",
@@ -35,8 +36,8 @@ HELP = {
     "behavior": ["show calls made by NAME in FILE", "show conditions in NAME in FILE",
                  "show return statements of NAME in FILE", "show error handling in NAME in FILE",
                  "show assignments to FIELD in FILE", "show uses of FIELD in NAME in FILE"],
-    "code": ["trace TERM in DIR", "search TERM in DIR giving sites",
-             "inspect NAME in FILE including callers", "show signatures of FILE", "help behavior",
+    "code": ["trace TERM in DIR", "search TERM in DIR giving sites", "search TERM in DIR giving counts by file",
+             "inspect NAME in FILE including callers", "show signatures of *name* in PATH", "help behavior",
              "read definition NAME in FILE giving updates",
              "search TERM in PATH giving implementations", "find callers of NAME in PATH giving definitions"],
     "reuse": ["read definition NAME in FILE if changed", "from last result then count",

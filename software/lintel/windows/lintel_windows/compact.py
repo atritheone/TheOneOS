@@ -301,7 +301,8 @@ def collection(result, parts=None):
             if warning:
                 steps = [dict(failed, status="ok", skipped=[])]
             elif (group["status"] in ("failed", "denied") and not group["rows"]
-                  and group["code"] in ("not_found", "not_a_file", "definition_not_found", "permission_denied")
+                  and group["code"] in ("not_found", "not_a_file", "definition_not_found", "permission_denied",
+                                        "python_source_required")
                   and not failed.keys() - STEP - {"path", "message", "symbol"}):
                 warning = {k: v for k, v in failed.items() if k not in STEP}
                 if "path" in warning:
