@@ -56,7 +56,7 @@ class PagePlan:
         self.enabled = reuse
         self.reuse = None
 
-    def __call__(self, data, start, stop, saved):
+    def __call__(self, data, start, stop, saved, raw_size):
         rows = data["items"]
         schema = data["schema"]
         if self.enabled and saved:
@@ -69,21 +69,30 @@ class PagePlan:
         source = (schema == "line.v1" or schema == "record.v1" and sliced(steps)
                   and steps[0]["directive"] in SOURCE and "numbered" in steps[0])
         budget = 12000 if source or schema in ("collection.v1", "context.v1") else 6000
+        # Avoid projecting and rendering small pages twice. The engine has
+        # already measured the raw rows and enforced its hard page limits.
+        if raw_size <= budget // 2:
+            return stop
 
-        def size(end):
+        def preview(end):
             self.ctx.tick()
             more = end < len(rows)
             page = dict(data, items=rows[start:end], offset=start, total_rows=len(rows),
                         rows=end-start, next="R12345678" if more else None, complete=not more,
                         reason="page_limit" if more else None)
             view = project(page)
-            return len(render(page, view, self.reuse) or brick.encode(view))
+            return render(page, view, self.reuse) or brick.encode(view)
 
         try:
-            used = size(stop)
+            page = preview(stop)
+            used = len(page)
             # Avoid a final continuation when its header, call and envelope
             # would outweigh a small overrun of the soft target.
             if used <= budget or stop == len(rows) and used <= budget + 128:
+                return stop
+            # A verbose but token-light final page can save a round trip.
+            # Keep dense data on the normal byte budget and cap the overrun.
+            if stop == len(rows) and used <= budget * 2 and cost(page.decode()) <= budget // 3:
                 return stop
             lo, hi = start + 1, stop
             # Probe proportionally first, then refine a bounded interval.
@@ -91,7 +100,7 @@ class PagePlan:
             for _ in range(6):
                 if hi <= lo + 1:
                     break
-                if size(probe) <= budget:
+                if len(preview(probe)) <= budget:
                     lo = probe
                 else:
                     hi = probe
@@ -143,7 +152,9 @@ def locations(rows, cwd):
     output = []
     width = rows[0]["end_column"] - rows[0]["column"]
     uniform = len(rows) >= 16 and all(r["end_column"] - r["column"] == width for r in rows)
-    short = [f"Locations line:column width {width}"]
+    column = rows[0]["column"]
+    fixed = uniform and all(r["column"] == column for r in rows)
+    short = [f"Locations lines at column {column} width {width}" if fixed else f"Locations line:column width {width}"]
     for path, group in groupby(rows, key=lambda r: r["path"]):
         label = relative(path, cwd)
         if not safe(label):
@@ -151,7 +162,9 @@ def locations(rows, cwd):
         entries = list(group)
         spans = [f'{r["line"]}:{r["column"]}-{r["end_column"]}' for r in entries]
         if uniform:
-            short.append(label + "\t" + " ".join(f'{r["line"]}:{r["column"]}' for r in entries))
+            short.append(label + "\t" + " ".join(
+                str(r["line"]) if fixed else f'{r["line"]}:{r["column"]}' for r in entries
+            ))
         if len(spans) == 1:
             output.append(f"{label}:{spans[0]}")
         else:
@@ -366,6 +379,42 @@ def context_rows(rows, cwd, code):
     return "\n".join(out)
 
 
+def help_text(rows, code):
+    if code == "examples":
+        return "\n".join(r["example"] for r in rows)
+    if code == "catalogue" and rows:
+        # Generated IDs are predictable. Keep irregular catalogues in JSON.
+        prefix = rows[0]["id"].partition(".")[0]
+        fields = {"id", "name", "effect", "returns", "category", "available", "aliases"}
+        lines = [f"IDs: {prefix}.name_with_underscores", "name\teffect\treturns\tcategory\tavailable\taliases"]
+        for row in rows:
+            if set(row) != fields or row["id"] != prefix + "." + row["name"].replace(" ", "_"):
+                return None
+            values = [row[k] for k in ("name", "effect", "returns", "category")]
+            if not all(map(safe, [prefix, *values, *row["aliases"]])):
+                return None
+            lines.append("\t".join([*values, str(row["available"]), brick.encode(row["aliases"]).decode()]))
+        return "\n".join(lines)
+    if code == "help" and len(rows) == 1 and "usages" in rows[0]:
+        # Show the language surface first. The full provider schema remains
+        # available to clients requesting a machine-readable specification.
+        spec = rows[0]
+        lines = [spec["description"], *spec["usages"]]
+        if spec["clauses"]:
+            lines.append("Options: " + " | ".join(c["form"] for c in spec["clauses"]))
+        for key in ("aliases", "effect", "available", "requires", "input", "accepts", "returns",
+                    "result_fields", "defaults", "exclusive"):
+            if spec.get(key) or key == "available":
+                lines.append(key + " " + brick.encode(spec[key]).decode())
+        lines.extend(spec["examples"])
+        if "quotation" in spec:
+            lines.append(spec["quotation"])
+        if "operands" in spec:
+            lines.append("Use reply=full for argument types, errors, limits and provider metadata.")
+        return "\n".join(lines)
+    return None
+
+
 def body(result, view):
     rows, steps, cwd = result["items"], result["steps"], result["cwd"]
     last = steps[-1]
@@ -404,8 +453,8 @@ def body(result, view):
                                   *(f'{r["line"]}:{r["text"]}' for r in rows)])
             return min((text, numbered), key=cost)
         return text
-    if name == "help" and last["code"] == "examples":
-        return "\n".join(r["example"] for r in rows)
+    if name == "help" and result["schema"] == "schema.v1":
+        return help_text(rows, last["code"])
     if name == "summarize" and len(rows) == 1 and len(rows[0]) > 1:
         return table(rows)
     if (name == "summarize by" and len(steps) == 2 and rows
@@ -660,6 +709,9 @@ def render(result, view, reuse=None):
         if checked:
             return checked.encode()
     for detail in extra:
+        if (result["code"] == "catalogue" and result["schema"] == "schema.v1"
+                and detail.keys() == {"step", "digest"}):
+            continue  # Retain the catalogue digest in the @details header.
         if (detail.keys() - {"step", "exhausted", "demand", "deferred"} or detail.get("exhausted", False) is not False
                 or type(detail.get("demand", 0)) is not int or type(detail.get("deferred", 0)) is not int):
             return None

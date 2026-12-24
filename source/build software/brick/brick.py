@@ -23593,7 +23593,7 @@ def entries(original=(), *, windows=False):
     add("show limits")
 
     family = "files"
-    add("tier", output="path")
+    add("tier", output="path", aliases=("show tier",) if windows else ())
     add("change tier", ("to saved tier " + DIRECTIVE_NAME + " @saved", PATH), output="path", effect="session")
     add("return to previous tier", output="path", effect="session")
     add("remember this tier as", DIRECTIVE_NAME, effect="session")
@@ -23605,7 +23605,8 @@ def entries(original=(), *, windows=False):
     for name in ("list files", "list tiers"):
         add(name, ("", "in " + PATH), SCOPE, "path", examples=(name + ' in src recursively matching "*.py"',))
     for name in ("check file", "check tier", "check path"):
-        add(name, PATH, ("for writing @writing",), "predicate")
+        forms = ("", PATH) if windows and name == "check tier" else PATH
+        add(name, forms, ("for writing @writing",), "predicate")
     add("show details", PATH, ("without counting contents @shallow",), "path")
     add("hash", PATH, (RECURSE, HIDDEN), "digest")
     add(
@@ -24622,6 +24623,17 @@ def compound_words(words):
 
     Keep operands as tokens so quotes cannot introduce operators or links.
     """
+    # Expand each independent read before parsing the batch. Otherwise a
+    # compound search suffix can silently become part of the search term.
+    if any(w.key == "also" for w in words):
+        expanded, start = [], 0
+        for index, word in enumerate(words):
+            if word.key == "also":
+                expanded.extend(compound_words(words[start:index]))
+                expanded.append(word)
+                start = index + 1
+        expanded.extend(compound_words(words[start:]))
+        return expanded
     if not words or any(w.key in LINKS for w in words):
         return words
     keys = [w.key for w in words]
@@ -31785,7 +31797,8 @@ def validate(ctx, steps):
         if ({"conditional", "delta", "updates"} & step.args.keys() or step.name.startswith(
                 ("read changes to definition", "read changes to method", "read changes to class",
                  "show changes to outline", "show changes to dependencies"))) and len(steps) > 1:
-            raise Fault("standalone_read_required", span=step.span)
+            raise Fault("standalone_read_required", "Run each incremental read separately, without also or then.",
+                        span=step.span)
         if step.name == "cancel request" and len(steps) > 1:
             raise Fault("control_frame_required", span=step.span)
         if (step.spec.effect == "remote" or step.spec.family in ctx.language.services) and not available(
@@ -31859,7 +31872,13 @@ def sequence(ctx, steps, *, validated=False):
     if not validated:
         validate(ctx, steps)
     if any(step.link == "also" for step in steps):
-        return together(ctx, steps)
+        # Source inspection and file discovery in the same batch must
+        # observe shared paths through a consistent revision provider.
+        ctx.project_batch = any(step.spec.family == "projects" for step in steps)
+        try:
+            return together(ctx, steps)
+        finally:
+            ctx.project_batch = False
     provider = getattr(ctx, "read_pipeline", None)
     if provider is not None and not getattr(ctx, "row_event", None) and not hasattr(ctx, "workspace"):
         response = provider(steps)
@@ -32653,7 +32672,7 @@ def result_page(ctx, data, rows=200, cursor=None, baseline=None, inspection=None
         size += length
         end += 1
     if planner:
-        chosen = planner(data, start, end, cursor.get("inspection") if cursor else inspection)
+        chosen = planner(data, start, end, cursor.get("inspection") if cursor else inspection, size)
         if start < chosen < end:
             if getattr(ctx, "wire_rows", None) is not None:
                 del ctx.wire_rows[chosen-end:]

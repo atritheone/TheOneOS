@@ -228,7 +228,9 @@ class LintelContext(Context):
 
     def omit_entry(self, root, entry):
         name = entry.name
-        if entry.is_symlink() or (root / entry.name) in (DATA, APP) or os.path.isjunction(root / entry.name):
+        # DirEntry already has the Windows reparse tag. Avoid a separate
+        # filesystem lookup per name. metadata() still checks the live path.
+        if entry.is_symlink() or entry.is_junction() or (root / name) in (DATA, APP):
             return True
         if root == self.drives[1]:
             return name.casefold() in INTERNAL | {".rubbish", "system volume information", "$recycle.bin"}

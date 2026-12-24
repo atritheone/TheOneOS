@@ -219,6 +219,7 @@ class Native:
         if (
             not getattr(ctx, "read_to_value", False)
             or hasattr(ctx, "workspace")
+            or (getattr(ctx, "project_batch", False) and step.spec.family == "files")
             or incoming
             or ctx.versions
             or ctx.demand

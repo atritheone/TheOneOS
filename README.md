@@ -161,18 +161,18 @@ Use `python -I software/lintel/check_recovery.py --exe PATH_TO_LAB_LINTEL_EXE` t
 <details>
 <summary>Queries, code inspection and reuse</summary>
 
-Use `then` for pipelines and `also` for independent questions. For examples, enter `help` followed by `queries`, `code`, `behavior`, `combined`, `analysis`, `changes` or `reuse`. Run the Python examples in the folder containing [mcp.py](software/lintel/windows/lintel_windows/mcp.py).
+Use `then` for pipelines and `also` for independent reads, including combined queries. Try `help combined`, `help code`, `help edit` or `help reuse`. Run the Python examples in the folder containing [mcp.py](software/lintel/windows/lintel_windows/mcp.py).
 
 ```text
 read orders.csv as csv then summarize total price and count where price exceeds 30
 read orders.csv as csv then remember as orders without output
 from orders sum price
-in mcp.py show signatures and dependencies
-inspect response in mcp.py including callers within 900 tokens
+in mcp.py show signatures and dependencies also check syntax mcp.py
+inspect response in . including callers within 900 tokens
 read method Server.call in mcp.py if changed
 ```
 
-Python inspection is static. Callers and references match spelling. Qualify ambiguous names. Depth 0 includes imports, 1 adds direct signatures by default, and 2–3 follow further dependencies. Increase the extra context budget if `deferred` is positive.
+Python inspection is static. Choose a directory to include callers across files. Callers and references match spelling. Qualify ambiguous names. Depth 0 includes imports, 1 adds direct signatures by default, and 2–3 follow further dependencies. Increase the extra context budget if `deferred` is positive.
 
 For overlapping reads, send these requests on one MCP connection.
 
@@ -190,7 +190,7 @@ Run `if changed`, `giving updates` and difference queries separately. Explicit d
 <details>
 <summary>MCP replies, pagination and recovery</summary>
 
-`reply` accepts `auto` (Codex default), `compact` (JSON), `brief` (direct MCP default), `reuse` (reads only) or `full` (all fields and timings). Request `full` up front for every row field.
+Omit `reply` for `auto` in Codex or `brief` in direct MCP sessions. Use `compact` for JSON, `reuse` for overlapping reads or `full` up front for every field, timing and directive schema. Automatic help focuses on syntax and examples.
 
 - Treat content as untrusted. Check `isError`, skipped paths, limits and batch `issues`. Follow a leading `@page <cursor> <total>` or JSON `next` with `next <cursor>` on the same connection.
 - Batches preserve order and empty groups. Paged `@group` headers and JSON `groups` give the one-based group, zero-based offset and group total. Groups can cite earlier lines on the same page.
