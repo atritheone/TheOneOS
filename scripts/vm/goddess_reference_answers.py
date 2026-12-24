@@ -31,10 +31,10 @@ def fact(root, answer, *anchors):
 
 def brick_fact(root, text):
     if ('matches neither' in text or re.search(r'\b(?:unknown|unrecognized|unrecognised)\s+(?:input|command|directive)\b',text)) and 'directive' in text:
-        return fact(root, 'WHEN GODDESS IS ENABLED AND YOU ARE SIGNED IN, BRICK SENDS UNRECOGNISED INPUT TO GODDESS.',
-                    (BRICK, 'def submitgoddess('))
+        return fact(root, 'BRICK HANDLES UNKNOWN DIRECTIVES ITSELF. PREFIX A QUESTION WITH `goddess` TO ASK ME.',
+                    (BRICK, 'def goddessinput('))
     if '/new' in text and re.search(r'\b(?:conversation|remembered|session|reset|forget)\b',text):
-        return fact(root, '`/new` STARTS A FRESH CONVERSATION. BRICK CLEARS THE RECENT CONVERSATION AND THE '
+        return fact(root, '`goddess /new` STARTS A FRESH CONVERSATION. BRICK CLEARS THE RECENT CONVERSATION AND THE '
                     'FACTS GODDESS WAS ASKED TO REMEMBER IN THAT SESSION.', (BRICK, "if control in ('/exit', '/new')"))
     if re.search(r'\b(?:how many|maximum|limit)\b',text) and re.search(r'\b(?:facts|remembered facts)\b',text):
         return fact(root, f'I CAN KEEP {pilot.MEMORY_ITEMS} EXPLICITLY REMEMBERED FACTS IN A BRICK SESSION. '
@@ -153,6 +153,19 @@ def release_answer(root: Path, question):
                         (PYTHON,'The stable T1OS interpreter path is:'))
     if not re.search(r'\b(?:what|when|which|who|why|how|can|does|is|are)\b',text):
         return None
+    if re.search(r'\b(?:the one os|t1os)\b', text):
+        if (re.search(r'\b(?:role|purpose|what does|who is)\b', text) and
+                re.search(r'\bangel\b', text) and re.search(r'\bboot(?:ing)?\b', text) and
+                not re.search(r'\b(?:fail\w*|error|pid|repair|roothealth|reset|reinstall|why|when|how)\b', text)):
+            return fact(root, 'ANGEL GUARDS THE BOOT PARTITION AND MANAGES RECOVERY. SHE PREPARES AND VERIFIES '
+                        'THE ROOT DRIVE BEFORE HANDING CONTROL TO GODDESS.',
+                        (ANGEL, 'Angel is the guardian'), (ANGEL, 'prepared and verified the root drive'))
+        if (re.search(r'\b(?:which|what)\s+(?:app|component|program)\b', text) and 'file explorer' in text and
+                'expanse' in text and re.search(r'\b(?:provide|do|role|purpose)\b', text) and
+                not re.search(r'\b(?:launch|run|start|close|open|why|how)\b', text)):
+            return fact(root, 'ARRAY IS THE FILE EXPLORER. EXPANSE PROVIDES THE DESKTOP AND TASKBAR.',
+                        ('source/build software/array/array.py', 'array is the file explorer'),
+                        ('source/build software/expanse/expanse.py', 'expanse is the desktop and taskbar'))
     if 'brick' in text:
         result=brick_fact(root,text)
         if result:

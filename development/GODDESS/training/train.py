@@ -27,26 +27,44 @@ def load_jsonl(path):
         return [json.loads(line) for line in stream if line.strip()]
 
 
+def language():
+    import sys
+    folder = str(REPO / "scripts" / "brick")
+    if folder not in sys.path:
+        sys.path.insert(0, folder)
+    from catalogue import shipped
+    return shipped()
+
+
 def directive_examples(source=None):
-    """Extract literal directive metadata without importing or running Brick."""
-    tree = ast.parse(source if source is not None else (REPO / DIRECTIVES).read_text(encoding="utf-8-sig"))
-    declarations = next(
-        node.value for node in reversed(tree.body) if isinstance(node, ast.Assign)
-        and any(isinstance(target, ast.Name) and target.id == "DIRECTIVESPECS"
-                for target in node.targets)
-    )
-    for entry in declarations.elts:
-        name, aliases, meaning, usages = map(ast.literal_eval, entry.args[:4])
+    """Use the same guest grammar as the reference generator, including engine-only forms."""
+    current = (REPO / DIRECTIVES).read_text(encoding="utf-8-sig")
+    if source is not None and source.replace("\r\n", "\n") != current:
+        raise ValueError("Brick reference requires the matching checkout or overlay")
+    tree = ast.parse(current)
+    anchors = {}
+    for node in tree.body:
+        if isinstance(node, ast.FunctionDef) and node.name == "entries":
+            fallback = node.lineno
+            for call in ast.walk(node):
+                if isinstance(call, ast.Call) and getattr(call.func, "id", "") in ("add", "change") and call.args:
+                    key = getattr(call.args[0], "value", None)
+                    if isinstance(key, str):
+                        anchors[key] = call.lineno
+    for spec in language().specs.values():
+        card = spec.describe()
+        name, meaning = spec.name, card["description"].rstrip(".")
+        usages, aliases = card["usages"], card["aliases"]
+        line = anchors.get(name, fallback)
         yield {
-            "family": "directive",
+            "family": "directive", "provider": spec.family, "card": card, "id": spec.id,
             "prompt": (
                 f"What does the Brick directive {name} do?\n"
                 f"RELEASE REFERENCE: {meaning}. Aliases: {', '.join(aliases) or 'none'}. "
-                f"Syntax: {' | '.join(usages)}."
+                f"Syntax: {' | '.join(usages)}. Effect: {spec.effect}."
             ),
             "answer": f"THE {name.upper()} DIRECTIVE WILL {meaning.upper()}.",
-            "source": f"{DIRECTIVES}:{entry.lineno}",
-            "directive": name, "aliases": aliases, "handler": entry.args[4].id,
+            "source": f"{DIRECTIVES}:{line}", "directive": name, "aliases": aliases,
             "description": meaning, "usages": usages,
         }
 
@@ -110,11 +128,17 @@ def main():
     seed = load_jsonl(args.train_data)
     evaluations = load_jsonl(args.eval_data)
     directives = list(directive_examples())
-    train_directives = [row for index, row in enumerate(directives) if index % 5 != 0]
-    held_out = [row for index, row in enumerate(directives) if index % 5 == 0]
+    holdout = {"archives", "repositories", "jobs"}
+    train_directives = [row for row in directives if row["provider"] not in holdout]
+    held_out = [row for row in directives if row["provider"] in holdout]
     for row in seed + directives:
         source = row["source"].rsplit(":", 1)[0]
-        if row["answer"] != row["answer"].upper() or not (REPO / source).is_file():
+        answer = row["answer"]
+        if answer.startswith("{"):
+            json.loads(answer)
+        elif "`" not in answer and answer != answer.upper():
+            raise ValueError("Expected uppercase prose")
+        if not (REPO / source).is_file() and not (WORK.parent / source).is_file():
             raise ValueError(f"Invalid training example: {row['prompt']}")
     prompts = [row["prompt"] for row in seed + directives + evaluations]
     if len(prompts) != len(set(prompts)):

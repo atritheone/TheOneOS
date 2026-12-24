@@ -10,7 +10,7 @@ import re
 import sqlite3
 import subprocess
 
-from train import DIRECTIVES, REPO, WORK, directive_examples
+from train import DIRECTIVES, REPO, WORK, directive_examples, language
 
 DATABASE = WORK / "t1os-reference.sqlite"
 TEXT_EXT = {
@@ -141,6 +141,7 @@ def build(database, revision, brick_overlay=None, *, overlays=None):
         brick_bytes = overlays.get(DIRECTIVES) or git("show", f"{revision}:{DIRECTIVES}")
         brick = brick_bytes.decode("utf-8-sig")
         conn.execute("CREATE TABLE manifest (revision TEXT PRIMARY KEY, brick_sha256 TEXT, overlay_sha256 TEXT)")
+        conn.execute("CREATE TABLE brick_cards (id TEXT PRIMARY KEY, digest TEXT, spec TEXT)")
         conn.execute("INSERT INTO manifest VALUES (?, ?, ?)",
                      (revision, hashlib.sha256(brick_bytes).hexdigest(), overlay_sha256(overlays)))
         conn.execute(
@@ -153,18 +154,11 @@ def build(database, revision, brick_overlay=None, *, overlays=None):
             conn.executemany("INSERT INTO excerpts VALUES (?, ?, ?, ?, ?)", rows)
             chunk_count += len(rows)
         directives = list(directive_examples(brick))
-        brick_lines = brick.splitlines()
-        handlers = {node.name: node for node in ast.parse(brick).body if isinstance(node, ast.FunctionDef)}
-        conn.execute("CREATE TABLE directive_handlers (definition_line INTEGER PRIMARY KEY, first_line INTEGER, last_line INTEGER, body TEXT)")
         for row in directives:
             line = int(row["source"].rsplit(":", 1)[1])
             names = [row["directive"], *row["aliases"]]
-            handler = handlers.get(row["handler"])
-            if handler:
-                conn.execute("INSERT INTO directive_handlers VALUES (?, ?, ?, ?)", (
-                    line, handler.lineno, handler.end_lineno,
-                    "\n".join(brick_lines[handler.lineno - 1:handler.end_lineno]),
-                ))
+            conn.execute("INSERT INTO brick_cards VALUES (?, ?, ?)",
+                         (row["id"], language().digest, json.dumps(row["card"])))
             conn.execute("INSERT INTO excerpts VALUES (?, ?, ?, ?, ?)", (
                 DIRECTIVES, line, line, " ".join(names),
                 row["prompt"].split("RELEASE REFERENCE: ", 1)[1],
@@ -200,12 +194,7 @@ def find(database, question, count=3):
             "WHEN path LIKE 'scripts/tests/%' THEN 1.5 ELSE 0 END LIMIT 30",
             (match, *preferred, *(f"%/{word}.md" for word in words)),
         ).fetchall()
-        handler = None
-        if candidates and candidates[0][0] == DIRECTIVES and candidates[0][3]:
-            handler = conn.execute(
-                "SELECT first_line, last_line, body FROM directive_handlers WHERE definition_line = ?",
-                (candidates[0][1],),
-            ).fetchone()
+    # Directive evidence comes from the live grammar.
     hits = []
     per_path = {}
     for path, first, last, name, body in candidates:
@@ -217,15 +206,7 @@ def find(database, question, count=3):
         per_path[path] = per_path.get(path, 0) + 1
         if len(hits) == count:
             break
-    if handler and count > 1:
-        first, last, body = handler
-        target_words = set(words) - set(candidates[0][3].split()) - {"brick", "directive", "command"}
-        focus = " ".join(sorted(target_words)) or question
-        implementation = evidence(
-            focus, {"path": DIRECTIVES, "first": first, "last": last, "text": body, "name": ""}, 850, max_lines=14,
-        )
-        implementation["kind"] = "directive handler"
-        hits = [implementation, hits[0]]
+
     return hits
 
 

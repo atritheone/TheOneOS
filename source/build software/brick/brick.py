@@ -4320,6 +4320,11 @@ def wrappedscrollrows(columns):
             )
         ):
             ranges = [(0, len(line))]
+        elif isinstance(style, dict) and 'tool' in style:
+            ranges, offset = [], 0
+            for part in line.split('\n'):
+                ranges.extend((a + offset, b + offset) for a, b in wrapranges(part, columns))
+                offset += len(part) + 1
         else:
             ranges = wrapranges(line, columns)
 
@@ -5046,7 +5051,10 @@ def handleservermsg(msg):
 
             token = None
 
-            if key in ("LEFT",):
+            if key == "F6":
+                token = "<F6>"
+
+            elif key in ("LEFT",):
                 token = "<SLEFT>" if shift else "<LEFT>"
 
             elif key in ("RIGHT",):
@@ -8510,7 +8518,9 @@ def handleinput(cursor_on):
 
     for ch in chars:
 
-        if ch in (STOPKEY, '<STOP>') and (GODDESSREQUEST is not None or GODDESSAPPROVAL is not None):
+        if toolkey(ch):
+            continue
+        if ch in (STOPKEY, '<STOP>') and (GODDESSREQUEST is not None or GODDESSAPPROVAL is not None or GODDESSTASK):
             cancelgoddess()
             continue
 
@@ -11083,6 +11093,9 @@ def handlepointerbutton(msg):
     if state == 'down':
         cancelsmoothscroll()
 
+    if not consoleactive() and toolpointer(x, y, state == 'down'):
+        return
+
     if state == 'up' and handleplaybackbutton(x, y, False):
 
         MOUSEDOWN = False
@@ -11597,6 +11610,10 @@ def headlesscommand(args=None):
 def bricksessionevent(request, *, kind=None, status, terminal=True, **fields):
     if BRICKSESSION is not None and request.get('client_id') is not None:
         kind = kind or ('proposal' if status == 'brick_action' else 'goddess')
+        tool = request.get('activity')
+        if tool:
+            fields.update(turn_id=tool.turn, call_id=tool.id, call_seq=tool.seq, call_state=tool.state,
+                          duration_ms=tool.duration)
         BRICKSESSION.emit(kind, request['client_id'], status, terminal=terminal, **fields)
 
 
@@ -11669,6 +11686,14 @@ class BrickSession:
         pilot = engine.ctx.host and os.environ.get('T1OS_VM_TEST') == '1'
         if pilot:
             op = frame.get('op')
+            if op == 'tool_events' and set(frame) == {'v', 'id', 'op', 'enabled'} and type(frame['enabled']) is bool:
+                if identity in engine.seen or len(engine.seen) >= self.MAX_REQUESTS:
+                    self.emit('error', identity, 'duplicate_id' if identity in engine.seen else 'session_limit')
+                else:
+                    engine.seen.add(identity)
+                    self.tool_events = frame['enabled']
+                    self.emit('control', identity, 'ok')
+                return True
             text = frame.get('text')
             if ((op == 'submit' and set(frame) == {'v', 'id', 'op', 'text'}
                     and isinstance(text, str) and goddessinput(text.strip())) or
@@ -11745,7 +11770,7 @@ def bricksessioncommand():
     with contextlib.redirect_stdout(sys.stderr):
         capabilities = ['directive', 'cancel']
         if os.environ.get('T1OS_VM_TEST') == '1':
-            capabilities.extend(('goddess', 'interrupt'))
+            capabilities.extend(('goddess', 'interrupt', 'tool_events'))
         session.emit('ready', None, 'ok', capabilities=capabilities, languages=[2])
         try:
             while not stopping.is_set():
@@ -14074,6 +14099,118 @@ GODDESSRUN = None
 GODDESSAPPROVAL = None
 
 
+GODDESSTASK = None
+TOOLPRESS = None
+
+
+def toolrows():
+    return [(i, style['tool']) for i, style in enumerate(STYLES)
+            if isinstance(style, dict) and 'tool' in style and i < len(SCROLL)]
+
+
+def refresh_tool(tool, *, new=False, reveal=False):
+    global DIRTY_SCROLL, SCROLLOFF
+    if HEADLESS:
+        return
+    if new:
+        SCROLL.append(tool.render())
+        STYLES.append({'tool': tool, 'colour': TEXTCOLOUR})
+        DIRTY_SCROLL = True
+        return
+    for index, record in toolrows():
+        if record is not tool:
+            continue
+        before = contentlayout()
+        SCROLL[index] = tool.render()
+        DIRTY_SCROLL = True
+        if SELREGION == 'content':
+            clearselection('content')
+        after = contentlayout()
+        if reveal:
+            pos = next((i for i, row in enumerate(after['visual_rows']) if row[0] == index), None)
+            if pos is not None and (pos < after['start'] or pos >= after['end']):
+                SCROLLOFF = max(0, after['total'] - after['rows'] - pos)
+        elif SCROLLOFF and before['visible_rows'] and index >= before['visible_rows'][0][0]:
+            SCROLLOFF = max(0, SCROLLOFF + after['total'] - before['total'])
+        break
+
+
+def toolkey(ch):
+    if ch not in ('<F6>', '<UP>', '<DOWN>', '<PGUP>', '<PGDN>', '\n', '\r', ' ', '\x1b'):
+        if isinstance(ch, str) and len(ch) == 1:
+            for _, record in toolrows():
+                if record.focus:
+                    record.focus = False
+                    refresh_tool(record)
+        return False
+    tools = [record for _, record in toolrows()]
+    current = next((record for record in tools if record.focus), None)
+    if not current and (ch != '<F6>' or not tools):
+        return False
+    if not current:
+        current = tools[-1]
+        current.focus = True
+    elif ch in ('\x1b', '<F6>'):
+        current.focus = False
+    elif ch in ('<UP>', '<DOWN>'):
+        current.focus = False
+        refresh_tool(current)
+        current = tools[(tools.index(current) + (1 if ch == '<DOWN>' else -1)) % len(tools)]
+        current.focus = True
+    elif ch in ('<PGUP>', '<PGDN>'):
+        current.expanded = True
+        current.page = max(0, min(max(0, len(current.details)-1)//12*12,
+                                  current.page + (12 if ch == '<PGDN>' else -12)))
+    else:
+        current.expanded = not current.expanded
+    refresh_tool(current, reveal=True)
+    return True
+
+
+def toolpointer(x, y, down):
+    global TOOLPRESS
+    lay = contentlayout()
+    row = int((y - lay['y0']) // LINEHEIGHT)
+    hit = None
+    if 0 <= row < len(lay['visible_rows']) and lay['x0'] <= x < lay['x0'] + SPACEW * 4:
+        index, start, _ = lay['visible_rows'][row]
+        style = STYLES[index] if index < len(STYLES) else None
+        if not start and isinstance(style, dict):
+            hit = style.get('tool')
+    if down:
+        TOOLPRESS = hit
+        return hit is not None
+    pressed, TOOLPRESS = TOOLPRESS, None
+    if pressed is not None and pressed is hit:
+        for _, record in toolrows():
+            if record.focus and record is not hit:
+                record.focus = False
+                refresh_tool(record)
+        hit.expanded = not hit.expanded
+        hit.focus = False
+        refresh_tool(hit, reveal=True)
+    return pressed is not None
+
+
+def toolstate(pending, state, note='', details=(), title=None):
+    tool = pending.get('activity')
+    new = tool is None
+    if new:
+        tool = pending['activity'] = goddesspilot.ToolActivity(pending['turn_id'], title or 'Brick')
+    if tool.update(state, note, details):
+        refresh_tool(tool, new=new)
+        if BRICKSESSION and getattr(BRICKSESSION, 'tool_events', False) and pending.get('client_id'):
+            bricksessionevent(pending, kind='tool_progress', status=state, terminal=False, note=tool.note)
+
+
+def forgettools():
+    global DIRTY_SCROLL
+    for i, _ in toolrows():
+        SCROLL[i] = '[previous tool call]'
+        STYLES[i] = None
+        DIRTY_SCROLL = True
+
+
 def goddesstier():
     try:
         current = os.getcwd()
@@ -14112,6 +14249,9 @@ def goddessinput(text):
 
 def submitbrickline(lines, echo_line, *, before_directive=None):
     raw = '\n'.join(lines).strip()
+    if GODDESSTASK and raw != '/cancel':
+        guiprint('A BRICK TOOL IS RUNNING. USE /CANCEL TO STOP.')
+        return 'goddess', []
     if submitgoddess(raw, echo_line=echo_line):
         return 'goddess', []
     if before_directive is not None:
@@ -14133,12 +14273,14 @@ def submitgoddess(line, *, echo_line):
         guiprint(f'{PROMPT} {echo_line}', colour=TEXTCOLOUR)
         if line == '/cancel':
             cancelgoddess()
-            guiprint('I CANCELLED THE REQUEST.')
+            guiprint('STOP REQUESTED.' if GODDESSTASK else 'I CANCELLED THE REQUEST.')
         elif GODDESSAPPROVAL is None:
             guiprint("I DON'T HAVE A DIRECTIVE AWAITING APPROVAL.")
         else:
             GODDESSAPPROVAL['approved'] = True
         return True
+    if GODDESSAPPROVAL:
+        toolstate(GODDESSAPPROVAL['pending'], 'Superseded')
     GODDESSAPPROVAL = None
     question = fields[1] if len(fields) > 1 else '/help'
     control = question.strip()
@@ -14146,7 +14288,7 @@ def submitgoddess(line, *, echo_line):
         return True
     # Continuation lines were echoed when Shift+Enter accepted them.
     if echo_line:
-        guiprint(f'{PROMPT} {echo_line}', colour=TEXTCOLOUR)
+        guiprint(f'{PROMPT} {goddesspilot.safe_line(echo_line)}', colour=TEXTCOLOUR)
     session = goddesssession()
     if session is None:
         guiprint('SIGN IN TO THE TEST SESSION SO I CAN HELP YOU.')
@@ -14157,12 +14299,14 @@ def submitgoddess(line, *, echo_line):
         GODDESSSESSION = session
     if control in ('/exit', '/new'):
         cancelgoddess()
+        forgettools()
         GODDESSHISTORY = []
         GODDESSMEMORY = []
         return True
     if control == '/help':
-        guiprint('TYPE A BRICK DIRECTIVE OR ASK ME A QUESTION. USE /NEW TO RESET OUR CONVERSATION. '
-                 'USE /THINK FOR HARDER QUESTIONS OR /READ "PATH" QUESTION TO ASK ABOUT A SHORT TEXT FILE. '
+        guiprint('ASK WITH goddess <question>. USE goddess /new TO RESET. '
+                 'USE goddess /think OR goddess /read "PATH" QUESTION. '
+                 'CLICK [+] OR PRESS F6, THEN ENTER FOR TOOL DETAILS. ESC RETURNS TO THE PROMPT. '
                  'WHEN I PROPOSE A DIRECTIVE, USE /APPROVE TO RUN IT OR /CANCEL TO DECLINE.')
         return True
     question = control
@@ -14199,10 +14343,16 @@ def goddessrun():
     return run
 
 
-def startgoddess(question, session, *, snapshot=None, document=None, thinking=False, tool_result=None, tool_run=None):
+def startgoddess(question, session, *, snapshot=None, document=None, thinking=False, tool_result=None, tool_run=None,
+                 activity=None):
     global GODDESSREQUEST
     pending = {'cancel': threading.Event(), 'session': session, 'snapshot': snapshot, 'result': deque(),
                'question': question, 'started': time.monotonic(), 'cwd': os.getcwd(), 'tool_result': tool_result}
+    pending['turn_id'] = activity.turn if activity else uuid.uuid4().hex
+    pending['activity'] = activity
+    catalogue_digest = brickengine().ctx.language.digest
+    if document:
+        toolstate(pending, 'Running', title='Read document ' + document[1])
     if document is None and snapshot is None and tool_result is None:
         pending['memory_note'] = goddesspilot.memory_note(question)
     memory = goddesspilot.relevant_memory(question, GODDESSMEMORY) if document is None else []
@@ -14221,7 +14371,8 @@ def startgoddess(question, session, *, snapshot=None, document=None, thinking=Fa
                        'question': question, 'snapshot': snapshot, 'brick_sha256': digest,
                        'history': goddesspilot.history_for(question, history) if run == previous_run else [],
                        'thinking': thinking,
-                       'brick_tools': tool_result is None, 'memory': memory}
+                       'brick_tools': tool_result is None, 'memory': memory, 'language_digest': catalogue_digest,
+                       'turn_id': pending['turn_id'], 'call_id': activity.id if activity else None}
             pending['run'] = run
             pending['id'] = request['id']
             if tool_result is not None:
@@ -14229,6 +14380,7 @@ def startgoddess(question, session, *, snapshot=None, document=None, thinking=Fa
             if document:
                 try:
                     request['document'] = goddesspilot.read_document(*document)
+                    pending['document_read'] = True
                 except (OSError, ValueError):
                     pending['result'].append({'status': 'unavailable',
                                               'answer': "I COULDN'T READ THAT FILE AS A SHORT UTF-8 DOCUMENT."})
@@ -14257,6 +14409,15 @@ def setgoddessindicator(text):
 
 def cancelgoddess():
     global GODDESSREQUEST, GODDESSAPPROVAL
+    if GODDESSTASK:
+        GODDESSTASK['stop'].set()
+        brickengine().ctx.cancel.set()
+        toolstate(GODDESSTASK['pending'], 'Stopping')
+        return
+    if GODDESSAPPROVAL:
+        toolstate(GODDESSAPPROVAL['pending'], 'Declined')
+    if GODDESSREQUEST and GODDESSREQUEST.get('activity'):
+        toolstate(GODDESSREQUEST, 'Cancelled')
     GODDESSAPPROVAL = None
     if GODDESSREQUEST is not None:
         GODDESSREQUEST['cancel'].set()
@@ -14270,6 +14431,8 @@ def goddessreceipt(request, **fields):
     identity = request.get('id')
     if identity is None:
         return
+    if tool := request.get('activity'):
+        fields.update(turn_id=tool.turn, call_id=tool.id, call_state=tool.state, call_seq=tool.seq)
     path = os.path.join(goddesspilot.SHARE, f'receipt-{identity}.json')
     try:
         goddesspilot.publish(path, dict(fields, version=goddesspilot.VERSION, request_id=identity),
@@ -14292,25 +14455,75 @@ def goddessproposal(call):
         name, args = goddesspilot.directive_call(call)
         engine = brickengine()
         engine.ctx.cwd = Path(os.getcwd())
-        proposal = propose(engine, name, args)
-        if proposal.plan:
-            count = len(proposal.plan.changes)
-            guiprint('> 1 proposed change' if count == 1 else f'> {count} proposed changes')
-            for row in list(proposal.plan.describe())[:8]:
-                guiprint(f"> {row['action']} {row['path']}")
-        return proposal
+        spec = engine.ctx.language.by_name.get(name)
+        if not spec or not pilot_eligible(spec) or not available(engine.ctx, spec):
+            raise ValueError('Unavailable action')
+        if goddesspilot.PRIVATE.search(json.dumps(call)):
+            raise ValueError('Private action')
+        if 'sentence' in call:
+            return propose_sentence(engine, name, call['sentence'])
+        if name in ('copy', 'move', 'rename') and len(args) < 2:
+            raise ValueError('Missing destination')
+        return propose(engine, name, args)
     except (Fault, OSError) as error:
         raise ValueError('Unavailable Brick action') from error
 
 
-def approvebrickproposal(proposal, capture):
-    engine = brickengine()
+def execute_tool(approval):
     try:
-        reply = proposal.approve(engine)
+        if approval.get('stop') and approval['stop'].is_set():
+            raise Fault('cancelled', status='cancelled')
+        if not goddessactionscope(approval['pending']):
+            raise Fault('stale_approval', status='denied')
+        def progress(row):
+            approval['rows'] += 1
+            if len(approval['sample']) < 4:
+                approval['sample'].append(goddesspilot.safe_line(encode(row).decode())[:240])
+            if HEADLESS and BRICKSESSION and getattr(BRICKSESSION, 'tool_events', False):
+                if approval['rows'] in (1, 10, 100, 1000, 10000):
+                    pending = approval['pending']
+                    pending['activity'].seq += 1
+                    bricksessionevent(pending, kind='tool_progress', status='Running', terminal=False,
+                                      provisional=True, rows=approval['rows'], sample=list(approval['sample']))
+        approval.update(rows=0, sample=deque(maxlen=4))
+        return approval['proposal'].approve(brickengine(), progress=progress)
     except (Fault, OSError) as error:
         denial = failure(error)
-        guiprint('> ' + denial.code.replace('_', ' '), colour=ERRORCOLOUR)
-        return {'ok': False, 'code': denial.code}
+        return {'status': denial.status, 'code': denial.code, 'items': [], 'steps': [], 'complete': True}
+    except Exception:
+        return {'status': 'failed', 'code': 'outcome_unknown', 'items': [], 'steps': [], 'complete': False}
+
+
+def executegoddessaction(approval):
+    global GODDESSTASK
+    pending = approval['pending']
+    if time.monotonic() >= approval['expires'] or not goddessactionscope(pending):
+        guiprint('THAT APPROVAL EXPIRED OR BRICK CHANGED CONTEXT. PLEASE ASK ME AGAIN.')
+        if pending.get('activity'):
+            toolstate(pending, 'Stale')
+        bricksessionevent(pending, status='stale_approval')
+        return
+    toolstate(pending, 'Running', 'Approved')
+    if HEADLESS or approval['call']['directive'] in LEGACY_READ:
+        finish_tool(approval, execute_tool(approval))
+        return
+    # Only pure engine providers use this lane. Legacy handlers mutate host globals.
+    approval.update(stop=threading.Event(), replies=deque(), refreshed=time.monotonic())
+    def execute():
+        approval['replies'].append(execute_tool(approval))
+    GODDESSTASK = approval
+    approval['thread'] = threading.Thread(target=execute, daemon=True)
+    approval['thread'].start()
+
+
+def finish_tool(approval, reply):
+    pending = approval['pending']
+    if pending['session'] != goddesssession():
+        forgettools()
+        bricksessionevent(pending, status='session_changed')
+        return
+    capture = goddesspilot.ToolCapture()
+    status, code = reply['status'], reply['code']
     warnings = []
     skipped = reply.get('skipped_count', 0)
     if skipped:
@@ -14322,45 +14535,76 @@ def approvebrickproposal(proposal, capture):
             warnings.append(step['directive'] + ' skipped')
     if warnings:
         capture.write('Incomplete: ' + ', '.join(warnings) + '\n')
-        guiprint('> Incomplete: ' + ', '.join(warnings))
-    render(sys.modules[__name__], reply)
+    details = [s['directive'] + '  ' + s['status'] + '  ' + s['code'] +
+               ('  change ' + s['change'] if s.get('change') else '') for s in reply['steps']]
     for row in reply['items']:
-        capture.write(encode(row).decode() + '\n')
-    capture.truncated |= not reply['complete']
-    return {'ok': reply['status'] == 'ok', 'code': reply['code']}
-
-
-def executegoddessaction(approval):
-    pending = approval['pending']
-    if time.monotonic() >= approval['expires'] or not goddessactionscope(pending):
-        guiprint('THAT APPROVAL EXPIRED OR BRICK CHANGED CONTEXT. PLEASE ASK ME AGAIN.')
-        bricksessionevent(pending, status='stale_approval')
-        return
-
-    capture = goddesspilot.ToolCapture()
-    outcome = approvebrickproposal(approval['proposal'], capture)
-    output = goddesspilot.plain_text(capture.getvalue()).strip()
-    result = {'call': approval['call'], 'ok': bool(outcome['ok']),
-              'code': str(outcome['code'])[:80], 'output': output}
+        line = goddesspilot.safe_line(encode(row).decode())
+        capture.write(line + '\n')
+        if len(details) < 201:
+            if isinstance(row, dict) and 'action' in row and 'path' in row:
+                if row.get('matches') is not None:
+                    details.append(f"{row['matches']} matches  {row['path']}")
+            elif isinstance(row, dict) and 'text' in row:
+                details.append(f"{row.get('line', '')}  {row['text']}")
+            else:
+                details.append(line)
+        if len(line) >= 1000:
+            capture.truncated = True
+    if reply.get('next'):
+        details.insert(0, 'More rows available. Use next ' + reply['next'])
+    capture.truncated |= not reply['complete'] or bool(reply.get('next'))
+    result = {'call': approval['call'], 'ok': status == 'ok',
+              'code': str(code)[:80], 'output': capture.getvalue().strip()}
     if capture.truncated:
         result['truncated'] = True
-    summarizing = RUNNING and pending['session'] == goddesssession()
+    state = {'ok': 'Succeeded', 'partial': 'Partial', 'denied': 'Denied',
+             'cancelled': 'Cancelled'}.get(status, 'Failed')
+    if code == 'outcome_unknown':
+        state = 'Outcome unknown'
+    note = ', '.join(warnings or [str(code)]) + (' · more output' if capture.truncated else '')
+    toolstate(pending, state, note, details)
+    summarizing = RUNNING and pending['session'] == goddesssession() and code != 'outcome_unknown'
     bricksessionevent(pending, kind='tool_result', status='ok' if result['ok'] else 'failed',
                       tool_result=result, terminal=not summarizing)
     if summarizing:
-        startgoddess(pending['question'], pending['session'], tool_result=result, tool_run=pending['run'])
+        startgoddess(pending['question'], pending['session'], tool_result=result, tool_run=pending['run'],
+                     activity=pending['activity'])
+
+
+def polltool():
+    global GODDESSTASK
+    task = GODDESSTASK
+    if task['replies']:
+        GODDESSTASK = None
+        finish_tool(task, task['replies'].popleft())
+    elif task['pending']['session'] != goddesssession() or task['stop'].is_set():
+        brickengine().ctx.cancel.set()
+    elif time.monotonic() - task['refreshed'] > .25:
+        task['refreshed'] = time.monotonic()
+        activity = task['pending']['activity']
+        if task.get('rows'):
+            activity.note = f"{task['rows']} provisional rows"
+            activity.provisional = tuple(task['sample'])
+        refresh_tool(activity)
 
 
 def pollgoddess():
     global GODDESSREQUEST, GODDESSHISTORY, GODDESSMEMORY, GODDESSRUN, GODDESSSESSION, GODDESSAPPROVAL
+    if GODDESSTASK:
+        polltool()
+        return
     pending = GODDESSREQUEST
-    if (pending is not None or GODDESSHISTORY or GODDESSAPPROVAL) and GODDESSSESSION != goddesssession():
+    if GODDESSSESSION is not None and GODDESSSESSION != goddesssession():
+        forgettools()
         cancelgoddess()
         if pending is not None:
             bricksessionevent(pending, status='session_changed')
         GODDESSHISTORY, GODDESSRUN, GODDESSSESSION = [], None, None
         GODDESSMEMORY = []
         return
+    if GODDESSAPPROVAL and not GODDESSAPPROVAL.get('approved') and time.monotonic() >= GODDESSAPPROVAL['expires']:
+        toolstate(GODDESSAPPROVAL['pending'], 'Expired')
+        GODDESSAPPROVAL = None
     if GODDESSAPPROVAL and GODDESSAPPROVAL.get('approved'):
         approval, GODDESSAPPROVAL = GODDESSAPPROVAL, None
         executegoddessaction(approval)
@@ -14371,12 +14615,22 @@ def pollgoddess():
         cancelgoddess()
         bricksessionevent(pending, status='session_changed')
         return
+    if pending.pop('document_read', False):
+        toolstate(pending, 'Succeeded')
     if not pending['result']:
         setgoddessindicator(goddesspilot.thinking_text(time.monotonic() - pending['started']))
         return
     reply = pending['result'].popleft()
     GODDESSREQUEST = None
     setgoddessindicator('')
+    if pending.get('activity') and pending['activity'].state == 'Running':
+        toolstate(pending, 'Succeeded' if pending.pop('document_read', False) else 'Failed')
+    backend = (reply.get('metrics') or {}).get('backend')
+    if not pending.get('tool_result') and backend in ('calculator', 'directive_catalogue', 'release_facts', 'brick_snapshot') and reply.get('status') == 'ok':
+        pending['activity'] = None
+        toolstate(pending, 'Running', title='Calculator' if backend == 'calculator' else 'Brick lookup')
+        pending['activity'].started = None
+        toolstate(pending, 'Succeeded', details=[reply.get('answer', '')])
     if reply.get('status') == 'brick_action':
         try:
             if pending.get('tool_result') is not None or not goddessactionscope(pending):
@@ -14385,6 +14639,7 @@ def pollgoddess():
             proposal = goddessproposal(action)
             command = proposal.command
         except ValueError:
+            toolstate(pending, 'Rejected', 'Invalid or unavailable proposal')
             reply = {'status': 'invalid_action', 'answer': "I COULDN'T PREPARE THAT BRICK DIRECTIVE."}
         else:
             GODDESSAPPROVAL = {'call': action, 'command': command, 'pending': pending, 'proposal': proposal,
@@ -14392,9 +14647,16 @@ def pollgoddess():
             append_notice = ' THIS WILL APPEND TO THE FILE IF IT ALREADY EXISTS.' if action['directive'] == 'write in' else ''
             message = (f'I CAN RUN `{command}`.{append_notice} TYPE /APPROVE TO RUN IT AND LET ME READ ITS OUTPUT, '
                        'OR /CANCEL TO DECLINE.')
-            guiprint(message)
+            preview = [f"{row['action']} {row['path']}" for row in proposal.plan.describe()] if proposal.plan else []
+            scope = ('1 change  ' if len(preview) == 1 else f'{len(preview)} changes  ') if preview else ''
+            title = command
+            if action['directive'] == 'write in':
+                title = 'Append text to ' + str(preview[0] if preview else 'file')
+            toolstate(pending, 'Awaiting approval', scope + '/approve  /cancel' + append_notice,
+                      ['Tier  ' + goddesslocation(pending['cwd']), 'Command  ' + command, *preview], title=title)
             goddessreceipt(pending, status='brick_action', answer=message.upper(), display_answer=message,
                             action=action, metrics=reply.get('metrics'))
+            pending.pop('client_id', None)
             return
     answer = reply.get('answer')
     if not isinstance(answer, str):
@@ -22703,6 +22965,9 @@ def main(startupfile=None, initialdirective=None):
             cancelgoddess()
             goddess_thread.join(timeout=0.25)
 
+        if GODDESSTASK:
+            cancelgoddess()
+            GODDESSTASK['thread'].join()
         if BRICKENGINE is not None:
             BRICKENGINE.shutdown()
 
@@ -33502,7 +33767,7 @@ class Proposal:
     plan: object = None
     used: bool = False
 
-    def approve(self, engine):
+    def approve(self, engine, *, progress=None):
         ctx = engine.ctx
         if self.used or self.owner != (ctx.session, ctx.principal, ctx.cwd, ctx.language.digest):
             raise Fault("stale_approval", status="denied")
@@ -33512,16 +33777,86 @@ class Proposal:
         if self.plan:
             ctx.plans[self.plan.id] = self.plan
         try:
+            if progress and not self.plan:
+                steps = ctx.language.call(self.call)
+                if all(s.spec.effect == "read" and s.link in ("start", "then") and
+                       s.spec.family in ("files", "projects", "records") and
+                       not s.args.keys() & {"conditional", "delta", "updates"} for s in steps):
+                    frame = dict(id=ident("Q"), v=2, op="call", call=self.call, stream_rows=True)
+                    return engine.request(frame, on_log=progress)
             return engine.run(op="call", call=self.call)
         finally:
             if self.plan:
                 ctx.plans.pop(self.plan.id, None)
 
 
+PILOT_FILES = frozenset({
+    "tier", "open tier", "open tiers", "expose tier", "expose tiers", "list files", "list tiers",
+    "check file", "check tier", "check path", "show details", "hash", "compare", "read", "search",
+    "search files", "search tiers", "search names",
+})
+PILOT_WRITES = frozenset({"create", "create tier", "copy", "move", "rename", "write in", "replace"})
+PILOT_PROJECTS = frozenset({"show outline of", "show dependencies of", "read definition", "read class",
+                            "read method", "find callers of", "find definition", "find references to", "check syntax"})
+
+
+def pilot_eligible(spec):
+    if spec.name in LEGACY_READ:
+        return True
+    if spec.effect == "write":
+        return spec.name in PILOT_WRITES and any("@preview" in c for c in spec.clauses)
+    return spec.effect == "read" and (
+        spec.name in PILOT_FILES | PILOT_PROJECTS or spec.family == "records" and bool(spec.accepts)
+    )
+
+
+def pilot_steps(language, sentence):
+    """Parse literal user syntax once and authorize the entire chain, including links."""
+    steps = language.parse(sentence)
+    if not 1 <= len(steps) <= 4:
+        raise Fault("approval_unavailable")
+    for i, step in enumerate(steps):
+        if not pilot_eligible(step.spec) or step.link not in ("start", "then", "also"):
+            raise Fault("approval_unavailable")
+        if len(steps) > 1 and (step.spec.effect != "read" or step.name in LEGACY_READ):
+            raise Fault("approval_unavailable")
+        if step.spec.family == "records" and (not i or step.link != "then"):
+            raise Fault("approval_unavailable")
+        if step.args.keys() & {"preview", "each", "conditional", "delta", "updates", "editor"}:
+            raise Fault("approval_unavailable")
+        if step.name in ("copy", "move", "rename") and not step.args.get("destination"):
+            raise Fault("invalid_arguments")
+    language.call({"steps": [step.typed() for step in steps]})
+    return steps
+
+
+def propose_sentence(engine, name, sentence):
+    ctx = engine.ctx
+    ctx.verify()
+    steps = pilot_steps(ctx.language, sentence)
+    if name != steps[0].name or any(not available(ctx, s.spec) for s in steps):
+        raise Fault("approval_unavailable")
+    call = {"steps": [step.typed() for step in steps]}
+    if steps[0].spec.effect == "write":
+        return reviewed(engine, steps[0].spec, call["steps"][0], sentence)
+    paths = {}
+    for step in steps:
+        for key in ("path", "left", "right", "source"):
+            if key in step.args and step.spec.family in ("files", "projects"):
+                path = ctx.resolve(step.args[key])
+                paths[path] = stamp(path)
+    return Proposal(sentence, call, (ctx.session, ctx.principal, ctx.cwd, ctx.language.digest), paths)
+
+
 def propose(engine, name, args):
     ctx = engine.ctx
     ctx.verify()
     spec, call, command = vector(ctx.language, name, args)
+    return reviewed(engine, spec, call, command)
+
+
+def reviewed(engine, spec, call, command):
+    ctx = engine.ctx
     owner = ctx.session, ctx.principal, ctx.cwd, ctx.language.digest
     if spec.effect == "write":
         preview = {"id": spec.id, "args": {**call["args"], "preview": True}}

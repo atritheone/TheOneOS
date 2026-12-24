@@ -203,6 +203,11 @@ class Guide:
     def from_question(cls, question):
         match = HEADINGS.search(question)
         if match is None:
+            if (re.search(r'\bguide\b', question, re.I) and
+                    re.search(r'\b(?:use|with|in) (?:three|3) sections\b', question, re.I)):
+                marker = ENDING.search(question)
+                return cls(('GETTING STARTED', 'PUTTING THE PLAN INTO PRACTICE', 'FOLLOWING UP'),
+                           marker[1].strip(' *"') if marker else None)
             return None
         text = match[1]
         separators = r',\s*(?:and\s+)?' if ',' in text else r'\s+and\s+'
@@ -272,6 +277,12 @@ class Guide:
                 f'Write only the body of {title}, about {per_section} words. Develop at least three paragraphs '
                 'covering different practical details. Include the requested examples, specific to this section.'
             )
+            if self.headings == ('GETTING STARTED', 'PUTTING THE PLAN INTO PRACTICE', 'FOLLOWING UP'):
+                topic = re.split(r'(?<=[.!?])\s+', turns[-1]['content'])[0]
+                messages = [{'role': 'system', 'content': 'Write clear practical prose in plain text.'},
+                            {'role': 'user', 'content': f'Assignment: {topic}\nWrite only the section about {title.lower()}. '
+                             f'Write three paragraphs of about {per_section // 3} words each with concrete examples. '
+                             'No title, headings or closing notes.'}]
             reply = generate(messages, per_section * 2 + 180)
             outputs.append(reply)
             lines = without_intro(reply['content'].strip()).splitlines()

@@ -156,6 +156,80 @@ def plain_text(value):
     return ''.join(char for char in value if char == '\n' or unicodedata.category(char) not in ('Cc', 'Cf'))
 
 
+PRIVATE = re.compile(r'\b(?:password|credential|secret|token|api[_ -]?key|authorization|bearer|set environment)\b', re.I)
+
+
+def safe_line(value):
+    clean = plain_text(str(value)).replace('\n', ' ')
+    return '[private]' if PRIVATE.search(clean) else clean[:1000]
+
+
+class ToolActivity:
+    """A bounded, display-only record. Approval and execution stay in Brick."""
+    transitions = {
+        '': {'Awaiting approval', 'Running', 'Rejected'},
+        'Awaiting approval': {'Running', 'Declined', 'Expired', 'Stale', 'Superseded'},
+        'Running': {'Succeeded', 'Failed', 'Partial', 'Denied', 'Cancelled', 'Outcome unknown', 'Stopping'},
+        'Stopping': {'Cancelled', 'Succeeded', 'Failed', 'Partial', 'Denied', 'Outcome unknown'},
+    }
+
+    def __init__(self, turn, title, details=()):
+        self.turn = turn
+        self.id = uuid.uuid4().hex
+        self.title = safe_line(title)
+        self.state = ''
+        self.seq = 0
+        self.started = None
+        self.duration = None
+        self.expanded = self.focus = False
+        self.details = []
+        self.size = 0
+        self.note = ''
+        self.page = 0
+        self.provisional = ()
+        self.extend(details)
+
+    def extend(self, lines):
+        for line in lines:
+            item = safe_line(line)
+            if self.size + len(item) > 16384 or len(self.details) >= 200:
+                if not self.details or self.details[-1] != '[more output omitted]':
+                    self.details.append('[more output omitted]')
+                break
+            self.details.append(item)
+            self.size += len(item)
+
+    def update(self, state, note='', details=()):
+        if state not in self.transitions.get(self.state, ()):
+            return False
+        self.seq += 1
+        self.state = state
+        self.provisional = ()
+        self.note = safe_line(note)
+        if state == 'Running':
+            self.started = time.monotonic()
+        elif self.started is not None and state != 'Stopping':
+            self.duration = round((time.monotonic() - self.started) * 1000)
+        self.extend(details)
+        return True
+
+    def render(self):
+        marker = ('-' if self.expanded else '+')
+        header = ('>' if self.focus else ' ') + '[' + marker + '] ' + self.title[:92] + '  ' + self.state
+        if self.started is not None:
+            ms = self.duration if self.duration is not None else round((time.monotonic() - self.started) * 1000)
+            header += f'  {ms} ms'
+        if self.note:
+            header += '  ' + self.note[:150]
+        lines = [header]
+        if self.expanded:
+            lines.extend('    ' + line for line in self.details[self.page:self.page + 12])
+            lines.extend('    ... ' + line for line in self.provisional)
+            if len(self.details) > 12:
+                lines.append(f'    {self.page + 1}-{min(self.page + 12, len(self.details))} of {len(self.details)}   PgUp/PgDn')
+        return '\n'.join(lines)
+
+
 class ToolCapture:
     """Retain the opening lines and final status of bounded Brick output."""
 
@@ -183,7 +257,8 @@ class ToolCapture:
 
 
 def directive_call(value):
-    if not isinstance(value, dict) or set(value) != {'directive', 'arguments'}:
+    if not isinstance(value, dict) or set(value) not in (
+            {'directive', 'arguments'}, {'directive', 'arguments', 'sentence'}):
         raise ValueError('Expected one Brick directive and its arguments')
     name, args = value['directive'], value['arguments']
     if (not isinstance(name, str) or not re.fullmatch(r'[a-z]+(?: [a-z]+)*', name) or len(name) > 80 or
@@ -191,6 +266,10 @@ def directive_call(value):
                 not isinstance(arg, str) or arg and (not arg.isprintable() or arg != plain_text(arg)) for arg in args) or
             sum(map(len, args)) > QUESTION_LIMIT):
         raise ValueError('Invalid Brick directive or arguments')
+    if 'sentence' in value:
+        sentence = value['sentence']
+        if args or not isinstance(sentence, str) or not 0 < len(sentence) <= QUESTION_LIMIT or not sentence.isprintable():
+            raise ValueError('Invalid Brick sentence')
     return name, args
 
 
