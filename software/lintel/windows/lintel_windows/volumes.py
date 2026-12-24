@@ -333,7 +333,8 @@ class LintelContext(Context):
             or steps[0].name not in channel.features["pipeline"]
             or steps[0].link != "start"
             or steps[0].args.get("each")
-            or steps[0].args.keys() & {"implementations", "signatures", "sites", "trace", "delta", "updates"}
+            or steps[0].args.keys() & {"implementations", "signatures", "sites", "trace", "delta", "updates",
+                                        "complete_lines"}
             or any(step.spec.effect != "read" or "reference" in step.args for step in steps)
             or any(step.link != "then" or step.name not in channel.features["reducers"] for step in steps[1:])
         ):

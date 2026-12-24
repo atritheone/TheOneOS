@@ -892,6 +892,11 @@ def render(result, view, reuse=None):
         if checked:
             return checked.encode()
     for detail in extra:
+        if (detail.keys() == {"step", "scope", "excluded_count", "totals_complete"}
+                and detail["scope"] == "text_files" and detail["totals_complete"]):
+            continue
+        if detail.keys() == {"step", "snapshot"} and isinstance(detail["snapshot"], dict):
+            continue
         if result["code"] == "trace" and detail.keys() == {"step", "bare_calls"}:
             continue
         if (result["code"] == "catalogue" and result["schema"] == "schema.v1"

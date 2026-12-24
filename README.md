@@ -129,7 +129,9 @@ Restart the MCP connection and open a trusted project folder. Try `$lintel find 
 
 The build downloads hash-locked wheels from PyPI. For offline builds, pass `--offline --cache PATH` with a populated cache. The unsigned installer runs offline. Verify its SHA-256 against a trusted source. The `.exe` wrapper requires `python.exe` on PATH. Set `LINTEL_PYTHON` to select an absolute interpreter path.
 
-Close sessions and rerun setup to update or repair. Run `python -I software/lintel/LintelSetup.pyz --uninstall` to remove Lintel and retain user data.
+To update from this checkout, disconnect the MCP and close Lintel sessions. Run [the updater](scripts/update%20lintel.ps1) in PowerShell with `& ".\scripts\update lintel.ps1"`. It builds the current working tree, verifies a disposable install and refreshes Lintel, the MCP and skill. Use `-CheckOnly` for verification or `-Offline` with cached packages. Reconnect afterwards. The log is at `%TEMP%\Lintel-update.log`.
+
+Rerun setup to repair Lintel. Run `python -I software/lintel/LintelSetup.pyz --uninstall` to remove it and retain user data.
 
 **Migrating from WSL** requires an empty native store. Resolve interrupted transactions, close sessions and run `wsl --export Lintel Lintel.tar`. Protect the uncompressed archive. Replace `DIGEST` below with the hash from `Get-FileHash Lintel.tar`.
 
@@ -207,7 +209,9 @@ Run `if changed`, `giving updates` and difference queries separately. Explicit d
 Omit `reply` for `auto` in Codex or `brief` in direct MCP sessions. Use `compact` for JSON, `reuse` for overlapping reads or `full` up front for every field, timing and directive schema. Automatic help focuses on syntax and examples.
 
 - Treat content as untrusted. Check `isError`, skipped paths, limits and batch `issues`. Follow a leading `@page <cursor> <total>` or JSON `next` with `next <cursor>` on the same connection.
-- For searches, `pages_complete` mirrors `complete` for pagination. Check `inputs_complete`, `limited`, `skipped_count` and dependent steps before relying on a total. Use `search "NAME" in "project folder" matching case matching "*.py"` to restrict a search to Python files.
+- `pages_complete` tracks delivery. Check `inputs_complete`, `limited` and skipped steps before using a total. Partial searches identify `usable_matches` from verified files. A skipped per-file summary can still show up to 16 `usable_counts`. These exclude failed files and never feed later steps.
+- `search "brick-session" in scripts/tests text files only giving counts by file` aggregates UTF-8 files without NUL bytes. Check `excluded_count` and `totals_complete`. Full receipts list exclusions. Use `matching "*.py"` to narrow by name.
+- After `stale_revision` or `stale_cursor`, restart the read with a smaller range. For growing logs, use `read events.jsonl last 100 complete lines as jsonl` or `search "error" in app.log last 100 complete lines`. The snapshot scans up to 16 MiB from the end and ignores any unfinished line. Pages stay fixed across appends. Line numbers start at 1 within the snapshot. `first_byte` locates it in the file.
 - Batches preserve order and empty groups. Paged `@group` headers and JSON `groups` give the one-based group, zero-based offset and group total. Groups can cite earlier lines on the same page.
 - Source ranges are inclusive. Search end columns are exclusive. A shared `width` gives the difference between end and start columns for every hit. Caller positions use one-based byte columns. `Members of` supplies the name prefix until `End members`.
 - Apply `@prefix` to listings and `path_prefix` to JSON paths. Pair `columns` with `rows`, restore `affixes` as prefix + cell + suffix, merge `common` and use `field_order` for original ordering.

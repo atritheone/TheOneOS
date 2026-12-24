@@ -14516,6 +14516,30 @@ def executegoddessaction(approval):
     approval['thread'].start()
 
 
+def query_notes(reply):
+    """Carry the same coverage and recovery information into both human views."""
+    if reply.get('code') == 'stale_cursor' and reply.get('message'):
+        yield reply['message']
+    if reply.get('hint'):
+        yield reply['hint']
+    for step in reply.get('steps', ()):
+        if step.get('code') == 'stale_revision' and step.get('hint'):
+            yield step['hint']
+            continue
+        if step.get('directive') not in ('read', 'search'):
+            continue
+        if 'snapshot' in step:
+            window = step['snapshot']
+            yield (f"Snapshot from byte {window['first_byte']}, {window['lines']} complete lines, "
+                   f"{window['pending_bytes']} unfinished bytes omitted. Line numbers start at 1 in the snapshot.")
+        if step.get('scope') == 'text_files':
+            yield f"Text files only, {step['excluded_count']} excluded."
+        if 'usable_matches' in step:
+            yield f"{step['usable_matches']} usable matches. The overall total is incomplete."
+        if step.get('hint'):
+            yield step['hint']
+
+
 def finish_tool(approval, reply):
     pending = approval['pending']
     if pending['session'] != goddesssession():
@@ -14535,8 +14559,12 @@ def finish_tool(approval, reply):
             warnings.append(step['directive'] + ' skipped')
     if warnings:
         capture.write('Incomplete: ' + ', '.join(warnings) + '\n')
+    notes = list(query_notes(reply))
+    for message in notes:
+        capture.write(message + '\n')
     details = [s['directive'] + '  ' + s['status'] + '  ' + s['code'] +
                ('  change ' + s['change'] if s.get('change') else '') for s in reply['steps']]
+    details.extend(notes)
     for row in reply['items']:
         line = goddesspilot.safe_line(encode(row).decode())
         capture.write(line + '\n')
@@ -14562,6 +14590,8 @@ def finish_tool(approval, reply):
     if code == 'outcome_unknown':
         state = 'Outcome unknown'
     note = ', '.join(warnings or [str(code)]) + (' · more output' if capture.truncated else '')
+    if notes:
+        note += ' · ' + notes[0]
     toolstate(pending, state, note, details)
     summarizing = RUNNING and pending['session'] == goddesssession() and code != 'outcome_unknown'
     bricksessionevent(pending, kind='tool_result', status='ok' if result['ok'] else 'failed',
@@ -23897,8 +23927,12 @@ def entries(original=(), *, windows=False):
     add(
         "read",
         ("first {first:int} from {path:path}", "last {last:int} from {path:path}",
+         "last {complete_lines:int} complete lines from {path:path}",
+         "last {complete_lines:int} complete line from {path:path}",
          *(("lines {from:int} to {to:int} in " + PATH,) if windows else ()), PATH),
         (
+            "last {complete_lines:int} complete lines",
+            "last {complete_lines:int} complete line",
             "from byte {byte:int} to {end:int}",
             "from the end up to {kilobytes:int} kilobytes",
             "from {from:int} to {to:int}",
@@ -23917,6 +23951,7 @@ def entries(original=(), *, windows=False):
         examples=(
             "read app.log from 2 to 3 with numbers",
             "read last 2 from app.log",
+            "read events.jsonl last 100 complete lines as jsonl",
             "read app.log from byte 1 to 12",
             "read costs.csv as a table",
             "read invoices.jsonl as rows",
@@ -23957,6 +23992,9 @@ def entries(original=(), *, windows=False):
             MATCH,
             EXCEPT,
             HIDDEN,
+            "text files only @text_only",
+            "last {complete_lines:int} complete lines",
+            "last {complete_lines:int} complete line",
             "with {context:int} lines around",
             "with {context:int} line around",
             "giving files @files",
@@ -23966,10 +24004,13 @@ def entries(original=(), *, windows=False):
                "giving sites @sites", "giving context @trace",
                "if changed @conditional", "giving changes @delta", "giving updates @updates") if windows else ()),
             LIMIT,
+            "up to {limit:int} match",
         ),
         "match",
         examples=(
             'search "timeout" in logs with 2 lines around',
+            'search "timeout" in logs text files only',
+            'search "timeout" in app.log last 100 complete lines',
             'search "5[0-9][0-9]$" in app.log as a pattern',
         ),
     )
@@ -24740,6 +24781,17 @@ def bind(spec, args):
             raise Fault("conflicting_clauses")
     if spec.name == "read" and args.get("conditional") and args.keys() - {"path", "conditional"}:
         raise Fault("conflicting_clauses")
+    if spec.name == "search" and args.get("text_only") and "path" not in args:
+        raise Fault("invalid_arguments", "Specify in PATH before text files only.")
+    if "complete_lines" in args:
+        if (spec.name not in ("read", "search") or "path" not in args
+                or args.keys() & {"from", "first", "last", "byte", "kilobytes", "table", "each", "streaming",
+                                  "matching", "except", "hidden", "text_only", "enclosing", "trace", "sites",
+                                  "implementations", "signatures", "delta", "updates", "conditional"}
+                or args.get("format", "jsonl").casefold() not in ("jsonl", "records")):
+            raise Fault("conflicting_clauses", "Select complete lines from one text or JSONL file.")
+        if args["complete_lines"] > LIMITS["rows"]:
+            raise Fault("limit_exceeded", limit="rows")
     if spec.name == "search" and SEARCH_PROJECTIONS & args.keys():
         if "path" not in args and ("sites" in args or "trace" in args):
             raise Fault("conflicting_clauses", "Specify the search scope with in PATH before giving.")
@@ -24816,7 +24868,7 @@ def parse_args(spec, rest):
             and [w.key for w in rest[1:4]] == ["matching", "case", "in"]):
         # A single quoted term and single path token are unambiguous.
         # Keep their original offsets and let the normal clause checks run.
-        if len(rest) == 5 or rest[5].key in ("matching", "giving", "with", "as", "up", "if"):
+        if len(rest) == 5 or rest[5].key in ("matching", "giving", "with", "as", "up", "if", "text", "last"):
             rest = [rest[0], rest[3], rest[4], *rest[1:3], *rest[5:]]
         else:
             raise Fault("invalid_arguments", 'Put matching case after the path. Try search "TERM" in "PATH" matching case.',
@@ -25725,9 +25777,23 @@ class Context:
             self.metrics["rechecks"] = self.metrics.get("rechecks", 0) + len(versions)
         for path, key in versions.items():
             try:
-                current = statkey(self.metadata(path))
+                info = self.metadata(path)
+                current = statkey(info)
             except FileNotFoundError:
                 current = None
+            if key and key[0] == "snapshot" and current:
+                _, original, start, checksum = key
+                if current == original:
+                    continue
+                if (stat.S_ISREG(info.st_mode) and current[:2] == original[:2] and current[2] > original[2]):
+                    # Reopen only the original byte window. Later appends never
+                    # extend a delivered snapshot or turn a partial line into a row.
+                    with self.open_version(path, current, observed=True, growing=True, code=code) as source:
+                        source.seek(start)
+                        raw = source.read(original[2] - start)
+                        self.tick(len(raw))
+                        if len(raw) == original[2] - start and digest(raw) == checksum:
+                            continue
             if current != key:
                 raise Fault(code, path=self.display(path))
 
@@ -25739,15 +25805,19 @@ class Context:
         if not stat.S_ISREG(info.st_mode):
             raise Fault("not_a_file", path=self.display(path))
         key = self.record(path, statkey(info))
+        return self.open_version(path, key, observed=observed is not None)
+
+    def open_version(self, path, key, *, observed=False, growing=False, code="stale_revision"):
         if self.metrics is not None:
             self.metrics["content_opens"] = self.metrics.get("content_opens", 0) + 1
-        if observed is not None and hasattr(self, "open_observed"):
+        if observed and hasattr(self, "open_observed"):
             fd = self.open_observed(path)
         else:
             fd = os.open(path, os.O_RDONLY | getattr(os, "O_BINARY", 0) | getattr(os, "O_NOFOLLOW", 0))
-        if statkey(os.fstat(fd)) != key:
+        current = statkey(os.fstat(fd))
+        if current != key and not (growing and current[:2] == key[:2] and current[2] > key[2]):
             os.close(fd)
-            raise Fault("stale_revision", path=self.display(path))
+            raise Fault(code, path=self.display(path))
         return os.fdopen(fd, "rb")
 
     def read(self, path, maximum=LIMITS["file"], *, observed=None):
@@ -27932,6 +28002,48 @@ def text_lines(ctx, path, start=1, end=None, tail=None):
         pool.put(ctx, path, bytes(capture))
 
 
+def completed_tail(ctx, path, count):
+    """Freeze at most one file budget, ending at the last LF seen at open."""
+    info = ctx.metadata(path)
+    if not stat.S_ISREG(info.st_mode):
+        raise Fault("not_a_file", path=ctx.display(path))
+    key = statkey(info)
+    size = pos = key[2]
+    blocks, breaks = [], 0
+    with ctx.open_version(path, key, observed=True, growing=True) as source:
+        while pos and breaks <= count:
+            length = min(pos, BLOCK_SIZE, LIMITS["file"] - (size - pos))
+            if not length:
+                raise Fault("limit_exceeded", "Request fewer complete lines or a smaller byte range.",
+                            limit="snapshot_bytes")
+            pos -= length
+            source.seek(pos)
+            block = source.read(length)
+            ctx.tick(len(block))
+            if len(block) != length:
+                raise Fault("stale_revision", path=ctx.display(path))
+            blocks.append(block)
+            breaks += block.count(b"\n")
+    raw = b"".join(reversed(blocks))
+    end = raw.rfind(b"\n") + 1
+    start = 0
+    for _ in range(breaks - count):
+        start = raw.index(b"\n", start) + 1
+    boundary = max(0, start - 1)
+    ctx.record(path, ("snapshot", key, pos + boundary, digest(raw[boundary:])))
+    window = raw[start:end]
+    if b"\0" in window:
+        raise Fault("binary_file", "Use read as bytes.", path=ctx.display(path))
+    return window, key, dict(first_byte=pos + start + 1, bytes=len(window), lines=min(count, breaks),
+                             pending_bytes=len(raw) - end, line_numbers="snapshot")
+
+
+def snapshot_lines(raw, snapshot):
+    for n, line in enumerate(io.BytesIO(raw), 1):
+        encoding = "utf-8-sig" if n == 1 and snapshot["first_byte"] == 1 else "utf-8"
+        yield n, line[:-1].removesuffix(b"\r").decode(encoding)
+
+
 def read_file(ctx, a, incoming):
 
     fmt = a.get("format", "table" if a.get("table") else "").casefold()
@@ -27950,6 +28062,15 @@ def read_file(ctx, a, incoming):
 
         return result(each(), "read", schema="bytes" if byte_window else fmt or "line")
     path = ctx.resolve(a["path"])
+    if "complete_lines" in a:
+        if fmt not in ("", "jsonl", "records"):
+            raise Fault("invalid_format", "Use plain text or as jsonl with complete lines.")
+        raw, version, window = completed_tail(ctx, path, a["complete_lines"])
+        pairs = snapshot_lines(raw, window)
+        rows = (parse_rows((text for _, text in pairs), fmt, path) if fmt else
+                ({"line": n, "text": text, "name": path.name} for n, text in pairs))
+        return result(rows, "read", schema=fmt or "line", snapshot=window, path=ctx.display(path),
+                      encoding="utf8", numbered=bool(a.get("numbers")), revision=revision(version))
     version = ctx.record(path)
     if not version:
         raise Fault("not_found", path=ctx.display(path))
@@ -28085,7 +28206,7 @@ def literal_matches(ctx, path, expressions, context, source, counters, observed=
 
 def search_files(ctx, a):
     pool = getattr(ctx, "source_pool", None)
-    if pool and pool.batch and not ctx.count_matches:
+    if pool and pool.batch and not ctx.count_matches and "complete_lines" not in a:
         return pool.scan(ctx, "search", a, lambda: scan_files(ctx, a))
     return scan_files(ctx, a)
 
@@ -28114,19 +28235,42 @@ def scan_files(ctx, a):
     context = a.get("context", 0)
     count_only = getattr(ctx, "count_matches", False)
     out = result(code="searched", schema="match", scanned=0, lines=0, matches=0, skipped=[])
+    if a.get("text_only"):
+        out.data.update(scope="text_files", excluded_count=0, excluded=[])
+    if "complete_lines" in a:
+        raw, version, window = completed_tail(ctx, root, a["complete_lines"])
+        out.data["snapshot"] = window
+
+    def reject(path, error, prior):
+        if error.code not in ("invalid_encoding", "binary_file") or (path == root and not a.get("text_only")):
+            raise error
+        entry = {"path": ctx.display(path), "reason": error.code}
+        if a.get("text_only"):
+            if out.data["matches"] != prior:
+                raise Fault("stale_revision", path=entry["path"])
+            out.data["excluded"].append(entry)
+            out.data["excluded_count"] += 1
+        else:
+            # A streaming scan can find a hit before seeing invalid bytes.
+            # Such hits do not belong to the verified subset.
+            if out.data["matches"] != prior:
+                entry["unverified_matches"] = out.data["matches"] - prior
+            out.data["skipped"].append(entry)
+            out.status = "partial"
 
     def matches():
         paths = walk(ctx, root, a, recursive=True, kind="file") if root.is_dir() else ((root, "file", 0, None),)
         for path, _, _, info in paths:
             out.data["scanned"] += 1
-            key = ctx.record(path, statkey(info) if info is not None else None)
+            prior = out.data["matches"]
+            key = version if "complete_lines" in a else ctx.record(path, statkey(info) if info is not None else None)
             if not key:
                 raise Fault("not_found", path=ctx.display(path))
             # The display path is expensive on deep Windows tiers. A literal
             # search can scan many files without producing a single match.
             source = None
             if (
-                key[2] <= LIMITS["file"]
+                "complete_lines" not in a and key[2] <= LIMITS["file"]
                 and not a.get("pattern")
                 and all("\n" not in s and "\r" not in s for s in terms)
             ):
@@ -28137,16 +28281,18 @@ def scan_files(ctx, a):
                             out.data["limited"] = True
                             return
                 except Fault as error:
-                    if error.code not in ("invalid_encoding", "binary_file") or path == root:
-                        raise
-                    out.data["skipped"].append({"path": ctx.display(path), "reason": error.code})
-                    out.status = "partial"
+                    reject(path, error, prior)
                 continue
             label = ctx.display(path)
             source = dict(path=label, file=label, name=path.name, revision=revision(key))
             before = deque(maxlen=context)
-            lines = text_lines(ctx, path)
+            lines = snapshot_lines(raw, window) if "complete_lines" in a else text_lines(ctx, path)
             try:
+                if a.get("text_only"):
+                    # Validate streaming files before yielding to a reducer.
+                    # The literal fast path above already decodes the whole file.
+                    for _ in text_lines(ctx, path):
+                        pass
                 ahead = deque(islice(lines, context + 1))
                 while ahead:
                     n, text = ahead.popleft()
@@ -28172,10 +28318,7 @@ def scan_files(ctx, a):
                     before.append(text)
                     ahead.extend(islice(lines, 1))
             except Fault as error:
-                if error.code not in ("invalid_encoding", "binary_file") or path == root:
-                    raise
-                out.data["skipped"].append({"path": source["path"], "reason": error.code})
-                out.status = "partial"
+                reject(path, error, prior)
             finally:
                 lines.close()
 
@@ -29127,6 +29270,29 @@ def grouped(ctx, a, incoming):
     groups = {}
     budget = 0
 
+    def count_source():
+        try:
+            yield from incoming
+        except UpstreamError:
+            # Keep bounded evidence from fully searched files on the source
+            # receipt. Never feed an incomplete table to another consumer.
+            if incoming.answer.status == "partial" and incoming.done:
+                data = incoming.answer.data
+                skipped = {entry["path"] for entry in data["skipped"]}
+                counts = []
+                omitted = 0
+                for path, count, _ in groups.values():
+                    if path in skipped:
+                        continue
+                    if len(counts) < 16:
+                        counts.append({"path": path, "count": count})
+                    else:
+                        omitted += 1
+                data["usable_counts"] = counts
+                if omitted:
+                    data["omitted_counts"] = omitted
+            raise
+
     def ensure(k):
         nonlocal budget
         key = group_key(k)
@@ -29141,10 +29307,12 @@ def grouped(ctx, a, incoming):
         ensure(None)
     for v in a.get("groups", ()):
         ensure(v)
+    source = (count_source() if a == {"group": "path", "metrics": ["count"]}
+              and isinstance(incoming, Stream) and incoming.receipt["directive"] == "search" else incoming)
     with localcontext() as decimal:
         decimal.prec = 2048
         decimal.traps[Inexact] = True
-        for i, row in enumerate(incoming, 1):
+        for i, row in enumerate(source, 1):
             ctx.tick()
             try:
                 if "operator" in a and not satisfies(row, a):
@@ -29380,6 +29548,11 @@ class Stream:
             self.done = True
             if self.answer.status != "ok":
                 self.broken = True
+                if self.answer.status == "partial" and self.receipt["directive"] == "search":
+                    try:
+                        self.ctx.recheck(self.ctx.versions)
+                    except (OSError, Fault) as error:
+                        self.answer = failure(error)
                 raise UpstreamError() from None
             raise
         except UpstreamError:
@@ -32269,6 +32442,8 @@ def validate_pattern(step):
 
 
 def validate(ctx, steps):
+    if any("complete_lines" in s.args for s in steps) and any(s.spec.effect != "read" for s in steps):
+        raise Fault("standalone_read_required", "Use a completed-line snapshot only with read-only queries.")
     for step in steps:
         if getattr(ctx, "adapter", None) and not ctx.adapter.supports(step.spec, ctx):
             raise Fault("provider_unavailable", ctx.adapter.reason(step.spec), span=step.span)
@@ -32434,8 +32609,17 @@ def together(ctx, steps):
         )
         items.extend(rows)
         for path, key in observed.items():
-            if versions.setdefault(path, key) != key:
+            previous = versions.setdefault(path, key)
+            if previous == key:
+                continue
+            # Multiple tails of one revision overlap. Verify the widest one,
+            # or keep the stricter live revision when the batch also reads it.
+            prior_tail = previous and previous[0] == "snapshot"
+            new_tail = key and key[0] == "snapshot"
+            if (previous[1] if prior_tail else previous) != (key[1] if new_tail else key):
                 raise Fault("stale_revision", path=ctx.display(path))
+            if prior_tail and (not new_tail or key[2] < previous[2]):
+                versions[path] = key
     ctx.versions = versions
     ctx.recheck(versions)
     return {
@@ -33219,8 +33403,14 @@ def resume(ctx, key, rows):
     if not saved:
         raise Fault("unknown_cursor")
     if ctx.cwd != saved["cwd"]:
-        raise Fault("stale_cursor")
-    ctx.recheck(saved["versions"], "stale_cursor")
+        raise Fault("stale_cursor", "Return to the original tier or start a new query.")
+    try:
+        ctx.recheck(saved["versions"], "stale_cursor")
+    except Fault as error:
+        if error.code != "stale_cursor":
+            raise
+        raise Fault("stale_cursor", "Source changed. Restart the query without mixing old and new pages. "
+                    "For growing logs try read FILE last 100 complete lines.", **error.fields) from None
     del ctx.cursors[key]
     return result_page(ctx, saved["data"], rows, saved)
 
@@ -33426,10 +33616,35 @@ class Engine:
         response = dict({"items": [], "steps": [], "complete": True, "next": None}, **response)
         searches = [s for s in response["steps"] if s.get("directive") == "search"]
         if searches:
+            for step in searches:
+                if step.get("scope") == "text_files":
+                    step["totals_complete"] = (step["status"] == "ok" and not step.get("limited")
+                                               and step.get("exhausted") is not False)
+                if step.get("skipped"):
+                    unverified = sum(r.get("unverified_matches", 0) for r in step["skipped"])
+                    step.update(usable_matches=step["matches"] - unverified, totals_complete=False,
+                                hint='Add "text files only" before giving or then to aggregate UTF-8 text files.')
             skipped = sum(len(s.get("skipped", ())) for s in searches)
             limited = any(s.get("limited") or s.get("exhausted") is False for s in searches)
             response.update(pages_complete=response["complete"], skipped_count=skipped, limited=limited,
                             inputs_complete=not (limited or skipped) and all(s["status"] == "ok" for s in searches))
+        source = None
+        for step in response["steps"]:
+            if step.get("directive") in ("read", "search"):
+                source = step
+            elif not step.get("id", "").startswith("records."):
+                source = None
+            if source and step["code"] == "stale_revision":
+                # A streamed read may discover the change during the final
+                # reduction, after its source has produced the last row.
+                if source["directive"] == "search":
+                    response["inputs_complete"] = False
+                    source["totals_complete"] = False
+                step["hint"] = ("Retry a smaller range. For growing logs try read FILE last 100 complete lines "
+                                "or search TERM in FILE last 100 complete lines.")
+        if response["code"] == "stale_revision" and not response["steps"]:
+            response["hint"] = ("Inspect any pending changes before retrying. For reads try a smaller range "
+                                "or read FILE last 100 complete lines.")
         if self.recovery or response.get("code") == "recovery_required":
             if response.get("code") in ("recovered", "recovery_required"):
                 self.inspect_journal()
@@ -34140,6 +34355,9 @@ def render(host, reply, *, context=None, columns=110):
     """GUI rendering never participates in deciding success."""
     if reply.get("pending_changes"):
         host.guiprint("> interrupted changes · list changes or recover changes", colour=host.ERRORCOLOUR)
+    for message in query_notes(reply):
+        if message != reply.get("message"):
+            host.guiprint("> " + message)
     if (
         context is not None
         and reply["status"] == "ok"

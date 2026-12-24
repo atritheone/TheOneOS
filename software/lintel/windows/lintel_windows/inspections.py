@@ -170,7 +170,8 @@ class Inspections:
         self.last = None
         first = steps[0]
         original = COMPARE.get(first.name, first.name)
-        if not complete(response) or any(s.get("deferred") for s in response["steps"]):
+        if (not complete(response) or any(s.get("deferred") for s in response["steps"])
+                or any("complete_lines" in step.args for step in steps)):
             return None
         if "groups" in response:
             # A batch is addressable as a receipt, not a single typed stream.

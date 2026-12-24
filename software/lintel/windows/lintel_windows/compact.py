@@ -98,6 +98,9 @@ def data(result, last):
     # row identity intact. Never infer a provider just from user JSON keys.
     steps = result["steps"]
     is_slice = sliced(steps)
+    if (name == "summarize by" and len(steps) == 2 and steps[0]["directive"] == "search"
+            and all(set(row) == {"path", "count"} for row in rows)):
+        return records([dict(row, path=relative(row["path"], cwd)) for row in rows])
     if ((name == "read" and result["schema"] == "line.v1")
             or is_slice and steps[0]["directive"] == "read" and "numbered" in steps[0]):
         first, file = rows[0]["line"], rows[0]["name"]
@@ -121,6 +124,8 @@ def details(step):
     if step["directive"] == "search":
         for key in ("lines", "matches", "scanned"):
             fields.pop(key, None)
+        if fields.get("scope") == "text_files":
+            fields.pop("excluded", None)  # Full receipt retains the paths and reasons.
         if fields.get("skipped") == []:
             del fields["skipped"]
     if step["directive"] in ("check file", "check path", "check tier"):
@@ -165,6 +170,10 @@ def missing_field(steps):
 
 def project(result, undo=None):
     steps = result["steps"]
+    if (not steps and result.get("code") in ("stale_cursor", "stale_revision")
+            and result["status"] == "failed" and not result["items"] and not result.get("pending_changes")):
+        return dict(status="failed", error=result["code"], id=result["id"],
+                    **{key: result[key] for key in ("message", "hint", "path") if key in result})
     if "groups" in result:
         grouped = collection(result)
         return grouped if grouped is not None else result
@@ -179,8 +188,8 @@ def project(result, undo=None):
         if result["status"] == "partial":
             return partial(result) or result
         if (len(steps) > 1 and not result["items"] and not result["next"]
-                and steps[0]["code"] in ("not_found", "not_a_tier", "not_a_file", "permission_denied")
-                and not steps[0].keys() - STEP - {"message", "path", "exhausted"}
+                and steps[0]["code"] in ("not_found", "not_a_tier", "not_a_file", "permission_denied", "stale_revision")
+                and not steps[0].keys() - STEP - {"message", "path", "exhausted", "hint"}
                 and all(s["code"] == "dependency_failed" and not s.keys() - STEP for s in steps[1:])):
             return dict(status=result["status"], error=result["code"], id=result["id"],
                         step=1, **details(steps[0]), skipped_steps=dependencies(steps[1:]))
@@ -195,14 +204,14 @@ def project(result, undo=None):
         # Only collapse a terminal failure following uneventful read steps.
         if (result["items"] or result["next"] or result["status"] not in ("failed", "denied")
                 or last["status"] != result["status"] or last["code"] != result["code"]
-                or last.keys() - STEP - {"message", "path", "field", "available", "column"}
+                or last.keys() - STEP - {"message", "path", "field", "available", "column", "hint"}
                 or any(s["status"] != "ok" or s["directive"] in LOCATION
                        or details(s).keys() - {"exhausted"} for s in steps[:-1])):
             return result
         error = {"status": result["status"], "error": result["code"], "id": result["id"]}
         if len(steps) > 1:
             error["step"] = last["step"]
-        for key in ("message", "path", "field", "available", "column"):
+        for key in ("message", "path", "field", "available", "column", "hint"):
             if key in last and (key != "message" or last[key] != result["code"].replace("_", " ")):
                 error[key] = last[key]
         return error
@@ -240,19 +249,23 @@ def dependencies(steps):
 
 def search_warning(step, cwd):
     if (step["directive"] != "search" or step["status"] != "partial" or step["code"] != "searched"
-            or step.keys() - STEP - {"scanned", "lines", "matches", "skipped", "exhausted", "limited"}
+            or step.keys() - STEP - {"scanned", "lines", "matches", "skipped", "exhausted", "limited",
+                                    "usable_matches", "totals_complete", "usable_counts", "omitted_counts", "hint"}
             or not step.get("skipped")):
         return None
     skipped = step["skipped"]
-    warning = dict(inputs_complete=False, skipped_count=len(skipped), scanned=step["scanned"],
+    warning = dict(inputs_complete=False, totals_complete=False, skipped_count=len(skipped), scanned=step["scanned"],
                    lines=step["lines"], matches=step["matches"],
                    skipped=[dict(r, path=relative(r["path"], cwd)) for r in skipped[:8]])
+    for key in ("usable_matches", "omitted_counts", "hint"):
+        if key in step:
+            warning[key] = step[key]
+    if "usable_counts" in step:
+        warning["usable_counts"] = [dict(r, path=relative(r["path"], cwd)) for r in step["usable_counts"]]
     if len(skipped) > 8:
         warning["omitted"] = len(skipped) - 8
     if step.get("limited") or step.get("exhausted") is False:
         warning["limited"] = True
-    if any(r.get("reason") == "binary_file" for r in skipped):
-        warning["hint"] = 'Restrict source searches with matching "*.py" or another text file glob.'
     return warning
 
 
@@ -274,9 +287,11 @@ def partial(result):
             return None
     elif (step["directive"] == "search" and step["code"] in ("searched", "trace", "sites", "selections")
           and step.get("limited") is True and step.get("skipped") == []
-          and not step.keys() - STEP - {"scanned", "lines", "matches", "skipped", "limited"}):
-        warning = dict(limited=True, inputs_complete=False, scanned=step["scanned"],
+          and not step.keys() - STEP - {"scanned", "lines", "matches", "skipped", "limited", "snapshot",
+                                      "scope", "excluded_count", "excluded", "totals_complete"}):
+        warning = dict(limited=True, inputs_complete=False, totals_complete=False, scanned=step["scanned"],
                        lines=step["lines"], matches=step["matches"])
+        warning.update(details(step))
     else:
         return None
     rows = result["items"]
@@ -337,11 +352,13 @@ def collection(result, parts=None):
             failed = steps[0]
             warning = search_warning(failed, result["cwd"])
             if warning:
-                steps = [dict(failed, status="ok", skipped=[])]
+                # Coverage and verified counts already appear in issues.
+                # Project only the rows here, without repeating absolute paths.
+                steps = [dict({k: v for k, v in failed.items() if k in STEP}, status="ok")]
             elif (group["status"] in ("failed", "denied") and not group["rows"]
                   and group["code"] in ("not_found", "not_a_tier", "not_a_file", "definition_not_found", "permission_denied",
-                                        "python_source_required")
-                  and not failed.keys() - STEP - {"path", "message", "symbol", "exhausted"}):
+                                        "python_source_required", "stale_revision")
+                  and not failed.keys() - STEP - {"path", "message", "symbol", "exhausted", "hint"}):
                 warning = {k: v for k, v in failed.items() if k not in STEP}
                 if "path" in warning:
                     warning["path"] = relative(warning["path"], result["cwd"])

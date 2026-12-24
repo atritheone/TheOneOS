@@ -218,6 +218,8 @@ class Native:
             )
         repo = step.spec.family == "repositories" and name in self.features["git"]
         scoped_repo = repo and hasattr(ctx, "connector_policy")
+        if "complete_lines" in args:
+            return NotImplemented
         if not scoped_repo and (
             not getattr(ctx, "read_to_value", False)
             or hasattr(ctx, "workspace")
