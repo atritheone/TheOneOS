@@ -8,6 +8,7 @@ LISTINGS = {"list files", "list tiers", "open tier", "open tiers", "expose tier"
 PROJECTS = {"show outline of", "show dependencies of", "find definition", "find references to"}
 # Only discard known bookkeeping. Provider-specific outcomes stay visible.
 ENVELOPE = {
+    "pages_complete", "inputs_complete", "skipped_count", "limited",
     "id", "v", "status", "code", "steps", "items", "schema", "cwd", "complete", "next",
     "offset", "rows", "total_rows", "page_bytes", "reason", "bytes_read", "entries",
     "elapsed_ms", "parse_ms", "bind_ms", "cpu_ms", "peak_rss_bytes", "io",
@@ -164,11 +165,25 @@ def missing_field(steps):
 
 def project(result, undo=None):
     steps = result["steps"]
+    if "groups" in result:
+        grouped = collection(result)
+        return grouped if grouped is not None else result
     if (not steps or result.keys() - ENVELOPE or result.get("reason") not in (None, "page_limit")
             or not result["complete"] and not result["next"]):
         return result
     last = steps[-1]
+    if (len(steps) == 1 and last["directive"] == "run tests in" and len(result["items"]) == 1
+            and last["code"] in ("tests_failed", "tests_passed", "tests_skipped") and not result["next"]):
+        return dict(id=result["id"], status=result["status"], code=last["code"], items=result["items"])
     if result["status"] != "ok":
+        if result["status"] == "partial":
+            return partial(result) or result
+        if (len(steps) > 1 and not result["items"] and not result["next"]
+                and steps[0]["code"] in ("not_found", "not_a_tier", "not_a_file", "permission_denied")
+                and not steps[0].keys() - STEP - {"message", "path", "exhausted"}
+                and all(s["code"] == "dependency_failed" and not s.keys() - STEP for s in steps[1:])):
+            return dict(status=result["status"], error=result["code"], id=result["id"],
+                        step=1, **details(steps[0]), skipped_steps=dependencies(steps[1:]))
         if result["status"] == "failed" and not result["next"] and not result.get("offset"):
             if not result["items"] and result["code"] == "missing_field" and (issue := missing_field(steps)):
                 return dict(status="failed", error=result["code"], id=result["id"], **issue)
@@ -180,14 +195,14 @@ def project(result, undo=None):
         # Only collapse a terminal failure following uneventful read steps.
         if (result["items"] or result["next"] or result["status"] not in ("failed", "denied")
                 or last["status"] != result["status"] or last["code"] != result["code"]
-                or last.keys() - STEP - {"message", "path", "field", "available"}
+                or last.keys() - STEP - {"message", "path", "field", "available", "column"}
                 or any(s["status"] != "ok" or s["directive"] in LOCATION
                        or details(s).keys() - {"exhausted"} for s in steps[:-1])):
             return result
         error = {"status": result["status"], "error": result["code"], "id": result["id"]}
         if len(steps) > 1:
             error["step"] = last["step"]
-        for key in ("message", "path", "field", "available"):
+        for key in ("message", "path", "field", "available", "column"):
             if key in last and (key != "message" or last[key] != result["code"].replace("_", " ")):
                 error[key] = last[key]
         return error
@@ -218,22 +233,39 @@ def project(result, undo=None):
     return out
 
 
+def dependencies(steps):
+    return [dict(step=s["step"], directive=s["directive"], code=s["code"], depends_on=s["step"] - 1)
+            for s in steps]
+
+
 def search_warning(step, cwd):
     if (step["directive"] != "search" or step["status"] != "partial" or step["code"] != "searched"
-            or step.keys() - STEP - {"scanned", "lines", "matches", "skipped"}
+            or step.keys() - STEP - {"scanned", "lines", "matches", "skipped", "exhausted", "limited"}
             or not step.get("skipped")):
         return None
-    return dict(scanned=step["scanned"], lines=step["lines"], matches=step["matches"],
-                skipped=[dict(r, path=relative(r["path"], cwd)) for r in step["skipped"]])
+    skipped = step["skipped"]
+    warning = dict(inputs_complete=False, skipped_count=len(skipped), scanned=step["scanned"],
+                   lines=step["lines"], matches=step["matches"],
+                   skipped=[dict(r, path=relative(r["path"], cwd)) for r in skipped[:8]])
+    if len(skipped) > 8:
+        warning["omitted"] = len(skipped) - 8
+    if step.get("limited") or step.get("exhausted") is False:
+        warning["limited"] = True
+    if any(r.get("reason") == "binary_file" for r in skipped):
+        warning["hint"] = 'Restrict source searches with matching "*.py" or another text file glob.'
+    return warning
 
 
 def partial(result):
     """Keep search limits and skips explicit on every page, even the last."""
     if (result.keys() - ENVELOPE or result["status"] not in ("ok", "partial")
-            or len(result["steps"]) != 1 or result.get("reason") not in (None, "page_limit")
+            or not result["steps"] or result.get("reason") not in (None, "page_limit")
             or result["complete"] == bool(result["next"])):
         return None
     step = result["steps"][0]
+    tail = result["steps"][1:]
+    if tail and (result["items"] or any(s["code"] != "dependency_failed" or s.keys() - STEP for s in tail)):
+        return None
     if (step["status"], step["code"]) != (result["status"], result["code"]):
         return None
     if result["status"] == "partial":
@@ -243,7 +275,8 @@ def partial(result):
     elif (step["directive"] == "search" and step["code"] in ("searched", "trace", "sites", "selections")
           and step.get("limited") is True and step.get("skipped") == []
           and not step.keys() - STEP - {"scanned", "lines", "matches", "skipped", "limited"}):
-        warning = dict(limited=True, scanned=step["scanned"], lines=step["lines"], matches=step["matches"])
+        warning = dict(limited=True, inputs_complete=False, scanned=step["scanned"],
+                       lines=step["lines"], matches=step["matches"])
     else:
         return None
     rows = result["items"]
@@ -255,7 +288,10 @@ def partial(result):
         payload = by_path(rows, result["cwd"], ["line", "text"], "files")
     else:
         payload = data(result, step)
-    out = dict(status=result["status"], code=result["code"], id=result["id"], **warning, data=payload)
+    if tail:
+        warning["skipped_steps"] = dependencies(tail)
+    out = dict(status=result["status"], code=result["code"], id=result["id"],
+               pages_complete=result["complete"], **warning, data=payload)
     if result["next"] or result["offset"]:
         out.update(next=result["next"], offset=result["offset"], total=result["total_rows"])
     return out
@@ -294,22 +330,27 @@ def collection(result, parts=None):
             issues.append(dict(group=number, status=group["status"], code=group["code"], **issue))
         else:
             # Report every affected group on every page, even before its rows arrive.
-            if len(steps) != 1 or (steps[0]["status"], steps[0]["code"]) != (group["status"], group["code"]):
+            tail = steps[1:]
+            if (not steps or (steps[0]["status"], steps[0]["code"]) != (group["status"], group["code"])
+                    or tail and (group["rows"] or any(s["code"] != "dependency_failed" or s.keys() - STEP for s in tail))):
                 return None
             failed = steps[0]
             warning = search_warning(failed, result["cwd"])
             if warning:
                 steps = [dict(failed, status="ok", skipped=[])]
             elif (group["status"] in ("failed", "denied") and not group["rows"]
-                  and group["code"] in ("not_found", "not_a_file", "definition_not_found", "permission_denied",
+                  and group["code"] in ("not_found", "not_a_tier", "not_a_file", "definition_not_found", "permission_denied",
                                         "python_source_required")
-                  and not failed.keys() - STEP - {"path", "message", "symbol"}):
+                  and not failed.keys() - STEP - {"path", "message", "symbol", "exhausted"}):
                 warning = {k: v for k, v in failed.items() if k not in STEP}
                 if "path" in warning:
                     warning["path"] = relative(warning["path"], result["cwd"])
             else:
                 return None
-            issues.append(dict(group=number, step=step, status=failed["status"], code=failed["code"], **warning))
+            if tail:
+                warning["skipped_steps"] = dependencies(tail)
+            issues.append(dict(group=number, step=failed["step"], directive=failed["directive"],
+                               status=failed["status"], code=failed["code"], **warning))
         first, offset = offset, offset + group["rows"]
         # Empty groups at a page boundary belong to the following page.
         if (first >= stop and not final) or (first < start and offset <= start):
@@ -344,6 +385,7 @@ def collection(result, parts=None):
         if (result["status"], result["code"]) != (issues[0]["status"], issues[0]["code"]):
             return None
         return dict(status=result["status"], code=result["code"], id=result["id"], issues=issues,
+                    pages_complete=result["complete"],
                     groups=answers, next=result["next"], total=result["total_rows"])
     if result["status"] != "ok" or result["code"] != "collected":
         return None

@@ -1,6 +1,7 @@
 """Extract the shipped metadata without importing a T1OS window on the host."""
 
 import ast
+import re
 import sys
 from functools import lru_cache
 from pathlib import Path
@@ -32,3 +33,15 @@ def original():
 @lru_cache(maxsize=2)
 def shipped(*, windows=False):
     return Language(original(), windows=windows)
+
+
+def overview(text):
+    """Keep the portable overview aligned with the registry used by the manual."""
+    lang = shipped()
+    count = len(lang.specs)
+    title = f"Portable Brick has **{count} directives and {len(lang.by_name) - count} aliases**."
+    updated, matches = re.subn(r"^Portable Brick has \*\*\d+ directives and \d+ aliases\*\*\.",
+                                title, text, flags=re.MULTILINE)
+    if matches != 1:
+        raise ValueError("Missing portable catalogue count in docs/brick/README.md")
+    return updated

@@ -216,7 +216,9 @@ class Native:
                     cwd=ctx.display(),
                 )
             )
-        if (
+        repo = step.spec.family == "repositories" and name in self.features["git"]
+        scoped_repo = repo and hasattr(ctx, "connector_policy")
+        if not scoped_repo and (
             not getattr(ctx, "read_to_value", False)
             or hasattr(ctx, "workspace")
             or (getattr(ctx, "project_batch", False) and step.spec.family == "files")
@@ -225,7 +227,6 @@ class Native:
             or ctx.demand
         ):
             return NotImplemented
-        repo = step.spec.family == "repositories" and name in self.features["git"]
         if not repo and (
             name not in self.features["files"]
             or args.get("each")
@@ -237,6 +238,8 @@ class Native:
         path = ctx.lexical_path(args.get("path", "."))
         number = ctx.drive(path)
         if number not in self.features["drives"]:
+            if scoped_repo:
+                raise brick.Fault("unsupported_repository")
             return NotImplemented
         ctx._scope(path, metadata=True)
         if repo and not brick.inside(path, ctx.cwd):
@@ -245,6 +248,7 @@ class Native:
         before = self.transferred
         data = self.call(
             "git" if repo else "files",
+            connector=scoped_repo,
             name=name,
             args=args,
             path=ctx.display(path),

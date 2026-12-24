@@ -75,8 +75,8 @@ def translate(volumes, name):
     return number, root, path
 
 
-def handle(path, access):
-    h = k.CreateFileW(str(path), access, 3, None, 3, 0x02200000, None)
+def handle(path, access, *, share=3):
+    h = k.CreateFileW(str(path), access, share, None, 3, 0x02200000, None)
     if h == BAD:
         raise c.WinError(c.get_last_error())
     return h

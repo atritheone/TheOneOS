@@ -119,7 +119,7 @@ def replace(path, old, new):
         tmp.unlink(missing_ok=True)
 
 
-def registration(exe, old, remove):
+def registration(exe, old, remove, allow_tests=None):
     body = (old or b"").decode("utf-8-sig")
     before = tomllib.loads(body)
     current = before.get("mcp_servers", {}).get("lintel")
@@ -133,11 +133,14 @@ def registration(exe, old, remove):
             + f'\ndefault_tools_approval_mode = "writes"\ntools.{tool}.approval_mode = "prompt"\n' + end
         )
 
-    block = managed(SERVER_ARGS, "brick")
+    with_tests = [*SERVER_ARGS, "--allow-tests"]
+    if allow_tests is None:
+        allow_tests = bool(current and current.get("args") == with_tests)
+    block = managed(with_tests if allow_tests else SERVER_ARGS, "brick")
     settings = tomllib.loads(block)["mcp_servers"]["lintel"]
     legacy = [managed(["--local", "--mcp", *options], "change") for options in ([], ["--compact"], ["--auto"])]
     previous = None
-    for candidate in [block, *legacy]:
+    for candidate in [managed(SERVER_ARGS, "brick"), managed(with_tests, "brick"), *legacy]:
         if current == tomllib.loads(candidate)["mcp_servers"]["lintel"]:
             for form in (candidate, candidate.replace("\n", "\r\n")):
                 if body.count(form) == 1:
@@ -211,7 +214,7 @@ def configure(exe, args):
     changes = []
     if not args.remove_skill:
         old = contents(conf)
-        new = registration(exe, old, args.remove)
+        new = registration(exe, old, args.remove, args.allow_tests)
         if old != new:
             changes.append((conf, old, new))
     removing = args.remove or args.remove_skill
@@ -251,6 +254,10 @@ def main(argv=None, default_exe=None):
     mode.add_argument("--remove-skill", action="store_true", help="remove only the managed skill")
     mode.add_argument("--check", action="store_true", help="verify integration without changing settings")
     mode.add_argument("--mcp-only", action="store_true", help="register Brick without touching skills")
+    mode.add_argument("--allow-tests", action="store_true", default=None,
+                      help="opt in to approved project unittest runs via Brick")
+    mode.add_argument("--deny-tests", action="store_false", dest="allow_tests", default=None,
+                      help="disable project test execution via Brick")
     parser.add_argument(
         "--exe", type=Path, default=default_exe or Path(os.environ["LOCALAPPDATA"]) / "Programs/Lintel" / "bin/lintel.exe"
     )

@@ -76,7 +76,8 @@ def difference(old, new, schema, label):
 
 def complete(response):
     return response["status"] == "ok" and all(
-        s["status"] == "ok" and not s.get("skipped") and not s.get("limited") for s in response["steps"]
+        s["status"] == "ok" and not s.get("skipped") and not s.get("limited")
+        and s.get("exhausted") is not False for s in response["steps"]
     )
 
 

@@ -1,12 +1,45 @@
 """Inspect local Windows repositories through Git's stable plumbing commands."""
 
 import os
+import contextlib
 import subprocess
 
 import windows_brick as brick
 
 from .files import pinned, translate
 from .providers import result
+
+
+@contextlib.contextmanager
+def local_reads(exe, root):
+    """Pin ordinary local metadata. Do not load project-defined helpers."""
+    from .files import handle, check_handle, k
+
+    meta = root / ".git"
+    if not meta.is_dir():
+        raise brick.Fault("unsupported_repository", "Use an ordinary local checkout.")
+    with pinned(meta), contextlib.ExitStack() as stack:
+        for key in ("commondir", "config.worktree", "objects/info/alternates", "objects/info/http-alternates"):
+            if os.path.lexists(meta / key):
+                raise brick.Fault("unsupported_repository", "External or shared Git metadata is unsupported.")
+        for key in ("objects", "refs", "HEAD", "index", "packed-refs"):
+            if os.path.lexists(meta / key):
+                stack.enter_context(pinned(meta / key))
+        config = meta / "config"
+        h = handle(config, 0x80, share=1)
+        stack.callback(k.CloseHandle, h)
+        check_handle(h)
+        env = {k: v for k, v in os.environ.items() if not k.upper().startswith("GIT_")}
+        env.update(GIT_CONFIG_NOSYSTEM="1", GIT_CONFIG_GLOBAL=os.devnull, GIT_ALLOW_PROTOCOL="",
+                   GIT_TERMINAL_PROMPT="0", GIT_OPTIONAL_LOCKS="0", GIT_NO_LAZY_FETCH="1")
+        keys = subprocess.run([str(exe), "config", "--file", str(config), "--no-includes",
+                               "--name-only", "--list", "-z"], cwd=root, env=env, timeout=10,
+                              stdin=subprocess.DEVNULL, capture_output=True, creationflags=subprocess.CREATE_NO_WINDOW)
+        if keys.returncode or any(key.startswith((b"include.", b"includeif.", b"filter.", b"core.worktree",
+                b"core.attributesfile", b"core.excludesfile", b"extensions.worktreeconfig", b"diff.external"))
+                for key in keys.stdout.lower().split(b"\0")):
+            raise brick.Fault("unsupported_repository", "Check Git configuration for external helpers or paths.")
+        yield env
 
 
 def inspect(exe, volumes, req):
@@ -107,7 +140,9 @@ def inspect(exe, volumes, req):
     def head():
         return git("rev-parse", "--verify", "--quiet", "HEAD", optional=True).strip()
 
-    with pinned(root), pinned(root / ".git"):
+    with pinned(root), pinned(root / ".git"), contextlib.ExitStack() as stack:
+        if req.get("connector"):
+            env.update(stack.enter_context(local_reads(exe, root)))
         name = req["name"]
         before = head()
         if name == "show history of":

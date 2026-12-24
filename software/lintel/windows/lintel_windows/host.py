@@ -95,6 +95,9 @@ class Host:
         return f"“{spec.name}” requires a desktop or system service running on The One OS outside Lintel."
 
     def provide(self, ctx, step, a, incoming):
+        if step.name == "run tests in" and (hasattr(ctx, "connector_policy") or a.get("unittest")):
+            from .unittest_runner import run_suite
+            return run_suite(ctx, a)
         if hasattr(ctx, "inspections"):
             value = ctx.inspections.provide(ctx, step, a, incoming)
             if value is not NotImplemented:

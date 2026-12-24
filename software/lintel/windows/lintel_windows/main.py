@@ -30,7 +30,7 @@ HELP = """Lintel    The One OS on Windows
 Use --local first to ignore media containing The One OS, or --usb [D:] to require it.
 Use --here for the caller's current directory. --json is an alias for execute.
   lintel --codex                           Register Brick and the Lintel skill (--help for options)
-  lintel --local --mcp [--auto|--compact] [--allow-writes]  Serve Brick on stdio
+  lintel --local --mcp [--auto|--compact] [--allow-writes] [--allow-tests]  Serve Brick on stdio
 
 With piped stdin and no directive, each line is a Brick directive.
 Inside Brick, enter help, list drives or help run. Press Ctrl+D to leave."""
@@ -105,10 +105,11 @@ def run(drives, current, args, channel, language=None):
         print(f"Lintel · The One OS {release['version']} · Brick · Python {release['python']}")
         return 0
     if args[:1] == ["--mcp"]:
-        allow_writes = args[-1] == "--allow-writes"
-        options = args[1:-1] if allow_writes else args[1:]
-        if options not in ([], ["--compact"], ["--auto"]):
-            raise Fault("invalid_arguments", "Use --mcp [--auto|--compact] [--allow-writes]")
+        allow_writes = "--allow-writes" in args
+        allow_tests = "--allow-tests" in args
+        options = [x for x in args[1:] if x not in ("--allow-writes", "--allow-tests")]
+        if len(set(args)) != len(args) or options not in ([], ["--compact"], ["--auto"]):
+            raise Fault("invalid_arguments", "Use --mcp [--auto|--compact] [--allow-writes] [--allow-tests]")
         mode, start, words = "mcp", translate(drives, current), []
     else:
         mode, start, words = ("status", "1/", []) if args == ["--status"] else configure(args, current, drives)
@@ -132,7 +133,8 @@ def run(drives, current, args, channel, language=None):
         if mode == "mcp":
             from .mcp import serve
 
-            return serve(engine, options[0][2:] if options else "brief", allow_writes=allow_writes)
+            return serve(engine, options[0][2:] if options else "brief",
+                         allow_writes=allow_writes, allow_tests=allow_tests)
         if mode == "session":
             from .session import Session
 

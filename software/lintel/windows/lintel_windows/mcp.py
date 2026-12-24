@@ -18,7 +18,10 @@ from .render import PagePlan, render
 from .session import decode
 
 PROTOCOLS = ("2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05")
+GIT_READS = {"show changes in", "show staged changes in", "show difference in",
+             "show history of", "show branches in", "show conflicts in"}
 READS = {
+    "repositories": GIT_READS,
     "language": {
         "help",
         "list directives",
@@ -54,6 +57,8 @@ READS = {
         "show differences for change",
     },
     "projects": {
+        "list tests in",
+        "show failed tests",
         *BEHAVIOR,
         "show outline of",
         "show dependencies of",
@@ -109,8 +114,10 @@ WRITES = {
 REPLIES = ("auto", "compact", "brief", "full", "reuse")
 
 
-def tool(allow_writes):
-    scope = "Project files, Python and Windows inventory. Batch reads with also."
+def tool(allow_writes, allow_tests=False):
+    scope = "Project files, Git reads, Python and Windows inventory. Batch reads with also. See show MCP capabilities."
+    if allow_tests:
+        scope += " Run approved tests separately: run tests in DIR using unittest."
     if allow_writes:
         scope += (' One reversible edit per call. Try replace "OLD" with "NEW" in FILE.py at line N'
                   ' checking syntax showing differences | undo change ID.')
@@ -136,14 +143,15 @@ def tool(allow_writes):
                 "reply": {"type": "string", "enum": REPLIES},
             },
         },
-        "annotations": {"readOnlyHint": not allow_writes, "destructiveHint": allow_writes, "openWorldHint": False},
+        "annotations": {"readOnlyHint": not (allow_writes or allow_tests), "destructiveHint": allow_writes,
+                        "openWorldHint": False},
     }
 
 
 def response(value, error=False, *, compact=False, auto=False, undo=None, reuse=None):
     if compact:
         try:
-            view = project(value, undo)
+            view = value if auto and "groups" in value else project(value, undo)
             text = (render(value, view, reuse) if auto else None) or brick.encode(view)
         except (KeyError, IndexError, TypeError, ValueError, AttributeError):
             # A new provider shape must never obscure a completed transaction.
@@ -227,8 +235,61 @@ class References:
         content["text"] = brick.encode(view).decode()
 
 
+class Policy:
+    """Classify discovery and concrete calls alike. Never cache session permissions."""
+
+    def __init__(self, server):
+        self.server = server
+
+    def describe(self, spec, step=None, count=1, reply=None):
+        server = self.server
+        name = spec.name
+        args = step.args if step else {}
+        def deny(reason):
+            return dict(mcp="denied", reason=reason)
+
+        if not brick.available(server.ctx, spec):
+            return deny("engine_unavailable")
+        if args.get("each"):
+            return deny("each_not_supported")
+        if spec.effect == "launch" and name == "run tests in":
+            if not server.allow_tests:
+                return deny("test_permission_required")
+            if count != 1 or reply == "reuse":
+                return deny("standalone_test_required")
+            return dict(mcp="conditional", reason="approved_project_tests") if not step else dict(mcp="allowed")
+        if spec.effect == "write" and name in WRITES:
+            if not server.allow_writes:
+                return deny("read_only")
+            if count != 1 or args.get("preview"):
+                return deny("single_edit_required")
+            if reply == "reuse":
+                return deny("reuse_read_only")
+            if not step and name != "undo change":
+                return dict(mcp="conditional", reason="single_edit_required")
+        elif spec.effect == "read" and (spec.family == "records" or name in READS.get(spec.family, ())):
+            if name in GIT_READS and name not in server.ctx.host.windows.features["git"]:
+                return deny("git_unavailable")
+        elif spec.effect != "session" or name not in SESSION:
+            return deny("unsupported_directive")
+        if name in JOURNAL or name == "undo change":
+            if not step:
+                return dict(mcp="conditional", reason="session_change_required")
+            if server.references.resolve(step).args.get("target") not in server.changes:
+                return deny("session_change_required")
+        return dict(mcp="allowed")
+
+    def summary(self):
+        specs = self.server.ctx.language.specs.values()
+        states = [self.describe(s)["mcp"] for s in specs]
+        return dict(total=len(states), engine=sum(brick.available(self.server.ctx, s) for s in specs),
+                    allowed=states.count("allowed"), conditional=states.count("conditional"),
+                    denied=states.count("denied"), writes=self.server.allow_writes, tests=self.server.allow_tests,
+                    query="list directives available through MCP")
+
+
 class Server:
-    def __init__(self, engine, reply="brief", *, allow_writes=False):
+    def __init__(self, engine, reply="brief", *, allow_writes=False, allow_tests=False):
         self.engine = engine
         self.reply = reply
         self.changes = set()
@@ -238,11 +299,13 @@ class Server:
         self.ready = False
         # Older clients may have preapproved brick as a read-only tool.
         self.allow_writes = allow_writes
+        self.allow_tests = allow_tests
         self.ctx = engine.ctx
         root = self.ctx.cwd
         if root.parent == root or root == Path.home() or root.resolve(strict=True) != root:
             raise brick.Fault("project_directory_required")
         self.ctx.workspace = root
+        self.ctx.connector_policy = Policy(self)
 
     def call(self, args):
         if not isinstance(args, dict) or "directive" not in args or args.keys() - {"directive", "reply"}:
@@ -259,37 +322,27 @@ class Server:
             parse_ms = brick.elapsed(start)
             if not steps:
                 raise ValueError("Empty directive")
-            for step in steps:
-                spec = step.spec
-                if spec.effect != "write":
-                    allowed = (
-                        spec.effect == "read"
-                        and (spec.family == "records" or step.name in READS.get(spec.family, ()))
-                        and (step.name not in JOURNAL or step.args["target"] in self.changes)
-                    ) or (spec.effect == "session" and step.name in SESSION)
-                else:
-                    allowed = (
-                        self.allow_writes
-                        and len(steps) == 1
-                        and reply != "reuse"
-                        and step.name in WRITES
-                        and not step.args.get("preview")
-                        and (step.name != "undo change" or step.args.get("target") in self.changes)
-                    )
-                if not allowed or step.args.get("each"):
-                    message = "Use project queries or one supported reversible change."
-                    if spec.effect == "write" and not self.allow_writes:
-                        message = "Read-only connection. Run lintel --codex and reconnect to enable edits."
-                    elif spec.effect == "write" and reply == "reuse":
-                        message = "Use reuse only for reads."
-                    return response(
-                        {
-                            "code": "not_allowed",
-                            "directive": step.name,
-                            "message": message,
-                        },
-                        True,
-                    )
+            group = 1
+            for i, step in enumerate(steps, 1):
+                group += step.link == "also"
+                decision = self.ctx.connector_policy.describe(step.spec, step, len(steps), reply)
+                if decision["mcp"] == "denied":
+                    reason = decision["reason"]
+                    message = {
+                        "read_only": "Read-only connection. Run lintel --codex and reconnect to enable edits.",
+                        "reuse_read_only": "Use reuse only for reads.",
+                        "test_permission_required": "Tests require explicit --allow-tests and project approval.",
+                        "single_edit_required": "Submit one reversible edit without preview.",
+                        "standalone_test_required": "Run tests separately without reuse.",
+                        "session_change_required": "Use a change ID from this connection.",
+                    }.get(reason, "Check show MCP capabilities and show requirements for this directive.")
+                    return response(dict(code="not_allowed", directive=step.name, group=group, step=i,
+                                         span=step.span, reason=reason, message=message, executed=False), True)
+                try:
+                    brick.validate_pattern(step)
+                except brick.Fault as exc:
+                    exc.fields.update(group=group, step=i, directive=step.name)
+                    raise
             auto = reply in ("auto", "reuse")
             compact = auto or reply == "compact"
             plan = PagePlan(self.ctx, reply == "reuse") if auto else None
@@ -328,7 +381,8 @@ class Server:
             inspections.delivered(cursor, not packet["isError"])
             return packet
         except brick.Fault as exc:
-            return response({"code": exc.code, "message": str(exc)}, True)
+            fields = {k: v for k, v in exc.fields.items() if k in ("span", "column", "step", "group", "directive")}
+            return response(dict(code=exc.code, message=str(exc), executed=False, **fields), True)
 
     def receive(self):
         # Keep a private buffered reader so process shutdown never contends
@@ -389,7 +443,7 @@ class Server:
                 elif not self.ready:
                     packet["error"] = {"code": -32600, "message": "Initialize first"}
                 elif method == "tools/list":
-                    packet["result"] = {"tools": [tool(self.allow_writes)]}
+                    packet["result"] = {"tools": [tool(self.allow_writes, self.allow_tests)]}
                 elif method == "tools/call" and params.get("name") == "brick":
                     self.active = uid
                     packet["result"] = self.call(params.get("arguments", {}))
@@ -404,5 +458,5 @@ class Server:
         return 0
 
 
-def serve(engine, reply="brief", *, allow_writes=False):
-    return Server(engine, reply, allow_writes=allow_writes).run()
+def serve(engine, reply="brief", *, allow_writes=False, allow_tests=False):
+    return Server(engine, reply, allow_writes=allow_writes, allow_tests=allow_tests).run()

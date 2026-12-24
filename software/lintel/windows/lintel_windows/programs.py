@@ -21,12 +21,12 @@ user = c.WinDLL("userenv", use_last_error=True)
 NAME = "TheOneOS.Lintel.Python"
 
 
-def sandbox_sid():
+def sandbox_sid(name=NAME):
     sid = H()
-    result = user.CreateAppContainerProfile(NAME, NAME, NAME, None, 0, c.byref(sid))
+    result = user.CreateAppContainerProfile(name, name, name, None, 0, c.byref(sid))
     if result and (
         result & 0xFFFFFFFF != 0x800700B7
-        or user.DeriveAppContainerSidFromAppContainerName(c.c_wchar_p(NAME), c.byref(sid))
+        or user.DeriveAppContainerSidFromAppContainerName(c.c_wchar_p(name), c.byref(sid))
     ):
         raise PermissionError("Windows AppContainer is unavailable")
     ptr = c.c_wchar_p()
@@ -63,6 +63,8 @@ def runtime(sid):
         + sys.version.encode()
         + str(base).encode()
         + (Path(__file__).with_name("program.py")).read_bytes()
+        + (Path(__file__).with_name("suite.py")).read_bytes()
+        + sid.encode()
     ).hexdigest()[:16]
     dest = DATA / ("runtime-" + key)
     with (DATA / "runtime.lock").open("a+b") as lock:
@@ -79,6 +81,7 @@ def runtime(sid):
                 for sub, src in (("DLLs", base / "DLLs"), ("Lib", base / "Lib"), ("packages", APP / "lib")):
                     shutil.copytree(src, stage / sub, ignore=ignore, copy_function=shutil.copyfile)
                 shutil.copyfile(Path(__file__).with_name("program.py"), stage / "program.py")
+                shutil.copyfile(Path(__file__).with_name("suite.py"), stage / "suite.py")
                 stage.rename(dest)
     return dest
 
@@ -118,19 +121,16 @@ def signature(path):
 
 
 class Child:
-    def __init__(self, args, cwd, env, pipes):
+    def __init__(self, args, cwd, env, pipes, *, suite=None):
         self.stack = stack = contextlib.ExitStack()
         self.proc = H()
         self.job = H()
         self.pipes = pipes
         try:
-            sid, text = sandbox_sid()
+            self.suite = suite is not None
+            sid, text = sandbox_sid(NAME + ".Unittest" if self.suite else NAME)
             stack.callback(adv.FreeSid, sid)
             runtime_dir = runtime(text)
-            script = Path(args[0])
-            checked_stat(script)
-            if script.resolve() != script or script.suffix.casefold() != ".py":
-                raise PermissionError()
             self.source = Path(cwd)
             if self.source.resolve() != self.source:
                 raise PermissionError()
@@ -139,6 +139,16 @@ class Child:
             target = self.work / "cwd"
             target.mkdir()
             self.target = target
+            if self.suite:
+                suite(self.source, target)
+                self.source = None
+                self.warning = b"Failed to find real location of " + str(runtime_dir / "python.exe").encode()
+                self.launch(runtime_dir, args[0], args[1:], sid, env)
+                return
+            script = Path(args[0])
+            checked_stat(script)
+            if script.resolve() != script or script.suffix.casefold() != ".py":
+                raise PermissionError()
             if (
                 self.source == Path(self.source.anchor)
                 or self.source in DATA.parents
@@ -218,6 +228,11 @@ class Child:
             self.stack.callback(k.CloseHandle, self.job)
             limits = (c.c_uint * 36)()
             limits[4] = 0x2000
+            if self.suite:
+                # JOBOBJECT_EXTENDED_LIMIT_INFORMATION, Windows x64.
+                limits[4] |= 0x8 | 0x200
+                limits[10] = 8
+                limits[30] = 1024 * 1024 * 1024
             checked(k.SetInformationJobObject(self.job, 9, limits, c.sizeof(limits)))
             exe = base / "python.exe"
             line = c.create_unicode_buffer(
@@ -230,7 +245,7 @@ class Child:
                         "-u",
                         "-X",
                         "utf8",
-                        str(base / "program.py"),
+                        str(base / ("suite.py" if self.suite else "program.py")),
                         str(program),
                         *args,
                     ]
@@ -250,12 +265,14 @@ class Child:
                         "ProgramFiles",
                         "SystemDrive",
                     )
-                    if key in os.environ
+                    if key in os.environ and (not self.suite or key in ("SystemRoot", "SystemDrive"))
                 },
                 "PATH": str(base),
                 "TEMP": str(self.work),
                 "TMP": str(self.work),
                 "HOME": str(self.target),
+                **({key: str(self.work) for key in ("USERPROFILE", "APPDATA", "LOCALAPPDATA", "LINTEL_TEST_WORK")}
+                   if self.suite else {}),
                 **env,
             }
             values = c.create_unicode_buffer("".join(f"{k}={v}\0" for k, v in sorted(env.items())) + "\0")
@@ -323,7 +340,7 @@ class Child:
                             console.screen.add(safe(line))
                 console.screen.previous = None
                 console.redraw()
-            if publish:
+            if publish and not self.suite:
                 self.publish(console, root_id)
         finally:
             self.stack.close()

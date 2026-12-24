@@ -3,14 +3,16 @@
 import ast
 import hashlib
 import json
+import re
 import sys
 import zipfile
 from pathlib import Path
+from urllib.parse import unquote
 
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[1]
 sys.path.insert(0, str(ROOT / "scripts/brick"))
-from catalogue import shipped, original
+from catalogue import shipped, original, overview
 
 
 def digest(data):
@@ -18,6 +20,17 @@ def digest(data):
 
 
 def inspect(path):
+    docs = ROOT / "docs/brick"
+    guide = docs / "README.md"
+    if guide.is_file():
+        text = guide.read_text("utf8")
+        if text != overview(text):
+            raise ValueError("Regenerate the Brick overview from the portable catalogue")
+        for page in docs.rglob("*.md"):
+            for link in re.findall(r"\]\(([^)]+)\)", page.read_text("utf8")):
+                target = unquote(link).split("#")[0]
+                if "://" not in target and "source/" in target and not (page.parent / target).exists():
+                    raise ValueError(f"Stale source link in {page.name}: {link}")
     if path.with_suffix(".pyz.sha256").read_text().split()[0] != digest(path.read_bytes()):
         raise ValueError("Installer digest mismatch")
     with zipfile.ZipFile(path) as z:

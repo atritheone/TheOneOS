@@ -80,7 +80,7 @@ class PagePlan:
             page = dict(data, items=rows[start:end], offset=start, total_rows=len(rows),
                         rows=end-start, next="R12345678" if more else None, complete=not more,
                         reason="page_limit" if more else None)
-            view = project(page)
+            view = page if "groups" in page else project(page)
             return render(page, view, self.reuse) or brick.encode(view)
 
         try:
@@ -465,14 +465,19 @@ def help_text(rows, code):
         # Generated IDs are predictable. Keep irregular catalogues in JSON.
         prefix = rows[0]["id"].partition(".")[0]
         fields = {"id", "name", "effect", "returns", "category", "available", "aliases"}
-        lines = [f"IDs: {prefix}.name_with_underscores", "name\teffect\treturns\tcategory\tavailable\taliases"]
+        header = "name\teffect\treturns\tcategory\tavailable\taliases"
+        if "mcp" in rows[0]:
+            fields.add("mcp")
+            header += "\tmcp\treason"
+        lines = [f"IDs: {prefix}.name_with_underscores", header]
         for row in rows:
-            if set(row) != fields or row["id"] != prefix + "." + row["name"].replace(" ", "_"):
+            if set(row) - {"reason"} != fields or row["id"] != prefix + "." + row["name"].replace(" ", "_"):
                 return None
             values = [row[k] for k in ("name", "effect", "returns", "category")]
-            if not all(map(safe, [prefix, *values, *row["aliases"]])):
+            policy = [row["mcp"], row.get("reason", "-")] if "mcp" in fields else []
+            if not all(map(safe, [prefix, *values, *row["aliases"], *policy])):
                 return None
-            lines.append("\t".join([*values, str(row["available"]), brick.encode(row["aliases"]).decode()]))
+            lines.append("\t".join([*values, str(row["available"]), brick.encode(row["aliases"]).decode(), *policy]))
         return "\n".join(lines)
     if code == "help" and len(rows) == 1 and "usages" in rows[0]:
         # Show the language surface first. The full provider schema remains
@@ -481,7 +486,7 @@ def help_text(rows, code):
         lines = [spec["description"], *spec["usages"]]
         if spec["clauses"]:
             lines.append("Options: " + " | ".join(c["form"] for c in spec["clauses"]))
-        for key in ("aliases", "effect", "available", "requires", "input", "accepts", "returns",
+        for key in ("aliases", "effect", "available", "mcp", "reason", "requires", "input", "accepts", "returns",
                     "result_fields", "defaults", "exclusive"):
             if spec.get(key) or key == "available":
                 lines.append(key + " " + brick.encode(spec[key]).decode())
@@ -557,7 +562,7 @@ def body(result, view):
                 return f'{relative(row["path"], cwd)} {row["state"]} verified{syntax}'
         return table([dict(r, path=relative(r["path"], cwd)) for r in rows])
     if name == "check syntax" and last.get("failures") == 0 and not rows:
-        return f'Syntax valid ({last["checked"]} files)'
+        return 'Syntax valid (1 file)' if last["checked"] == 1 else f'Syntax valid ({last["checked"]} files)'
     if not rows:
         if name == "search":
             return "No matches"

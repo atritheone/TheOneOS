@@ -14311,6 +14311,18 @@ def approvebrickproposal(proposal, capture):
         denial = failure(error)
         guiprint('> ' + denial.code.replace('_', ' '), colour=ERRORCOLOUR)
         return {'ok': False, 'code': denial.code}
+    warnings = []
+    skipped = reply.get('skipped_count', 0)
+    if skipped:
+        warnings.append('1 file skipped' if skipped == 1 else f'{skipped} files skipped')
+    if reply.get('limited'):
+        warnings.append('search limited')
+    for step in reply['steps']:
+        if step['code'] == 'dependency_failed':
+            warnings.append(step['directive'] + ' skipped')
+    if warnings:
+        capture.write('Incomplete: ' + ', '.join(warnings) + '\n')
+        guiprint('> Incomplete: ' + ', '.join(warnings))
     render(sys.modules[__name__], reply)
     for row in reply['items']:
         capture.write(encode(row).decode() + '\n')
@@ -23582,7 +23594,8 @@ def entries(original=(), *, windows=False):
 
     family = "language"
     add("help", ("", "{topic:path}"), ("with examples @examples",), "schema")
-    add("list directives", ("", "for {category:word}", "available here @available"), output="schema")
+    connector = ("available through mcp @through", "unavailable through mcp @blocked") if windows else ()
+    add("list directives", ("", "for {category:word}", "available here @available", *connector), output="schema")
     add("show requirements for", "{topic:path}", output="schema")
     for name in ("explain", "check directive"):
         add(name, "{text:word}", output="step")
@@ -24007,7 +24020,8 @@ def entries(original=(), *, windows=False):
     for name in ("find definition", "find references to"):
         add(name, "{symbol:word} in " + PATH, output="symbol")
     add("format project", ("", PATH), (PREVIEW,), effect="write")
-    add("run tests in", PATH, (MATCH, *TIME), "test", effect="launch")
+    framework = ("using unittest @unittest",) if windows else ()
+    add("run tests in", PATH, (*framework, MATCH, *TIME), "test", effect="launch")
     add("show failed tests")
     add("build project", ("", PATH), TIME, "build", effect="launch")
     add("show build outputs")
@@ -24193,6 +24207,18 @@ def tokens(text, partial=False, *, comparisons=False):
             while i < n and not text[i].isspace() and text[i] != ";":
                 i += 1
             word = text[start:i]
+            # The tokenizer accepts whole quoted operands, never shell-style
+            # concatenation. Only offer a rewrite for a clear path component.
+            quote = re.match(r"""([^"'\s;]+[/\\])(["'])""", word)
+            if quote:
+                at = start + len(quote[1])
+                end = text.find(quote[2], at + 1)
+                message = "Quote the entire path, including its directory."
+                if end > at and (end + 1 == n or text[end + 1].isspace() or text[end + 1] == ";"):
+                    value = quote[1] + text[at + 1:end]
+                    if len(value) <= 256 and value.isprintable() and ";" not in value:
+                        message += ' Try "' + value.replace('"', '""') + '".'
+                raise Fault("invalid_quotation", message, span=[at, at + 1])
             if any(op in word for op in ("&&", "|", '"', "\x60")) or word in ("&", ">>") or (
                 not comparisons and word in (">", "<")
             ):
@@ -24521,6 +24547,15 @@ def bind(spec, args):
 
 
 def parse_args(spec, rest):
+    if (spec.name == "search" and len(rest) >= 5 and rest[0].quoted
+            and [w.key for w in rest[1:4]] == ["matching", "case", "in"]):
+        # A single quoted term and single path token are unambiguous.
+        # Keep their original offsets and let the normal clause checks run.
+        if len(rest) == 5 or rest[5].key in ("matching", "giving", "with", "as", "up", "if"):
+            rest = [rest[0], rest[3], rest[4], *rest[1:3], *rest[5:]]
+        else:
+            raise Fault("invalid_arguments", 'Put matching case after the path. Try search "TERM" in "PATH" matching case.',
+                        span=[rest[1].start, rest[2].end])
     args, upper = {}, len(spec.clauses)
     while rest and spec.clauses:
         options = []
@@ -24779,6 +24814,8 @@ def inspection_words(words):
         at = words[position]
         return [Token(s, at.start, at.end) for s in text.split()]
 
+    if keys == ["show", "mcp", "capabilities"]:
+        return phrase("help", 0) + phrase("mcp", 2)
     if keys[:2] in (["list", "directories"], ["list", "folders"]):
         return words[:1] + phrase("tiers", 1) + words[2:]
     if len(keys) == 4 and keys[0] == "read" and keys[2] == "lines":
@@ -25009,11 +25046,13 @@ class Language:
             raise Fault("invalid_chain")
         previous = None
         together = any(step.link == "also" for step in steps)
-        for step in steps:
+        for index, step in enumerate(steps, 1):
             if together and (step.link in ("otherwise", ";") or step.spec.effect != "read"):
                 raise Fault(
                     "independent_reads_only",
                     "Use also between read-only chains. Use then for a dependent change.",
+                    group=1 + sum(s.link == "also" for s in steps[:index]), step=index,
+                    directive=step.name, executed=False,
                     span=step.span,
                 )
             if step.link not in (("start",) if previous is None else LINKS):
@@ -25197,7 +25236,24 @@ class Context:
             raise ValueError("Brick needs a service adapter or an explicit test root")
         self.host, self.gui = host, gui
         self.session = ident("S")
-        self.root = Path(root or "/").resolve(strict=True)
+        target = Path(root or "/")
+        self.private_test_tree = False
+        try:
+            # The implicit Windows root is already the current drive's anchor.
+            self.root = target.absolute() if root is None and os.name == "nt" else target.resolve(strict=True)
+        except PermissionError as error:
+            # AppContainer can open a private test directory while Windows
+            # refuses to return its normalized DOS name. Never relax host roots.
+            if (host is not None or os.name != "nt" or error.winerror != 5
+                    or not target.is_absolute() or ".." in target.parts or not target.is_dir()
+                    or target.is_junction() or target.is_symlink()):
+                raise
+            self.root = target.resolve()
+            if self.root != target or not self.root.samefile(target):
+                raise
+            self.private_test_tree = self.root.parent == Path(os.environ.get("LINTEL_TEST_WORK", ""))
+            if not self.private_test_tree:
+                raise
         self.cwd = Path.cwd() if host else self.root
         self.language = language or Language(host.DIRECTIVESPECS if host else ())
         self.previous = None
@@ -25230,6 +25286,11 @@ class Context:
         self.drives = {}
         self.refresh()
         self.begin()
+
+    def directory_mode(self, mode):
+        # Inherit the private AppContainer test tree's ACL. Python 3.13's
+        # owner-only ACL would lock the container out of its own directory.
+        return 0o777 if self.private_test_tree and mode == 0o700 else mode
 
     def identity(self):
         if not self.host:
@@ -25754,7 +25815,7 @@ def state_dir(ctx):
     try:
         info = ctx.state.lstat()
     except FileNotFoundError:
-        ctx.state.mkdir(mode=0o700, exist_ok=True)
+        ctx.state.mkdir(mode=ctx.directory_mode(0o700), exist_ok=True)
         syncdir(ctx.state.parent)
         info = ctx.state.lstat()
     if not stat.S_ISDIR(info.st_mode) or getattr(info, "st_file_attributes", 0) & 1024 or (
@@ -26266,7 +26327,7 @@ def restore_one(ctx, path, entry, after_boot=False):
     if entry["before"] is None:
         path.rmdir() if current is DIRECTORY else path.unlink()
     elif entry["before"] == "tier":
-        path.mkdir(mode=entry["mode"])
+        path.mkdir(mode=ctx.directory_mode(entry["mode"]))
     else:
         data = base64.b64decode(entry["original"], validate=True)
         if digest(data) != entry["before"]:
@@ -26419,7 +26480,7 @@ def publish_tree(tx, doc, record, segment=None):
     temp = tree_temp(root, doc["id"])
     ctx.authorize(temp, write=True)
     tree = doc["tree"]
-    temp.mkdir(mode=0o700)
+    temp.mkdir(mode=ctx.directory_mode(0o700))
     tree["identity"] = list(journal_stamp(ctx, temp)[:2])
     if segment:
         segment.append("owned", tree["identity"])
@@ -26439,7 +26500,7 @@ def publish_tree(tx, doc, record, segment=None):
         ctx.authorize(p, write=True)
         if change["new"] is DIRECTORY:
             if p != temp:
-                p.mkdir(mode=change["mode"])
+                p.mkdir(mode=ctx.directory_mode(change["mode"]))
             dirs.append(p)
         else:
             files.append((p, change))
@@ -26930,7 +26991,7 @@ class Change:
             publishing_windows = False
             try:
                 if data is DIRECTORY:
-                    path.mkdir(mode=change["mode"])
+                    path.mkdir(mode=ctx.directory_mode(change["mode"]))
                 elif data is None:
                     path.rmdir() if change["old"] is DIRECTORY else path.unlink()
                 elif hasattr(ctx, "can_stage") and ctx.can_stage(path):
@@ -27679,7 +27740,8 @@ def pattern(text, case=False):
             elif char == "[":
                 in_class = True
             elif char in "()|?*+{}":
-                raise Fault("invalid_pattern", "Use a fixed-width pattern.", column=i + 1)
+                raise Fault("invalid_pattern", f"Unsupported {char!r} at column {i + 1}. Use fixed-width "
+                            "patterns (e.g. [0-9][0-9]) or omit as a pattern for literal text.", column=i + 1)
         return re.compile(text, 0 if case else re.IGNORECASE)
     except re.error as error:
         raise Fault("invalid_pattern", str(error), column=(error.pos or 0) + 1) from None
@@ -30644,7 +30706,8 @@ def perform_projects(ctx, name, a, incoming):
             if p.name.startswith("test") or p.name.endswith("_test.py")
         ]
         if name == "list tests in":
-            return result([{"path": ctx.display(p), "name": p.name, "runner": "python"} for p in paths])
+            runner = "unittest" if hasattr(ctx, "connector_policy") else "python"
+            return result([{"path": ctx.display(p), "name": p.name, "runner": runner} for p in paths])
         rows = run_programs(ctx, root, paths, seconds(a, 120))
         ctx.failures = [r for r in rows if r["status"] != "ok"]
         return result(
@@ -31764,12 +31827,14 @@ def elapsed(start):
 
 def explain(ctx, name, a):
     language = ctx.language
+    policy = getattr(ctx, "connector_policy", None)
     if name == "show limits":
         return result([LIMITS])
     if name in ("check directive", "explain"):
         steps = language.parse(a["text"])
         rows = []
-        for step in steps:
+        for index, step in enumerate(steps, 1):
+            validate_pattern(step)
             row = dict(
                 step.typed(),
                 span=step.span,
@@ -31780,6 +31845,9 @@ def explain(ctx, name, a):
             )
             if step.name == "set environment":
                 row["args"] = {"name": step.args["name"], "value": "<redacted>"}
+            if policy:
+                row.update(policy.describe(step.spec, step, len(steps)),
+                           group=1 + sum(s.link == "also" for s in steps[:index]), step=index)
             rows.append(row)
         return result(rows, "valid")
     if name in ("show request", "show last result"):
@@ -31799,6 +31867,8 @@ def explain(ctx, name, a):
         return result([{"category": k, "directives": v} for k, v in groups.items()], "categories")
     if name in ("help", "show requirements for"):
         topic = a["topic"].casefold()
+        if topic == "mcp" and policy:
+            return result([policy.summary()], "capabilities")
         if name == "help" and topic == "agents":
             return result([dict(AGENT_GUIDE)], "help")
         if name == "help" and (topic in ("queries", "record queries")
@@ -31812,6 +31882,11 @@ def explain(ctx, name, a):
                 available=available(ctx, spec),
                 quotation="Quote literals with single or double quotes. Double the matching quote inside a literal.",
             )
+            if policy:
+                schema.update(policy.describe(spec))
+                if spec.name == "run tests in":
+                    schema["description"] = "Run approved unittest cases in a disposable project snapshot."
+                    schema["examples"] = ['run tests in tests using unittest matching "test_*.py"']
             if spec.name == "run":
                 schema["runner"] = {
                     "roots": ["1/master/", "1/software/", "mounted volumes"],
@@ -31822,6 +31897,8 @@ def explain(ctx, name, a):
             return result([schema], "help")
         a = {"category": topic}
     category = a.get("category", "").casefold()
+    if ("through" in a or "blocked" in a) and not policy:
+        raise Fault("connector_required", "Use this query on an MCP connection.")
     rows = [
         {
             "id": s.id,
@@ -31831,11 +31908,14 @@ def explain(ctx, name, a):
             "category": s.category,
             "available": available(ctx, s),
             "aliases": s.aliases,
+            **(policy.describe(s) if policy else {}),
         }
         for s in language.specs.values()
         if (not category or category in (s.category, s.family))
         and (not a.get("available") or available(ctx, s))
     ]
+    if "through" in a or "blocked" in a:
+        rows = [r for r in rows if (r["mcp"] == "denied") == bool(a.get("blocked"))]
     if category and not rows:
         raise Fault("unknown_category")
     return result(rows, "catalogue", digest=language.digest)
@@ -31913,6 +31993,16 @@ def dispatch(ctx, step, incoming):
     return provider(ctx, name, a, incoming)
 
 
+def validate_pattern(step):
+    if step.name == "search" and step.args.get("pattern"):
+        for term in step.args.get("terms", [step.args.get("term")]):
+            try:
+                pattern(term, step.args.get("case", False))
+            except Fault as error:
+                error.fields["span"] = step.span
+                raise
+
+
 def validate(ctx, steps):
     for step in steps:
         if getattr(ctx, "adapter", None) and not ctx.adapter.supports(step.spec, ctx):
@@ -31957,10 +32047,7 @@ def validate(ctx, steps):
             raise Fault("limit_exceeded", span=step.span)
         if step.spec.effect == "irreversible" and not step.args.get("confirmed"):
             raise Fault("confirmation_required", status="needs_approval", span=step.span)
-        if step.name == "search" and step.args.get("pattern"):
-
-            for term in step.args.get("terms", [step.args.get("term")]):
-                pattern(term)
+        validate_pattern(step)
 
 
 def collect(ctx, outcome, started, maximum=None, emit=None):
@@ -32215,6 +32302,12 @@ def chain(ctx, steps):
         receipts.append(receipt)
         output, previous = outcome, outcome
     final = reasons[0] if reasons else output
+    # Streamed sources may fail only when their consumer pulls the first row.
+    if reasons:
+        for step, record in zip(steps, receipts):
+            if (record["code"] in ("not_found", "not_a_tier", "not_a_file", "permission_denied")
+                    and isinstance(step.args.get("path"), str) and not step.args.get("reference")):
+                record.setdefault("path", step.args["path"])
     return {
         "status": final.status,
         "code": final.code,
@@ -33066,6 +33159,12 @@ class Engine:
             except Fault:
                 response["cwd"] = None
         response = dict({"items": [], "steps": [], "complete": True, "next": None}, **response)
+        searches = [s for s in response["steps"] if s.get("directive") == "search"]
+        if searches:
+            skipped = sum(len(s.get("skipped", ())) for s in searches)
+            limited = any(s.get("limited") or s.get("exhausted") is False for s in searches)
+            response.update(pages_complete=response["complete"], skipped_count=skipped, limited=limited,
+                            inputs_complete=not (limited or skipped) and all(s["status"] == "ok" for s in searches))
         if self.recovery or response.get("code") == "recovery_required":
             if response.get("code") in ("recovered", "recovery_required"):
                 self.inspect_journal()
