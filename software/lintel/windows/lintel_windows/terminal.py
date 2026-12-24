@@ -487,6 +487,27 @@ class Console:
         reply = self.engine.run(text)
         if self.host.exit:
             return 0
+        if reply.get("schema") == "native.v1" and not self.ctx.gui:
+            while True:
+                row = reply["items"][0]
+                for key, target in (("stdout", sys.stdout), ("stderr", sys.stderr)):
+                    if target.isatty():
+                        value = "[binary output]" if key+"_base64" in row else row[key]
+                        print(safe(value), end="", file=target, flush=True)
+                    else:
+                        raw = (base64.b64decode(row[key+"_base64"]) if key+"_base64" in row
+                               else row[key].encode(row.get(key+"_encoding", "utf-8")))
+                        target.buffer.write(raw)
+                        target.buffer.flush()
+                if not reply["next"]:
+                    if reply["status"] != "ok" and reply["code"] != "nonzero_exit":
+                        print("lintel:", reply["code"], file=sys.stderr)
+                        return 4 if reply["code"] == "timed_out" else 1
+                    return row["exit"] or 0
+                reply = self.engine.run(op="page", cursor=reply["next"])
+                if reply.get("schema") != "native.v1":
+                    print("lintel:", reply["code"], file=sys.stderr)
+                    return 1
         reply = brick.human_reply(self.engine, reply)
         # Plain foreground programs keep their two byte streams and exit
         # code when a Windows process calls Lintel. JSON always uses receipts.

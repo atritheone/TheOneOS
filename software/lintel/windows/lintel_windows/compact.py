@@ -115,8 +115,47 @@ def data(result, last):
     return records(rows)
 
 
+def native_output(result, auto):
+    """Project native replies only. Keep original captures available via wait for or read log."""
+    if (result.get("pending_changes") or result.get("receipt_error") or len(result["items"]) != 1
+            or result.get("schema") not in ("native.v1", "operation.v1")):
+        return None
+    row = result["items"][0]
+    if not row.get("id", "").startswith("WIN") or "sizes" not in row:
+        return None
+    if result["schema"] == "operation.v1" and result["steps"][0]["directive"] == "session operations":
+        return None
+    view = dict(id=row["id"], state=row["state"])
+    if row["exit"] is not None:
+        view["exit"] = row["exit"]
+    if row["truncated"]:
+        view.update(truncated=True, sizes=row["sizes"])
+    if result["next"]:
+        view["next"] = result["next"]
+    if result["status"] != "ok":
+        view["error"] = result["code"]
+    if result["schema"] == "operation.v1":
+        return {**view, "elapsed_ms": row["elapsed_ms"], "sizes": row["sizes"]}
+    for key in ("stdout", "stderr"):
+        if key + "_base64" in row:
+            view[key + "_binary_bytes"] = row["sizes"][key]
+            view["hint"] = "Use read log " + row["id"] + " as bytes"
+        elif row.get(key):
+            view[key] = row[key]
+            if key + "_encoding" in row:
+                view[key + "_encoding"] = row[key + "_encoding"]
+    if (auto and row["state"] == "exited" and not view.keys() - {"id", "state", "exit", "stdout", "next"}
+            and not view.get("stdout", "").startswith(("@page ", "@group ", "@prefix "))):
+        prefix = "@page " + view["next"] + "\n" if result["next"] else ""
+        return prefix + (view.get("stdout") or "OK")
+    return view
+
+
 def details(step):
     fields = {k: v for k, v in step.items() if k not in STEP}
+    if step.get("operation", "").startswith("WIN") and step["status"] == "ok":
+        if not step.get("stderr_bytes") and not step.get("truncated"):
+            return {}
     if step["directive"] in ("read", "read definition", "read class", "read method",
                              "read changes to definition", "read changes to class", "read changes to method"):
         for key in ("path", "revision", "encoding", "numbered"):

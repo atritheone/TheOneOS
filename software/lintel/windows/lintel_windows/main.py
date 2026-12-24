@@ -13,24 +13,27 @@ from windows_brick import Engine, Fault, available, quote
 from .files import language as windows_language
 from .host import Host
 from .volumes import LintelContext, translate
+from .executables import MODES
 
 HELP = """Lintel    The One OS on Windows
 
   lintel                                   Open Brick at 1/
   lintel tier                              Run a directive in the Windows working tier
-  lintel --cd 1/ "list drives"             Choose a starting tier
-  lintel -e "read 2/Users/example/a.txt"   Write plain text to stdout
-  lintel execute "list drives"              Return a Brick JSON receipt
+  lintel --cd 1/ 'list drives'             Choose a starting tier
+  lintel -e 'read 2/Users/example/a.txt'    Write plain text to stdout
+  lintel execute 'list drives'             Return a Brick JSON receipt
   lintel session --jsonl                    Keep a Brick session open over stdin/stdout
   lintel --status                          Show the system, mounted drives and providers
-  lintel "list windows tools"              Show allowed Windows programs
+  lintel 'list windows tools'              Show explicitly granted Windows programs
+  lintel --exec=native launch git with status   Run a Windows executable with user rights
   lintel --version                         Show versions of The One OS and Python
   lintel --shutdown                        Stop only Lintel workers
 
 Use --local first to ignore media containing The One OS, or --usb [D:] to require it.
 Use --here for the caller's current directory. --json is an alias for execute.
   lintel --codex                           Register Brick and the Lintel skill (--help for options)
-  lintel --local --mcp [--auto|--compact] [--allow-writes] [--allow-tests]  Serve Brick on stdio
+  lintel --local --mcp [--auto|--compact] [--allow-writes] [--allow-tests] [--exec=off|granted|native]
+  --exec=MODE precedes standalone directives. Default granted for local use, off for MCP.
 
 With piped stdin and no directive, each line is a Brick directive.
 Inside Brick, enter help, list drives or help run. Press Ctrl+D to leave."""
@@ -81,6 +84,7 @@ def status(engine):
         "distribution": release["name"],
         "shell": "Brick",
         "windows": host.windows.features if host.windows else None,
+        "execution": host.windows.host.resolver.mode,
         "one_os": host.OSVERSION,
         "python": release["python"],
         "runtime": "windows-native",
@@ -104,12 +108,22 @@ def run(drives, current, args, channel, language=None):
     if args == ["--version"]:
         print(f"Lintel · The One OS {release['version']} · Brick · Python {release['python']}")
         return 0
-    if args[:1] == ["--mcp"]:
+    mcp = args[:1] == ["--mcp"]
+    execution = "off" if mcp else "granted"
+    flags = [x for x in (args[1:] if mcp else args[:1]) if x.startswith("--exec=")]
+    if flags:
+        execution = flags[0].partition("=")[2]
+        if len(flags) != 1 or execution not in MODES:
+            raise Fault("invalid_arguments", "Choose --exec=off, --exec=granted or --exec=native.")
+        args = args.copy()
+        args.remove(flags[0])
+    channel.host.resolver.mode = execution
+    if mcp:
         allow_writes = "--allow-writes" in args
         allow_tests = "--allow-tests" in args
         options = [x for x in args[1:] if x not in ("--allow-writes", "--allow-tests")]
         if len(set(args)) != len(args) or options not in ([], ["--compact"], ["--auto"]):
-            raise Fault("invalid_arguments", "Use --mcp [--auto|--compact] [--allow-writes] [--allow-tests]")
+            raise Fault("invalid_arguments", "Use --mcp [--auto|--compact] [--allow-writes] [--allow-tests] [--exec=MODE]")
         mode, start, words = "mcp", translate(drives, current), []
     else:
         mode, start, words = ("status", "1/", []) if args == ["--status"] else configure(args, current, drives)
@@ -134,7 +148,7 @@ def run(drives, current, args, channel, language=None):
             from .mcp import serve
 
             return serve(engine, options[0][2:] if options else "brief",
-                         allow_writes=allow_writes, allow_tests=allow_tests)
+                         allow_writes=allow_writes, allow_tests=allow_tests, execution=execution)
         if mode == "session":
             from .session import Session
 

@@ -23020,32 +23020,32 @@ SAMPLES = {
     "append text to": "append text to app.log from input",
     "apply patch": "apply patch fix.diff to project as a preview",
     "apply plan": "apply plan P7",
-    "calculate": 'calculate "28 + 33 + 5"',
+    "calculate": "calculate '28 + 33 + 5'",
     "cancel request": "cancel request R9",
     "show receipt for": "show receipt for append42",
     "forget receipt for": "forget receipt for append42 permanently",
     "change tier": "change tier to saved tier project",
-    "check connection to": 'check connection to "https://example.org" up to 5 seconds',
-    "check directive": 'check directive "read app.log from 2 to 3"',
+    "check connection to": "check connection to 'https://example.org' up to 5 seconds",
+    "check directive": "check directive 'read app.log from 2 to 3'",
     "check file": "check file app.log",
     "check json": "check json config.json",
     "check path": "check path settings.json for writing",
-    "check recipe": 'check recipe "check sources"',
+    "check recipe": "check recipe 'check sources'",
     "check syntax": "check syntax project",
     "check tier": "check tier build",
     "compare": "compare project with reference showing names only",
     "convert": "convert notes.txt to utf8 with windows line endings",
     "copy": "copy app.log to archive/next.log as a preview",
-    "count": 'read events.jsonl as records then where level is "error" then count',
+    "count": "read events.jsonl as records then where level is 'error' then count",
     "create": "create test.txt",
     "create tier": "create tier work/inbox/ready with parents",
     "delete": "delete *.tmp as a preview",
     "discard plan": "discard plan P7",
-    "download": 'download "https://example.org/release.zip" to release.zip',
-    "explain": 'explain "copy *.log to archive"',
+    "download": "download 'https://example.org/release.zip' to release.zip",
+    "explain": "explain 'copy *.log to archive'",
     "explain access to": "explain access to project for writing",
-    "find definition": 'find definition "syntaxpaths" in project',
-    "find references to": 'find references to "syntaxpaths" in project',
+    "find definition": "find definition 'syntaxpaths' in project",
+    "find references to": "find references to 'syntaxpaths' in project",
     "follow": "follow app.log for 30 seconds",
     "follow log": "follow log %1",
     "forget environment": "forget environment BRICK_STUDY",
@@ -23055,7 +23055,7 @@ SAMPLES = {
     "get": "read config.json as json then get deploy.port",
     "hash": "hash app.log",
     "help": "help read",
-    "insert": 'insert "enabled = true" after line 4 in app.conf',
+    "insert": "insert 'enabled = true' after line 4 in app.conf",
     "keep": "list files in work recursively then sort by size descending then take 2 then keep name and size",
     "list changes": "list changes in project since yesterday",
     "list contents of": "list contents of logs.tar",
@@ -23069,20 +23069,20 @@ SAMPLES = {
     "read log": "read log J4 last 50 lines",
     "read next page of": "read next page of R9",
     "read service log": "read service log audio last 30 lines",
-    "receive": 'receive "https://example.org/status" as json up to 10 seconds',
+    "receive": "receive 'https://example.org/status' as json up to 10 seconds",
     "remember this tier as": "remember this tier as project",
     "remove duplicates": "search FAIL in archive then keep name then remove duplicates",
     "remove lines": "remove lines 10 to 14 from app.conf",
-    "rename files in": 'rename files in reports replacing "draft" with "final" as a preview',
-    "replace": 'replace "port = 7001" with "port = 7002" in project matching "*.py" once per file as a preview',
+    "rename files in": "rename files in reports replacing 'draft' with 'final' as a preview",
+    "replace": "replace 'port = 7001' with 'port = 7002' in project matching '*.py' once per file as a preview",
     "replace lines": "replace lines 10 to 14 in app.conf from input",
     "restore id": "restore id R42 to recovered",
-    "run recipe": 'run recipe "check sources" with folder project',
-    "run tests in": 'run tests in project matching "search" up to 2 minutes',
-    "save as": 'search "timeout" in logs then keep text then save as timeouts.txt',
+    "run recipe": "run recipe 'check sources' with folder project",
+    "run tests in": "run tests in project matching 'search' up to 2 minutes",
+    "save as": "search 'timeout' in logs then keep text then save as timeouts.txt",
     "save text to": "save text to notes.txt from input",
-    "search files": 'search files "*.txt" in work',
-    "set environment": 'set environment BRICK_STUDY to "test"',
+    "search files": "search files '*.txt' in work",
+    "set environment": "set environment BRICK_STUDY to 'test'",
     "show change": "show change C8",
     "show changes in plan": "show changes in plan P7",
     "show dependencies of": "show dependencies of software.py",
@@ -23098,7 +23098,7 @@ SAMPLES = {
     "show space on drive": "show space on drive 1",
     "show time": "show time in UTC",
     "show value": "read unicode.txt as text then remember as greeting then show value greeting twice",
-    "sort by": 'search "timeout" in logs then count by file then sort by count descending',
+    "sort by": "search 'timeout' in logs then count by file then sort by count descending",
     "stop operation": "stop operation J4",
     "sum": "read costs.csv as a table then sum credits",
     "sync": "sync project to backup keeping extra files as a preview",
@@ -23108,10 +23108,10 @@ SAMPLES = {
     "wait for": "wait for J4 up to 2 minutes",
     "watch": "watch app.log for changes for 2 minutes",
     "watch system performance": "watch system performance every 2 seconds for 1 minute",
-    "write": 'write "ready" to a.txt and b.txt and c.txt as lines',
-    "write in": 'write in "release ready" test.txt',
-    "search tiers": 'search tiers "settings" in project',
-    "search names": 'search names "readme" in project',
+    "write": "write 'ready' to a.txt and b.txt and c.txt as lines",
+    "write in": "write in 'release ready' test.txt",
+    "search tiers": "search tiers 'settings' in project",
+    "search names": "search names 'readme' in project",
     "rename": "rename draft.txt to final.txt as a preview",
     "copy tier": "copy tier project to backup as a preview",
     "move tier": "move tier project to backup as a preview",
@@ -23132,8 +23132,8 @@ SAMPLES = {
     "minimum": "list files then minimum size",
     "maximum": "list files then maximum size",
     "group by": "search FAIL in logs then group by file",
-    "split text at": 'read lines.txt then split text at ","',
-    "join lines with": 'read names.txt then join lines with ", "',
+    "split text at": "read lines.txt then split text at ','",
+    "join lines with": "read names.txt then join lines with ', '",
     "trim spaces": "read names.txt then trim spaces",
     "number lines": "read names.txt then number lines",
     "join with value": "read tasks.csv as a table then join with value owners on id",
@@ -23142,7 +23142,7 @@ SAMPLES = {
     "copy to clipboard": "list files then keep name then copy to clipboard",
     "remember as": "read names.txt then remember as names",
     "forget value": "forget value names",
-    "save recipe": 'save recipe "check sources" from input',
+    "save recipe": "save recipe 'check sources' from input",
     "stop run": "stop run J4",
     "software details": "software details brick",
     "system driver details": "system driver details audio",
@@ -23624,7 +23624,7 @@ QUERY_GUIDE = {
         "read invoices.csv as csv then treat hours as an integer",
         "read invoices.csv as csv then summarize by country giving count and total amount",
         "read audit.log then extract words 3 and 4 as user and owner then where user equals field owner",
-        'read audit.log then extract columns 1 and 2 separated by "|" as date and service',
+        "read audit.log then extract columns 1 and 2 separated by '|' as date and service",
     ],
 }
 
@@ -23868,7 +23868,7 @@ def entries(original=(), *, windows=False):
         levels = ("up to {depth:natural} levels", "up to {depth:natural} level")
         add(name, ("", PATH), levels if name.endswith("s") else (), "path")
     for name in ("list files", "list tiers"):
-        add(name, ("", "in " + PATH), SCOPE, "path", examples=(name + ' in src recursively matching "*.py"',))
+        add(name, ("", "in " + PATH), SCOPE, "path", examples=(name + " in src recursively matching '*.py'",))
     for name in ("check file", "check tier", "check path"):
         forms = ("", PATH) if windows and name == "check tier" else PATH
         add(name, forms, ("for writing @writing",), "predicate")
@@ -23964,10 +23964,10 @@ def entries(original=(), *, windows=False):
         ),
         "match",
         examples=(
-            'search "timeout" in logs with 2 lines around',
-            'search "timeout" in logs text files only',
-            'search "timeout" in app.log last 100 complete lines',
-            'search "5[0-9][0-9]$" in app.log as a pattern',
+            "search 'timeout' in logs with 2 lines around",
+            "search 'timeout' in logs text files only",
+            "search 'timeout' in app.log last 100 complete lines",
+            "search '5[0-9][0-9]$' in app.log as a pattern",
         ),
     )
     add("watch", PATH + " for changes", DURATION, "event")
@@ -24133,7 +24133,7 @@ def entries(original=(), *, windows=False):
     query(
         "extract columns",
         "{positions:fields} separated by {separator:word} as {names:fields}",
-        'read app.log then extract columns 2 and 4 separated by "|" as service and status',
+        "read app.log then extract columns 2 and 4 separated by '|' as service and status",
         "Name delimited columns by position, preserving empty cells.",
     )
     query(
@@ -24199,12 +24199,13 @@ def entries(original=(), *, windows=False):
         ),
         "operation",
         effect="launch",
-        examples=("run software.py behind", 'run software.py "two words" behind'),
+        examples=("run software.py behind", "run software.py 'two words' behind"),
     )
     add("wait for", TARGET, TIME, "operation")
     add("operation details", TARGET, output="operation")
-    add("read log", TARGET, ("last {last:int} lines",), "log")
-    add("read its log", output="log", accepts=("operation",))
+    log_format = ("as {format:word}",) if windows else ()
+    add("read log", TARGET, ("last {last:int} lines", *log_format), "log")
+    add("read its log", clauses=log_format, output="log", accepts=("operation",))
     add("follow log", TARGET, DURATION, "log")
     add("stop operation", TARGET, effect="stop")
     add("cancel request", TARGET, effect="stop")
@@ -24218,14 +24219,16 @@ def entries(original=(), *, windows=False):
         family = "windows"
         add("launch windows", ("{tool:word} with {arguments:words}", "{tool:word}"),
             ("in front @front", "in {path:word}", *TIME, "behind @behind"), "operation", effect="launch",
-            description="Run an approved Windows program.",
-            examples=('launch windows python with "--version" in 2/work behind',))
+            aliases=("launch",), description="Run an authorised .exe directly. Quote arguments containing Brick keywords.",
+            examples=("launch windows python with '--version' in 2/work behind",))
+        add("find windows tool", "{tool:word}", description="Resolve one authorised executable without running it.",
+            examples=("find windows tool python",))
         for noun in ("tools", "services", "processes", "disks", "interfaces"):
             add("list windows " + noun, description="List Windows " + noun + ".")
         add("read windows events from", "{channel:word}", ("last {last:int}",),
             description="Read recent Windows event records.", examples=("read windows events from System last 10",))
         add("read windows registry", "{key:word}", description="Read values from a Windows registry key.",
-            examples=('read windows registry "HKCU/Environment"',))
+            examples=("read windows registry 'HKCU/Environment'",))
         add("list windows connections", description="List current TCP endpoints and owning process IDs.")
         add("read windows system", ("", "{kind:word}"), description="Read system, computer, processors or memory information.",
             examples=("read windows system memory",))
@@ -24234,7 +24237,7 @@ def entries(original=(), *, windows=False):
             examples=("stop windows process 1234 started 133555555555555555 as a preview",))
         add("set windows registry", "{key:word} field {field:word} to {value:word}", (PREVIEW,), effect="external",
             description="Set one approved text value in an existing user application key.",
-            examples=('set windows registry "HKCU/Software/Example" field Theme to dark as a preview',))
+            examples=("set windows registry 'HKCU/Software/Example' field Theme to dark as a preview",))
         add("control windows service", "{service:word} {action:word}", (PREVIEW,), effect="external",
             description="Preview or perform an allowed service action.",
             examples=("control windows service Spooler restart as a preview",))
@@ -24461,7 +24464,7 @@ def tokens(text, partial=False, *, comparisons=False):
                 if end > at and (end + 1 == n or text[end + 1].isspace() or text[end + 1] == ";"):
                     value = quote[1] + text[at + 1:end]
                     if len(value) <= 256 and value.isprintable() and ";" not in value:
-                        message += ' Try "' + value.replace('"', '""') + '".'
+                        message += " Try '" + value.replace("'", "''") + "'."
                 raise Fault("invalid_quotation", message, span=[at, at + 1])
             if any(op in word for op in ("&&", "|", '"', "\x60")) or word in ("&", ">>") or (
                 not comparisons and word in (">", "<")
@@ -24643,7 +24646,7 @@ def match(rule, words, reserved=(), *, whole_source=False):
                     if group[0].key == "count" or group[0].key in MEASURE_OPS:
                         conditional = [t.key for t in group[:2]] == ["count", "where"]
                     if conditional:
-                        val[metric] = " ".join('"' + t.text.replace('"', '""') + '"' if t.quoted else t.text
+                        val[metric] = " ".join(quote(t.text) if t.quoted else t.text
                                               for t in group)
                     group = []
                     metric += 1
@@ -24812,7 +24815,7 @@ def parse_args(spec, rest):
         if len(rest) == 5 or rest[5].key in ("matching", "giving", "with", "as", "up", "if", "text", "last"):
             rest = [rest[0], rest[3], rest[4], *rest[1:3], *rest[5:]]
         else:
-            raise Fault("invalid_arguments", 'Put matching case after the path. Try search "TERM" in "PATH" matching case.',
+            raise Fault("invalid_arguments", "Put matching case after the path. Try search 'TERM' in 'PATH' matching case.",
                         span=[rest[1].start, rest[2].end])
     args, upper = {}, len(spec.clauses)
     while rest and spec.clauses:
@@ -31782,7 +31785,7 @@ def explain(ctx, name, a):
             if step.name == "set environment":
                 row["args"] = {"name": step.args["name"], "value": "<redacted>"}
             if policy:
-                row.update(policy.describe(step.spec, step, len(steps)),
+                row.update(policy.describe(step.spec, step, len(steps), chain=steps),
                            group=1 + sum(s.link == "also" for s in steps[:index]), step=index)
             rows.append(row)
         return result(rows, "valid")
@@ -31822,7 +31825,7 @@ def explain(ctx, name, a):
                 schema.update(policy.describe(spec))
                 if spec.name == "run tests in":
                     schema["description"] = "Run approved unittest cases in a disposable project snapshot."
-                    schema["examples"] = ['run tests in tests using unittest matching "test_*.py"']
+                    schema["examples"] = ["run tests in tests using unittest matching 'test_*.py'"]
             if spec.name == "run":
                 schema["runner"] = {
                     "roots": ["1/master/", "1/software/", "mounted volumes"],
@@ -32157,6 +32160,7 @@ def chain(ctx, steps):
         ctx.bound = dict(ctx.versions)
         next_step = steps[index + 1] if index + 1 < len(steps) else None
         ctx.path_fields = None
+        ctx.log_pipeline = next_step is not None and step.name in ("read log", "read its log")
         ctx.search_hints = step.name == "search" and (not next_step or next_step.link == "also")
         ctx.count_matches = (step.name == "search" and not SEARCH_PROJECTIONS & step.args.keys()
                              and can_pipe(step, next_step)
@@ -32181,7 +32185,11 @@ def chain(ctx, steps):
             outcome = dispatch(ctx, step, incoming)
             if not isinstance(outcome, type(output)):
                 raise Fault("missing_result")
-            if can_pipe(step, next_step) and outcome.status == "ok":
+            native_stream = (ctx.log_pipeline and outcome.data.get("operation", "").startswith("WIN")
+                             and next_step.link == "then" and next_step.name in CONSUMERS)
+            if native_stream and next_step.name in ("count", "take") and not next_step.args.get("last"):
+                ctx.large_stream = True
+            if (native_stream or can_pipe(step, next_step)) and outcome.status == "ok":
                 # The next reader pulls rows on demand. A side effect always
                 # follows a fully validated, collected boundary.
                 pipe = Stream(ctx, outcome, base, start, incoming)
@@ -32805,6 +32813,8 @@ def upload(ctx, op, frame):
 
 
 def result_page(ctx, data, rows=200, cursor=None, baseline=None, inspection=None):
+    if data.get("schema") in ("native.v1", "native_bytes.v1") and hasattr(ctx, "native_page"):
+        return ctx.native_page(ctx, data, cursor)
     items = data["items"]
     start = cursor["position"] if cursor else 0
     end, size = start, 0
@@ -33065,7 +33075,8 @@ class Engine:
                 raise Fault("session_limit")
             with self.control_lock:
                 self.seen.add(request_id)
-                ctx.cancel.clear()
+                if not hasattr(ctx, "connector_policy"):
+                    ctx.cancel.clear()
                 self.active = ctx.id = request_id
             if on_start:
                 on_start()
@@ -33102,7 +33113,7 @@ class Engine:
                 if step.get("skipped"):
                     unverified = sum(r.get("unverified_matches", 0) for r in step["skipped"])
                     step.update(usable_matches=step["matches"] - unverified, totals_complete=False,
-                                hint='Add "text files only" before giving or then to aggregate UTF-8 text files.')
+                                hint="Add 'text files only' before giving or then to aggregate UTF-8 text files.")
             skipped = sum(len(s.get("skipped", ())) for s in searches)
             limited = any(s.get("limited") or s.get("exhausted") is False for s in searches)
             response.update(pages_complete=response["complete"], skipped_count=skipped, limited=limited,
@@ -33404,7 +33415,7 @@ LEGACY_READ = {
 
 
 def quote(value):
-    return '"' + value.replace('"', '""') + '"'
+    return "'" + value.replace("'", "''") + "'"
 
 
 def vector(language, name, args):

@@ -6,18 +6,15 @@ import os
 import re
 import socket
 import subprocess
-import threading
-import uuid
+import time
 import winreg
-from pathlib import Path
 
 import windows_brick as brick
 
 from .drives import SYSTEM, k
 from . import administration
 from .files import pinned, translate
-
-MAX = 2**20
+from .executables import Resolver, verified
 
 
 def result(rows=(), code="done", **meta):
@@ -175,149 +172,58 @@ def inventory(name, a):
         raise brick.Fault("provider_unavailable")
 
 
-class Job:
-    """Drain both pipes continuously. Keep at most a MiB per stream."""
-
-    def __init__(self, exe, args, path, timeout):
-        self.id = "WIN" + uuid.uuid4().hex[:16]
-        self.log = {"stdout": bytearray(), "stderr": bytearray()}
-        self.truncated = self.timedout = False
-        self.done = threading.Event()
-        self.proc = subprocess.Popen(
-            [str(exe), *args],
-            executable=str(exe),
-            cwd=path,
-            stdin=subprocess.DEVNULL,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            creationflags=subprocess.CREATE_NO_WINDOW,
-            close_fds=True,
-        )
-        self.job = None
-        try:
-            k.CreateJobObjectW.restype = c.c_void_p
-            self.job = c.c_void_p(k.CreateJobObjectW(None, None))
-            # Kill any descendants if the launcher disappears before watch() can drain them.
-            limits = (c.c_uint * 36)()
-            limits[4] = 0x2000
-            if (
-                not self.job
-                or not k.SetInformationJobObject(self.job, 9, c.byref(limits), c.sizeof(limits))
-                or not k.AssignProcessToJobObject(self.job, c.c_void_p(int(self.proc._handle)))
-            ):
-                raise c.WinError(c.get_last_error())
-        except Exception:
-            self.proc.kill()
-            self.proc.wait()
-            if self.job:
-                k.CloseHandle(self.job)
-            raise
-        self.lock = threading.Lock()
-        threading.Thread(target=self.watch, args=(timeout,), daemon=True).start()
-
-    def drain(self, key):
-        with getattr(self.proc, key) as stream:
-            while block := stream.read1(65536):
-                log = self.log[key]
-                remaining = MAX - len(log)
-                log.extend(block[:remaining])
-                if len(block) > remaining:
-                    self.truncated = True
-
-    def stop(self):
-        with self.lock:
-            if self.job:
-                k.TerminateJobObject(self.job, 1)
-
-    def watch(self, timeout):
-        threads = [threading.Thread(target=self.drain, args=(key,), daemon=True) for key in self.log]
-        try:
-            for thread in threads:
-                thread.start()
-            try:
-                self.proc.wait(timeout)
-            except subprocess.TimeoutExpired:
-                self.timedout = True
-                self.stop()
-                self.proc.wait()
-        finally:
-            with self.lock:
-                k.TerminateJobObject(self.job, 1)
-                k.CloseHandle(self.job)
-                self.job = None
-            for thread in threads:
-                thread.join()
-            self.done.set()
-
-    def report(self, wait=False):
-        if wait:
-            self.done.wait()
-        code = self.proc.returncode
-        state = "running" if not self.done.is_set() else "timed_out" if self.timedout else "exited"
-        row = dict(
-            id=self.id,
-            state=state,
-            exit=code,
-            truncated=self.truncated,
-            **{k: bytes(v).decode("utf-8", "replace") for k, v in self.log.items()},
-        )
-        import base64
-
-        for key, raw in self.log.items():
-            if b"\0" in raw or row[key].encode("utf8") != raw:
-                row[key + "_base64"] = base64.b64encode(raw).decode()
-                row[key] = "[binary output]"
-        reply = result([row], state, operation=self.id)
-        if wait and code:
-            reply.update(
-                status="timed_out" if self.timedout else "failed",
-                code="timed_out" if self.timedout else "nonzero_exit",
-            )
-        return reply
-
-
 class Host:
     def __init__(self, volumes):
         self.volumes = volumes
         self.action = json.loads(os.environ.get("LINTEL_ACTION_GRANT", "{}"))
         self.console = False
-        self.tools = {}
+        from .native_jobs import Budget
+
+        self.resolver = Resolver()
+        self.budget = Budget()
         self.jobs = {}
-        # Only explicitly granted executables can run. Never search the
-        # working directory, take grants from a program or interpret a shell line.
-        for name in os.environ.get("LINTEL_WINDOWS_TOOLS", "").split(";"):
-            if name:
-                path = Path(name)
-                if path.is_absolute() and path.suffix.lower() == ".exe" and path.is_file():
-                    self.tools[path.stem.casefold()] = path.resolve(strict=True)
+
+    def prune(self, reserve=False):
+        now = time.monotonic()
+        for key, job in list(self.jobs.items()):
+            if job.done.is_set() and hasattr(job, "finished") and (
+                now - job.finished >= brick.LIMITS["retention"] or reserve and len(self.jobs) >= 64
+            ):
+                self.jobs.pop(key).close()
+
+    def page(self, ctx, data, cursor):
+        self.prune()
+        job = self.jobs.get(data["items"][0]["id"])
+        if not job:
+            raise brick.Fault("stale_cursor")
+        return job.page(ctx, data, cursor)
 
     def close(self):
         for job in self.jobs.values():
             job.stop()
-            job.done.wait(3)
+            if job.done.wait(3) and hasattr(job, "close"):
+                job.close()
 
     def invoke(self, name, a):
         if name in ("stop windows process", "set windows registry"):
             return administration.apply(self, name, a)
         if name == "list windows tools":
-            return result([dict(name=tool, path=str(path)) for tool, path in self.tools.items()])
+            if self.resolver.mode == "off":
+                raise brick.Fault("execution_disabled", status="denied")
+            return result([dict(name=tool, path=str(path)) for tool, path in self.resolver.grants.items()],
+                          mode=self.resolver.mode)
         if name == "launch windows":
-            exe = self.tools.get(a["tool"].casefold())
-            if not exe:
-                raise brick.Fault(
-                    "tool_not_granted",
-                    "Register the program in LINTEL_WINDOWS_TOOLS first.",
-                    status="denied",
-                )
+            from .native_jobs import Job
+
+            exe, expected = a["_resolved"]
             _, _, path = translate(self.volumes, a["path"])
-            if len(self.jobs) >= 64:
-                self.jobs = {j.id: j for j in self.jobs.values() if not j.done.is_set()}
+            self.prune(reserve=True)
             if sum(not j.done.is_set() for j in self.jobs.values()) >= 4:
                 raise brick.Fault("job_limit")
             front = a.get("front", False)
             if front and (not self.console or a.get("behind")):
                 raise brick.Fault("interactive_console_required")
-            with pinned(path):
+            with pinned(path), verified(exe, expected):
                 if not path.is_dir():
                     raise brick.Fault("not_a_tier")
                 if front:
@@ -326,31 +232,18 @@ class Host:
                     job = ConsoleJob(exe, a.get("arguments", []), path, brick.seconds(a, 60), a["size"])
                     self.jobs[job.id] = job
                     return job.report()
-                job = Job(exe, a.get("arguments", []), path, brick.seconds(a, 60))
+                try:
+                    job = Job(exe, a.get("arguments", []), path, brick.seconds(a, 60),
+                              self.resolver.env, self.budget)
+                except OSError as exc:
+                    code = {740: "elevation_required", 5: "access_denied", 193: "unsupported_executable_type"}
+                    raise brick.Fault(code.get(exc.winerror, "launch_failed"), str(exc)) from exc
             self.jobs[job.id] = job
-            return job.report(not a.get("behind"))
-        if name in (
-            "read log",
-            "follow log",
-            "operation details",
-            "stop operation",
-            "wait for",
-        ):
-            job = self.jobs.get(a["target"])
-            if not job:
-                raise brick.Fault("unknown_operation")
-            if name == "stop operation":
-                job.stop()
-            if name in ("follow log", "wait for", "stop operation"):
-                job.done.wait(brick.seconds(a, 30))
-            if name in ("follow log", "read log"):
-                rows = [
-                    dict(stream=k, text=line)
-                    for k, v in job.log.items()
-                    for line in bytes(v).decode("utf8", "replace").splitlines()
-                ]
-                return result(rows[-a.get("last", 1000) :], "log")
-            return job.report()
+            # Even an immediately completed background launch must return its operation ID.
+            return job.report(not a.get("behind"), details=bool(a.get("behind")))
+        if name == "stop operation":
+            self.jobs[a["target"]].stop()
+            return result()
         if name == "control windows service":
             service, action = a["service"], a["action"]
             if not re.fullmatch(r"[A-Za-z0-9_.-]+", service) or action not in (

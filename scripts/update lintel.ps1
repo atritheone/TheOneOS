@@ -5,6 +5,7 @@ Build and install Lintel from this checkout, then refresh Codex's Brick MCP and 
 .DESCRIPTION
 Run as your usual Windows user after closing Lintel sessions and disconnecting its MCP.
 The current working tree is used, including uncommitted changes. No Git pull is performed.
+Existing MCP execution and project test permissions are preserved.
 .PARAMETER CheckOnly
 Build and verify in isolation and check Codex compatibility without installing or registering.
 .PARAMETER Offline
@@ -86,7 +87,7 @@ function Sync-LintelCodex {
     # Let Lintel validate the entire block before normalising that one default.
     $mode = if ($Preview) { 'preview' } else { 'apply' }
     $integration = @'
-import os, re, subprocess, sys
+import os, re, subprocess, sys, tomllib
 from pathlib import Path
 sys.path.insert(0, sys.argv[1])
 import codex
@@ -104,11 +105,20 @@ except RuntimeError:
         raise
     codex.registration(exe, prepared, False)
 codex.skill_changes(home, False, False)
+def permissions(data):
+    server = tomllib.loads((data or b"").decode("utf-8-sig")).get("mcp_servers", {}).get("lintel", {})
+    args = server.get("args", [])
+    return next((s for s in args if s.startswith("--exec=")), "--exec=off"), "--allow-tests" in args
+
+prior = permissions(prepared)
+print("Preserving", prior[0], "and project tests", prior[1])
 if sys.argv[3] == "apply":
     if prepared != original:
         codex.replace(config, original, prepared)
     try:
         subprocess.run([exe, "--codex"], check=True)
+        if permissions(codex.contents(config)) != prior:
+            raise RuntimeError("Unexpected Lintel permission change during registration.")
     except BaseException:
         if prepared != original:
             codex.replace(config, prepared, original)

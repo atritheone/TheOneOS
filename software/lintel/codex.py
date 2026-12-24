@@ -119,7 +119,7 @@ def replace(path, old, new):
         tmp.unlink(missing_ok=True)
 
 
-def registration(exe, old, remove, allow_tests=None):
+def registration(exe, old, remove, allow_tests=None, execution=None):
     body = (old or b"").decode("utf-8-sig")
     before = tomllib.loads(body)
     current = before.get("mcp_servers", {}).get("lintel")
@@ -133,14 +133,22 @@ def registration(exe, old, remove, allow_tests=None):
             + f'\ndefault_tools_approval_mode = "writes"\ntools.{tool}.approval_mode = "prompt"\n' + end
         )
 
-    with_tests = [*SERVER_ARGS, "--allow-tests"]
+    def options(tests, mode):
+        return [*SERVER_ARGS, *(["--allow-tests"] if tests else []),
+                *([f"--exec={mode}"] if mode != "off" else [])]
+
+    prior = current.get("args", []) if current else []
     if allow_tests is None:
-        allow_tests = bool(current and current.get("args") == with_tests)
-    block = managed(with_tests if allow_tests else SERVER_ARGS, "brick")
+        allow_tests = "--allow-tests" in prior
+    if execution is None:
+        execution = next((mode for mode in ("native", "granted") if f"--exec={mode}" in prior), "off")
+    block = managed(options(allow_tests, execution), "brick")
     settings = tomllib.loads(block)["mcp_servers"]["lintel"]
     legacy = [managed(["--local", "--mcp", *options], "change") for options in ([], ["--compact"], ["--auto"])]
     previous = None
-    for candidate in [managed(SERVER_ARGS, "brick"), managed(with_tests, "brick"), *legacy]:
+    known = [managed(options(tests, mode), "brick")
+             for tests in (False, True) for mode in ("off", "granted", "native")]
+    for candidate in [*known, *legacy]:
         if current == tomllib.loads(candidate)["mcp_servers"]["lintel"]:
             for form in (candidate, candidate.replace("\n", "\r\n")):
                 if body.count(form) == 1:
@@ -214,7 +222,13 @@ def configure(exe, args):
     changes = []
     if not args.remove_skill:
         old = contents(conf)
-        new = registration(exe, old, args.remove, args.allow_tests)
+        new = registration(exe, old, args.remove, args.allow_tests, args.execution)
+        if not args.remove:
+            active = tomllib.loads(new.decode("utf-8-sig"))["mcp_servers"]["lintel"]["args"]
+            mode = next((flag.split("=")[1] for flag in active if flag.startswith("--exec=")), "off")
+            print("MCP executable access:", mode)
+            if mode != "off":
+                print("Selected programs run with Windows user rights, including access outside the project.")
         if old != new:
             changes.append((conf, old, new))
     removing = args.remove or args.remove_skill
@@ -258,10 +272,14 @@ def main(argv=None, default_exe=None):
                       help="opt in to approved project unittest runs via Brick")
     mode.add_argument("--deny-tests", action="store_false", dest="allow_tests", default=None,
                       help="disable project test execution via Brick")
+    parser.add_argument("--exec", dest="execution", choices=("off", "granted", "native"),
+                        help="enable user-level executable access, or disable it with off")
     parser.add_argument(
         "--exe", type=Path, default=default_exe or Path(os.environ["LOCALAPPDATA"]) / "Programs/Lintel" / "bin/lintel.exe"
     )
     args = parser.parse_args(argv)
+    if args.execution and (args.remove or args.remove_skill):
+        parser.error("Cannot configure execution while removing the registration or skill.")
     exe = args.exe.resolve()
     try:
         if not (args.remove or args.remove_skill):

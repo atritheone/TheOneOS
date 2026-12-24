@@ -8,6 +8,7 @@ import sys
 from pathlib import Path
 
 from .drives import k
+from .executables import CONTROLS
 
 MAX = 40 * 1024 * 1024
 
@@ -87,7 +88,7 @@ class Native:
                 copy_files=True,
                 edit_source=True,
                 reducers=files.REDUCERS,
-                tools=sorted(host.tools),
+                tools=sorted(host.resolver.grants),
             )
         elif op == "console_io" and host.console:
             job = host.jobs[args["target"]]
@@ -167,14 +168,45 @@ class Native:
             if target:
                 self.call("windows", name="stop operation", args={"target": target})
 
+    def operation(self, ctx, name, target, args):
+        self.host.prune()
+        job = self.host.jobs.get(target)
+        if not job or not hasattr(job, "finished"):
+            raise brick.Fault("unknown_operation")
+        if name == "stop operation":
+            job.stop()
+        if name in ("wait for", "follow log", "stop operation"):
+            end = time.monotonic() + brick.seconds(args)
+            while not job.done.is_set() and time.monotonic() < end:
+                ctx.tick()
+                if name == "follow log" and job.length != job.offset:
+                    break
+                job.done.wait(0.04)
+        if name in ("read its log", "read log", "follow log"):
+            return job.logs(ctx, args, follow=name == "follow log")
+        return brick.Result(**job.report(details=name == "operation details"))
+
     def provide(self, ctx, step, args, incoming):
         name = step.name
+        ctx.native_page = self.host.page
+        if name == "find windows tool":
+            exe, _, _ = self.host.resolver.prepare(ctx, args)
+            return brick.result([dict(name=exe.stem, path=str(exe))], "resolved")
         if step.spec.family == "windows":
             request = dict(args)
             if name == "launch windows":
+                if hasattr(ctx, "connector_policy"):
+                    prepared = getattr(ctx, "prepared_launch", None)
+                    if not prepared or prepared[0] is not step or getattr(ctx, "disconnected", False):
+                        raise brick.Fault("launch_not_authorised", status="denied")
+                    exe, cwd, expected = prepared[1]
+                    ctx.prepared_launch = None
+                else:
+                    exe, cwd, expected = self.host.resolver.prepare(ctx, args)
+                request["_resolved"] = (exe, expected)
                 if args.get("front") and (not ctx.gui or args.get("behind")):
                     raise brick.Fault("interactive_console_required")
-                request["path"] = ctx.display(ctx.resolve(args.get("path", ".")))
+                request["path"] = ctx.display(cwd)
                 if args.get("front"):
                     return self.console_job(ctx, request)
                 if not args.get("behind"):
@@ -187,18 +219,22 @@ class Native:
                             if job is not None:
                                 return brick.Result(**job)
                     except brick.Fault:
-                        self.call("windows", name="stop operation", args={"target": target})
+                        self.host.jobs[target].stop("cancelled")
                         raise
             return brick.Result(**self.call("windows", name=name, args=request))
-        if name in (
-            "wait for",
-            "read log",
-            "follow log",
-            "operation details",
-            "stop operation",
-        ):
-            if str(args.get("target", "")).startswith("WIN"):
-                return brick.Result(**self.call("windows", name=name, args=args))
+        if name == "session operations" and (hasattr(ctx, "connector_policy") or self.host.jobs):
+            self.host.prune()
+            rows = [j.report(details=True)["items"][0] for j in self.host.jobs.values() if hasattr(j, "finished")]
+            if not hasattr(ctx, "connector_policy"):
+                rows.extend(brick.job_request(ctx, "list")["jobs"])
+            return brick.result(rows, "operations")
+        if name in CONTROLS or name == "read its log":
+            target = args.get("target")
+            if name == "read its log" or args.get("it"):
+                if len(incoming) == 1:
+                    target = incoming[0].get("id")
+            if str(target).startswith("WIN") or hasattr(ctx, "connector_policy"):
+                return self.operation(ctx, name, target, args)
         if "complete_lines" in args:
             return NotImplemented
         if (

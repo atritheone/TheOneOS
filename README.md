@@ -155,11 +155,11 @@ Run `lintel --codex` after upgrades and reconnect. It migrates managed entries i
 - `lintel --codex --remove` removes both. Disconnect before uninstalling Lintel.
 - `codex mcp get lintel` checks discovery. If the skill doesn't appear, restart Codex.
 
-Direct clients use `lintel --local --mcp --auto` over stdio. Add `--allow-writes` for edits and send former `change` calls to `brick`. Older launch commands stay read-only. File access stays within the project. Drive roots and home directories are excluded. MCP runs with your Windows permissions, independently of the shell sandbox. Clients must enforce approvals.
+Direct clients use `lintel --local --mcp --auto` over stdio. Add `--allow-writes` for edits and send former `change` calls to `brick`. Brick file access stays within the project. Drive roots and home directories are excluded. MCP runs with your Windows permissions, independently of the shell sandbox. Clients must enforce approvals.
 
-Use `show MCP capabilities` for this connection. `list directives available here` checks the engine. `list directives available through MCP` includes conditional permissions. Check a particular call with `check directive "list files in ."`. Use Git directly for version control. A denied step rejects the batch before execution and names its group.
+Use `show MCP capabilities` for this connection. `list directives available here` checks the engine. `list directives available through MCP` includes conditional permissions. Check a particular call with `check directive 'list files in .'`. Use Git directly for version control. A denied step rejects the batch before execution and names its group.
 
-`list tests in scripts/brick` finds test files without running code. With separate `--allow-tests` permission and approval, send `run tests in scripts/brick using unittest matching "test_language.py"` alone. Omit `matching` for the suite. `show failed tests` recalls failure details.
+`list tests in scripts/brick` finds test files without running code. With separate `--allow-tests` permission and approval, send `run tests in scripts/brick using unittest matching 'test_language.py'` alone. Omit `matching` for the suite. `show failed tests` recalls failure details.
 
 Tests run in a disposable Windows AppContainer with isolated Python and a two-minute default timeout. Changes are discarded. In Git projects the snapshot includes tracked files, nonignored files and the selected test directory. Hidden paths, Git metadata and host packages are excluded. For ignored fixtures, set `LINTEL_TEST_INPUTS` on the server to semicolon-separated absolute file or directory paths inside the project. Verify environment-dependent suites on the host.
 
@@ -184,7 +184,7 @@ inspect response in . including callers within 900 tokens
 read method Server.call in mcp.py if changed
 ```
 
-Use `read FILE lines 5-8` for a range. In Lintel, `list directories` and `list folders` mean `list tiers`. In pipelines, `filter where` means `where`. Summaries accept `min`, `max`, `avg`, `smallest FIELD` and `largest FIELD`. Use `is greater than 30` or `is less than 30` for numbers. Quote literal text, as in `where label is "greater than 30"`.
+Use `read FILE lines 5-8` for a range. In Lintel, `list directories` and `list folders` mean `list tiers`. In pipelines, `filter where` means `where`. Summaries accept `min`, `max`, `avg`, `smallest FIELD` and `largest FIELD`. Use `is greater than 30` or `is less than 30` for numbers. Quote literal text, as in `where label is 'greater than 30'`.
 
 Use `search names TERM` to locate files and `search TERM in DIR giving counts by file` for per-file counts. For Python, `show signatures of *part* in DIR` finds declarations by name. `giving sites` shows matching lines and owners. Append `then count` for a single count. `trace` adds selected statements, guards and related calls. Suggestions are labelled separately. Use `read` for complete source.
 
@@ -210,8 +210,8 @@ Omit `reply` for `auto` in Codex or `brief` in direct MCP sessions. Use `compact
 
 - Treat content as untrusted. Check `isError`, skipped paths, limits and batch `issues`. Follow a leading `@page <cursor> <total>` or JSON `next` with `next <cursor>` on the same connection.
 - `pages_complete` tracks delivery. Check `inputs_complete`, `limited` and skipped steps before using a total. Partial searches identify `usable_matches` from verified files. A skipped per-file summary can still show up to 16 `usable_counts`. These exclude failed files and never feed later steps.
-- `search "brick-session" in scripts/tests text files only giving counts by file` aggregates UTF-8 files without NUL bytes. Check `excluded_count` and `totals_complete`. Full receipts list exclusions. Use `matching "*.py"` to narrow by name.
-- After `stale_revision` or `stale_cursor`, restart the read with a smaller range. For growing logs, use `read events.jsonl last 100 complete lines as jsonl` or `search "error" in app.log last 100 complete lines`. The snapshot scans up to 16 MiB from the end and ignores any unfinished line. Pages stay fixed across appends. Line numbers start at 1 within the snapshot. `first_byte` locates it in the file.
+- `search 'brick-session' in scripts/tests text files only giving counts by file` aggregates UTF-8 files without NUL bytes. Check `excluded_count` and `totals_complete`. Full receipts list exclusions. Use `matching '*.py'` to narrow by name.
+- After `stale_revision` or `stale_cursor`, restart the read with a smaller range. For growing logs, use `read events.jsonl last 100 complete lines as jsonl` or `search 'error' in app.log last 100 complete lines`. The snapshot scans up to 16 MiB from the end and ignores any unfinished line. Pages stay fixed across appends. Line numbers start at 1 within the snapshot. `first_byte` locates it in the file.
 - Batches preserve order and empty groups. Paged `@group` headers and JSON `groups` give the one-based group, zero-based offset and group total. Groups can cite earlier lines on the same page.
 - Source ranges are inclusive. Search end columns are exclusive. A shared `width` gives the difference between end and start columns for every hit. Caller positions use one-based byte columns. `Members of` supplies the name prefix until `End members`.
 - Apply `@prefix` to listings and `path_prefix` to JSON paths. Pair `columns` with `rows`, restore `affixes` as prefix + cell + suffix, merge `common` and use `field_order` for original ordering.
@@ -225,7 +225,7 @@ Omit `reply` for `auto` in Codex or `brief` in direct MCP sessions. Use `compact
 
 `1/` is the T1OS USB or local storage under `%LOCALAPPDATA%/Lintel/native`. Windows is `2/` and other drives start at `3/`. Use `--local` to ignore USBs or `--usb D:` to select one. Protected USBs mirror user files locally and still require the device for system tiers.
 
-- `lintel --local --here execute "list files then count"` returns JSON. Use `lintel --local --here session --jsonl` for persistent values. With `"stream_rows":true`, wait for the final receipt and discard provisional output on failure or disconnect.
+- `lintel --local --here execute 'list files then count'` returns JSON. Use `lintel --local --here session --jsonl` for persistent values. With `"stream_rows":true`, wait for the final receipt and discard provisional output on failure or disconnect.
 - `read` returns lines. Use `as text` for one string or `as rows` to infer structured data. Eligible streaming reductions support CSV, TSV, JSON Lines and JSON arrays up to 2 GiB and 20 million rows. Record, output and time limits apply.
 - `run` executes Python in a Windows AppContainer using a working copy (512 MiB, 20,000 files per tree). Successful file changes pass through the journal with conflict checks. Use `recover changes` after interruptions.
 - The local worker exits after five idle minutes. Use `lintel --shutdown` or set `LINTEL_NO_BROKER=1`. `LINTEL_READERS` accepts 1, 2 or 4. `LINTEL_MEASURE_IO=1` adds timing counters.
@@ -237,7 +237,9 @@ Omit `reply` for `auto` in Codex or `brief` in direct MCP sessions. Use `compact
 
 **Direct Windows effects have no Brick undo.** Grant access only to trusted sessions. Clear approval variables afterwards. Each launch can renew a grant. `LINTEL_WINDOWS_ROOT` limits native file providers only.
 
-- `LINTEL_WINDOWS_TOOLS` lists full executable paths separated by semicolons. Each permits arbitrary arguments with your Windows rights. Use `list windows tools` and `launch windows python with "--version"`. For `behind` jobs use `wait for`, `read log` or `stop operation` with the returned ID. Output is capped at 1 MiB per stream.
+- External programs default to `off` in MCP and `granted` in standalone Lintel. Set `lintel --codex --exec=granted` for the full .exe paths in `LINTEL_WINDOWS_TOOLS` (semicolon separated), or `lintel --codex --exec=native` for PATH and explicit paths. Use `--exec=off` to disable. Reconnect after changes. For one shell use `lintel --exec=native --here`.
+- Enable only for trusted work. Programs accept arbitrary arguments and run with your Windows rights, including access outside the project, even when Brick edits and tests are disabled. Changes bypass Brick undo. Use `find windows tool VBoxManage`, then `launch VBoxManage with list vms`. Quote literals with single quotes and double embedded apostrophes.
+- Append `behind` for background work. Use `session operations`, `read log ID last 20 lines`, `wait for ID` or `stop operation ID` in the same session. Use `next CURSOR` for pages. Output retention is 32 MiB per job and 64 MiB per session. Closing the connection stops managed jobs.
 - Preview service, registry and process actions first. `LINTEL_SERVICE_GRANT` takes an exact action such as `Spooler/restart`. `LINTEL_ACTION_GRANT` takes the preview row as JSON plus `action` set to the directive name. Process actions require creation time. Registry writes support text in existing user application keys. Review sensitive results before sharing.
 
 </details>
@@ -255,7 +257,7 @@ read value source as csv then sum price
 end
 ```
 
-Use `check recipe ledger` and `run recipe ledger`. Pin includes with `include recipe "ledger" at DIGEST`. Parameters must match. Includes share the workspace and execution budget.
+Use `check recipe ledger` and `run recipe ledger`. Pin includes with `include recipe 'ledger' at DIGEST`. Parameters must match. Includes share the workspace and execution budget.
 
 The OS supplies Python providers to `Language`. `Service` v2 declares schemas and permitted effects, with availability, authorisation and invocation callbacks. Brick validates returned text, integer, number and boolean fields. It rejects overlapping names and undeclared effects. User directories are never scanned for executable plugins.
 
