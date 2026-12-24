@@ -1,6 +1,5 @@
 """Local stdio MCP transport for a single project-bound Brick engine."""
 
-import json
 import os
 import queue
 import secrets
@@ -15,6 +14,7 @@ import windows_brick as brick
 from .compact import native_output, page_rows, project
 from .context import BEHAVIOR, SourcePool
 from .executables import CONTROLS, DISCOVERY, MODES
+from .presentation import execution, rejection
 from .render import PagePlan, render
 from .session import decode
 
@@ -148,15 +148,22 @@ def tool(allow_writes, allow_tests=False, execution="off"):
     }
 
 
-def response(value, error=False, *, compact=False, auto=False, undo=None, reuse=None):
-    if compact:
+def response(value, error=False, *, compact=False, auto=False, undo=None, reuse=None, references=None):
+    if auto and value.get("executed") is False:
+        text = rejection(value) or brick.encode(value)
+    elif compact:
         try:
             native = native_output(value, auto)
             if native is not None:
-                text = native.encode() if isinstance(native, str) else brick.encode(native)
+                text = (execution(native, value) if auto else None) or brick.encode(native)
             else:
-                view = value if auto and "groups" in value else project(value, undo)
-                text = (render(value, view, reuse) if auto else None) or brick.encode(view)
+                display = value
+                if auto and references:
+                    display, undo = references.present(value, undo)
+                view = display if auto and "groups" in display else project(display, undo)
+                text = render(display, view, reuse) if auto else None
+                if text is None:
+                    text = brick.encode(value if view is display else view)
         except (KeyError, IndexError, TypeError, ValueError, AttributeError):
             # A new provider shape must never obscure a completed transaction.
             text = brick.encode(value)
@@ -213,30 +220,21 @@ class References:
         # Parsed plans may be cached and must remain immutable.
         return replace(step, args=dict(step.args, target=self.targets[target]))
 
-    def present(self, packet, result):
-        # Never rewrite provider data, full receipts or uncertain outcomes.
-        if "pending_changes" in result or result.get("receipt_error"):
-            return
-        edit = result["code"] == "committed" and result["status"] == "ok"
-        if not edit and result["status"] not in ("failed", "denied", "partial"):
-            return
-        content = packet["content"][0]
-        if not content["text"].startswith("{"):
-            return
-        view = json.loads(content["text"])
-        if (not isinstance(view, dict) or "steps" in view or view.get("id") != result.get("id") or not result.get("id")
-                or view.get("code") == "response_too_large"):
-            return
-        if edit:
-            if not view.get("reversible") or not view.get("change"):
-                return
-            for key in ("change", "undone"):
-                if view.get(key):
-                    view[key] = self.short(view[key], "c")
-        elif not ("error" in view or "issues" in view or "skipped" in view):
-            return
-        view["id"] = self.short(view["id"], "q")
-        content["text"] = brick.encode(view).decode()
+    def present(self, result, undo):
+        """Alias only trusted receipt fields. Never parse or rewrite rendered text."""
+        if "pending_changes" in result or result.get("receipt_error") or not result.get("id"):
+            return result, undo
+        steps = result["steps"]
+        if result["code"] == "committed" and len(steps) == 1 and steps[0].get("reversible"):
+            step = steps[0]
+            if not step.get("change") or result["status"] != "ok":
+                return result, undo
+            steps = [dict(step, change=self.short(step["change"], "c"))]
+            if undo:
+                undo = self.short(undo, "c")
+        elif result["status"] not in ("failed", "denied", "partial"):
+            return result, undo
+        return dict(result, steps=steps, id=self.short(result["id"], "q")), undo
 
 
 class Policy:
@@ -413,8 +411,9 @@ class Server:
                         "standalone_test_required": "Run tests separately without reuse.",
                         "session_change_required": "Use a change ID from this connection.",
                     }.get(reason, "Check show MCP capabilities and show requirements for this directive.")
-                    return response(dict(code="not_allowed", directive=step.name, group=group, step=i,
-                                         span=step.span, reason=reason, message=message, executed=False), True)
+                    denial = dict(code="not_allowed", directive=step.name, group=group, step=i,
+                                  span=step.span, reason=reason, message=message, executed=False)
+                    return response(denial, True, auto=reply in ("auto", "reuse"))
                 try:
                     brick.validate_pattern(step)
                 except brick.Fault as exc:
@@ -453,14 +452,14 @@ class Server:
                 original = result["items"][0]
                 if original.get("status") == "ok" and "id" in original and "pending_changes" not in original:
                     result = dict(result, items=[dict(original, id=self.references.short(original["id"], "q"))])
-            packet = response(result, result["status"] != "ok", compact=compact, auto=auto, undo=undo, reuse=reuse)
-            if auto:
-                self.references.present(packet, result)
+            packet = response(result, result["status"] != "ok", compact=compact, auto=auto, undo=undo,
+                              reuse=reuse, references=self.references)
             inspections.delivered(cursor, not packet["isError"])
             return packet
         except brick.Fault as exc:
             fields = {k: v for k, v in exc.fields.items() if k in ("span", "column", "step", "group", "directive")}
-            return response(dict(code=exc.code, message=str(exc), executed=False, **fields), True)
+            return response(dict(code=exc.code, message=str(exc), executed=False, **fields), True,
+                            auto=reply in ("auto", "reuse"))
 
     def receive(self):
         # Keep a private buffered reader so process shutdown never contends

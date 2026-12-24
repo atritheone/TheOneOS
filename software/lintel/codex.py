@@ -40,10 +40,10 @@ def probe(exe):
                     raise RuntimeError("Invalid MCP response")
                 return reply["result"]
 
-            def call(command, uid, *, denied=False):
+            def call(command, uid, *, denied=False, reply=None):
                 result = send(
                     "tools/call",
-                    {"name": "brick", "arguments": {"directive": command}},
+                    {"name": "brick", "arguments": {"directive": command, **({"reply": reply} if reply else {})}},
                     uid,
                 )
                 if result.get("isError", False) != denied:
@@ -73,7 +73,7 @@ def probe(exe):
             call("ct demo", 10)
             if not call("tier", 11).endswith("/demo"):
                 raise RuntimeError("Session lost current tier")
-            answer = json.loads(call("create test.txt", 12))
+            answer = json.loads(call("create test.txt", 12, reply="compact"))
             if not (work / "demo/test.txt").is_file():
                 raise RuntimeError("Missing change")
             call("undo change " + answer["change"], 13)

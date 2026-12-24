@@ -10,14 +10,11 @@ from itertools import groupby
 
 import windows_brick as brick
 
-from .compact import PROJECTS, STEP, collection, partial, project, relative, sliced
+from .compact import PROJECTS, STEP, collection, dependencies, partial, project, relative, sliced
+from . import diagnostics
+from .presentation import CONTROL, UNSAFE, capabilities, fields, help_entry, safe, table, validation
 
 SOURCE = {"read", "read definition", "read class", "read method"}
-UNSAFE = re.compile(r"[\x00-\x1f\x7f-\x9f\u2028\u2029\u202a-\u202e\u2066-\u2069]")
-
-
-def safe(s):
-    return isinstance(s, str) and s and s == s.strip() and not UNSAFE.search(s)
 
 
 PIECES = re.compile(r"[_. /]?[A-Z]?[a-z]+|[_. /]?[A-Z]+|[0-9]{1,3}|[^\W\d_a-zA-Z]+|"
@@ -176,7 +173,7 @@ def locations(rows, cwd):
                 str(r["line"]) if fixed else f'{r["line"]}:{r["column"]}' for r in entries
             ))
         if len(spans) == 1:
-            output.append(f"{label}:{spans[0]}")
+            output.append(f"{label} - {spans[0]}")
         else:
             output.extend([label, *spans])
     plain = "\n".join(output)
@@ -221,10 +218,11 @@ def lines(rows, step):
     first = rows[0]["line"]
     if not safe(path) or not all(
         set(r) == {"line", "name", "text"} and r["line"] == first + i and r["name"] == rows[0]["name"]
-        and not UNSAFE.search(r["text"].replace("\t", "")) for i, r in enumerate(rows)
+        and not CONTROL.search(r["text"]) and not UNSAFE.search(r["text"].replace("\t", ""))
+        for i, r in enumerate(rows)
     ):
         return None
-    body = "\n".join(f'{r["line"]}:{r["text"]}' if step.get("numbered") else r["text"] for r in rows)
+    body = "\n".join(f'{r["line"]} - {r["text"]}' if step.get("numbered") else r["text"] for r in rows)
     return f'{path} {first}-{first + len(rows) - 1}\n{body}'
 
 
@@ -240,19 +238,20 @@ def matches(rows, cwd, seen=None):
         window, hits = {}, {}
         for row in group:
             n = row["line"]
-            if n in hits:
+            if n in hits and hits[n] == "":
                 return None
             if header:
-                hits[n] = "" if fixed else f':{row["column"]}'
+                hit = "" if fixed else f':{row["column"]}'
             else:
-                hits[n] = f':{row["column"]}-{row["end_column"]}'
+                hit = f':{row["column"]}-{row["end_column"]}'
+            hits[n] = hits[n] + "," + hit[1:] if n in hits else hit
             for i, text in enumerate([*row["before"], row["text"], *row["after"]], n - len(row["before"])):
-                if window.setdefault(i, text) != text or UNSAFE.search(text.replace("\t", "")):
+                if window.setdefault(i, text) != text or CONTROL.search(text) or UNSAFE.search(text.replace("\t", "")):
                     return None
         for n, text in sorted(window.items()):
             if seen and (path, n) in seen:
                 text = "@seen"
-            output.append(f"{n}{hits[n]}:{text}" if n in hits else f"{n} {text}")
+            output.append(f"{n}{hits[n]} - {text}" if n in hits else f"{n} {text}")
     return "\n".join(output)
 
 
@@ -329,28 +328,6 @@ def metadata(view):
     return dict(view, affixes=affixes, rows=shortened)
 
 
-def table(rows):
-    keys = list(rows[0])
-    if not keys or not all(safe(k) for k in keys):
-        return None
-    output = ["\t".join(keys)]
-    for r in rows:
-        if list(r) != keys:
-            return None
-        cells = []
-        for v in r.values():
-            if type(v) in (int, float):
-                cells.append(str(v))
-            elif safe(v) and v.casefold() not in ("true", "false", "null") and not re.fullmatch(
-                r"[+-]?(?:\d+\.?\d*|\.\d+)(?:[eE][+-]?\d+)?", v
-            ):
-                cells.append(v)
-            else:
-                return None
-        output.append("\t".join(cells))
-    return "\n".join(output)
-
-
 def line_runs(numbers):
     """Group consecutive lines without treating gaps as delivered."""
     last = None
@@ -406,11 +383,11 @@ def sites(rows, cwd, trace, step=None, sources=None, seen=None):
                 for r in group:
                     if UNSAFE.search(r["text"].replace("\t", "")):
                         return None
-                    out.append(f'{mark}{r["line"]}:{r["text"]}')
+                    out.append(f'{mark}{r["line"]} - {r["text"]}')
                     for line, text in enumerate(r.get("continuation", ()), r["line"] + 1):
                         if UNSAFE.search(text.replace("\t", "")):
                             return None
-                        out.append(f"+{line}:{text}")
+                        out.append(f"+{line} - {text}")
     return "\n".join(out)
 
 
@@ -446,7 +423,7 @@ def context_rows(rows, cwd, code):
         else:
             previous = None
             for row in group:
-                if UNSAFE.search(row["text"].replace("\t", "")):
+                if CONTROL.search(row["text"]) or UNSAFE.search(row["text"].replace("\t", "")):
                     return None
                 if previous is None or previous + 1 != row["line"]:
                     header = len(out)
@@ -462,41 +439,119 @@ def help_text(rows, code):
     if code == "examples":
         return "\n".join(r["example"] for r in rows)
     if code == "catalogue" and rows:
-        # Generated IDs are predictable. Keep irregular catalogues in JSON.
+        # Keep each ID explicit when more than one provider is present.
         prefix = rows[0]["id"].partition(".")[0]
+        shared = all(r["id"] == prefix + "." + r["name"].replace(" ", "_") for r in rows)
         fields = {"id", "name", "effect", "returns", "category", "available", "aliases"}
         header = "name\teffect\treturns\tcategory\tavailable\taliases"
         if "mcp" in rows[0]:
             fields.add("mcp")
             header += "\tmcp\treason"
-        lines = [f"IDs: {prefix}.name_with_underscores", header]
+        lines = [f"IDs - {prefix}.name_with_underscores", header] if shared else ["id\t" + header]
         for row in rows:
-            if set(row) - {"reason"} != fields or row["id"] != prefix + "." + row["name"].replace(" ", "_"):
+            if set(row) - {"reason"} != fields or not safe(row["id"]):
                 return None
             values = [row[k] for k in ("name", "effect", "returns", "category")]
+            if not shared:
+                values.insert(0, row["id"])
             policy = [row["mcp"], row.get("reason", "-")] if "mcp" in fields else []
             if not all(map(safe, [prefix, *values, *row["aliases"], *policy])):
                 return None
             lines.append("\t".join([*values, str(row["available"]), brick.encode(row["aliases"]).decode(), *policy]))
         return "\n".join(lines)
     if code == "help" and len(rows) == 1 and "usages" in rows[0]:
-        # Show the language surface first. The full provider schema remains
-        # available to clients requesting a machine-readable specification.
-        spec = rows[0]
-        lines = [spec["description"], *spec["usages"]]
-        if spec["clauses"]:
-            lines.append("Options: " + " | ".join(c["form"] for c in spec["clauses"]))
-        for key in ("aliases", "effect", "available", "mcp", "reason", "requires", "input", "accepts", "returns",
-                    "result_fields", "defaults", "exclusive"):
-            if spec.get(key) or key == "available":
-                lines.append(key + " " + brick.encode(spec[key]).decode())
-        lines.extend(spec["examples"])
-        if "quotation" in spec:
-            lines.append(spec["quotation"])
-        if "operands" in spec:
-            lines.append("Use reply=full for argument types, errors, limits and provider metadata.")
-        return "\n".join(lines)
+        return help_entry(rows[0], False)
     return None
+
+
+def partial_text(result, warning):
+    header = diagnostics.issue(warning)
+    if not header:
+        return None
+    lines = [header]
+    if warning.get("next"):
+        lines.insert(0, f"@page {warning['next']} {warning['total']}")
+    if "offset" in warning:
+        lines.append(f"Rows - offset {warning['offset']} of {warning['total']}")
+    if result["items"]:
+        view = warning["data"]
+        data = body(result, view)
+        if data and not CONTROL.search(data):
+            lines.append(data)
+        else:
+            lines.append(brick.encode(view).decode())
+    return "\n".join(lines).encode()
+
+
+def problem_batch(result, answers, parts):
+    """Render every issue, including failures outside the current page."""
+    issues = {item["group"]: item for item in answers["issues"]}
+    groups = {group["group"]: (group, branch, view)
+              for group, (branch, view) in zip(answers["groups"], parts, strict=True)}
+    blocks = [f"{answers['status'].capitalize()} - {answers['code']} - {answers['id']}"]
+    if answers.get("next"):
+        blocks.insert(0, f"@page {answers['next']} {answers['total']}")
+    elif answers["pages_complete"]:
+        blocks.append(f"Rows returned - {answers['total']} (all pages)")
+    for number in sorted(groups.keys() | issues.keys()):
+        label = f"@group {number}"
+        if number in groups:
+            group, branch, view = groups[number]
+            if result.get("offset") or answers.get("next"):
+                label += f" {group['offset']} {group['total']}"
+        blocks.append(label)
+        if number in issues:
+            info = diagnostics.issue(issues[number])
+            if not info:
+                return None
+            blocks.append(info)
+            if number not in groups or not branch["items"]:
+                continue
+        data = render(branch, view) or brick.encode(view)
+        if any(line.startswith((b"@group", b"@page")) for line in data.splitlines()):
+            data = brick.encode(view)
+        blocks.append(data.decode())
+    return "\n".join(blocks).encode()
+
+
+def detail_text(details):
+    """Only summarise recognised annotations. Preserve everything else verbatim."""
+    lines = []
+    for info in details:
+        words = []
+        if info.get("scope") == "text_files":
+            words.append(f"text files, {info['excluded_count']} excluded")
+        if "totals_complete" in info:
+            words.append("complete totals" if info["totals_complete"] else "incomplete totals")
+        if info.get("exhausted") is False:
+            words.append("more input possible")
+        for key in ("demand", "deferred", "bare_calls", "digest"):
+            if key in info:
+                words.append(f"{key} {info[key]}")
+        if not words or info.keys() - {"step", "scope", "totals_complete", "excluded_count", "exhausted",
+                                      "demand", "deferred", "bare_calls", "digest"}:
+            return brick.encode(details).decode()
+        lines.append(f"Step {info['step']} - " + ", ".join(words))
+    return "\n@details ".join(lines)
+
+
+def listing_metadata(rows, cwd):
+    # Each basename is implicit in the relative path. Revisions stay available
+    # in full and in explicit projections (keep revision, etc.).
+    expected = {"path", "name", "kind", "depth", "size", "modified", "hidden", "revision"}
+    if any(set(r) != expected or r["path"].rsplit("/", 1)[-1] != r["name"] for r in rows):
+        return None
+    return table([dict(path=relative(r["path"], cwd), kind=r["kind"], depth=r["depth"], size=r["size"],
+                       modified=r["modified"], hidden=r["hidden"]) for r in rows])
+
+
+def operations(rows):
+    if any(set(row) != {"id", "state", "exit", "sizes", "elapsed_ms", "truncated"}
+           or set(row["sizes"]) != {"stdout", "stderr"} for row in rows):
+        return None
+    return table([dict(id=r["id"], state=r["state"], exit=r["exit"], ms=r["elapsed_ms"],
+                       stdout_bytes=r["sizes"]["stdout"], stderr_bytes=r["sizes"]["stderr"],
+                       truncated=r["truncated"]) for r in rows])
 
 
 def body(result, view):
@@ -536,11 +591,24 @@ def body(result, view):
         if text and last["code"] == "behavior" and all(
                 r["path"] == rows[0]["path"] and "text" in r for r in rows):
             numbered = "\n".join(["Lexical", relative(rows[0]["path"], cwd),
-                                  *(f'{r["line"]}:{r["text"]}' for r in rows)])
+                                  *(f'{r["line"]} - {r["text"]}' for r in rows)])
             return min((text, numbered), key=cost)
         return text
-    if name == "help" and result["schema"] == "schema.v1":
-        return help_text(rows, last["code"])
+    if rows and steps[0]["directive"] == "list directives" and sliced(steps):
+        return help_text(rows, "catalogue")
+    if result["schema"] == "schema.v1" and rows:
+        if name == "help" and last["code"] == "capabilities":
+            return capabilities(rows[0])
+        if name == "show requirements for" and len(rows) == 1 and "usages" in rows[0]:
+            return help_entry(rows[0], True)
+        if name in ("help", "list directives"):
+            return help_text(rows, last["code"])
+    if name in ("check directive", "explain") and rows and result["schema"] == "step.v1":
+        return validation(rows, name == "explain")
+    if name == "session operations" and rows:
+        return operations(rows)
+    if name == "hash" and "items" in view:
+        return table(view["items"])
     if name == "summarize" and len(rows) == 1 and len(rows[0]) > 1:
         return table(rows)
     if (name == "summarize by" and len(steps) == 2 and rows
@@ -553,6 +621,10 @@ def body(result, view):
             and all(s["directive"] in {"highest", "lowest", "keep", "take", "take last", "skip", "where", "summarize by"}
                     for s in steps[1:])
             and all(isinstance(r.get("path"), str) for r in rows)):
+        if sliced(steps):
+            text = listing_metadata(rows, cwd)
+            if text:
+                return text
         return table([dict(r, path=relative(r["path"], cwd)) for r in rows])
     if last["code"] == "verified":
         if len(rows) == 1 and rows[0].get("verified") and safe(rows[0]["path"]):
@@ -568,6 +640,9 @@ def body(result, view):
             return "No matches"
         if name in SOURCE and result["schema"] == "line.v1":
             return "No lines"
+        if name in ("list files", "list tiers", "session operations", "list windows tools"):
+            return {"list files": "No files", "list tiers": "No tiers", "session operations": "No operations",
+                    "list windows tools": "No explicit tool grants"}[name]
         return None
     if "cwd" in view:
         return cwd if set(view) == {"cwd"} and safe(cwd) else None
@@ -596,14 +671,16 @@ def body(result, view):
     if name == "keep" and all(list(r) == ["line", "text"] and type(r["line"]) is int
                               and isinstance(r["text"], str) and not UNSAFE.search(r["text"].replace("\t", ""))
                               for r in rows):
-        return "\n".join(f'{r["line"]}:{r["text"]}' for r in rows)
+        return "\n".join(f'{r["line"]} - {r["text"]}' for r in rows)
     if last["code"] == "compared" and all(set(r) - {"revision"} == {"path", "state", "diff"} for r in rows):
         if len(rows) == 1 and rows[0]["state"] == "unchanged":
             return "Unchanged"
         if all(r["diff"] and safe(r["path"]) for r in rows):
             return "".join(r["state"] + " " + relative(r["path"], cwd) + "\n" +
                            r["diff"].split("\n", 2)[2] for r in rows)
-    if name == "keep" or last["id"].startswith("windows.") or "rows" in view:
+    if name == "keep" or last["id"].startswith("windows.") or "rows" in view or "items" in view:
+        if len(rows) == 1 and len(rows[0]) <= 6 and (len(rows[0]) == 1 or len(brick.encode(rows[0])) > 100):
+            return fields(rows[0])
         return table(rows)
     return None
 
@@ -630,9 +707,9 @@ def error_view(result, view):
             view = project(failure)
             if view is failure:
                 return None
-            view = dict(view, step=steps[end - 1]["step"], skipped=[
-                {k: s[k] for k in ("step", "directive", "code")} for s in steps[end:]
-            ])
+            view = dict(view, step=steps[end - 1]["step"], skipped_steps=dependencies(steps[end:]))
+    if diagnostics_text := diagnostics.failure(result, view if view is result else filter_hint(view)):
+        return diagnostics_text
     if view is result or "error" not in view:
         return None
     out = dict(view)
@@ -663,12 +740,9 @@ def batch(result, reuse):
     if answers is None:
         return None
     if isinstance(answers, dict) and "issues" in answers:
-        return brick.encode(filter_hint(answers))
+        return problem_batch(result, answers, parts) or brick.encode(filter_hint(answers))
     plain = brick.encode(answers)
-    if result["status"] != "ok" or not any(
-            len(r["items"]) > 1 or (r["items"] and (r["schema"] == "context.v1"
-                                    or r["steps"][0]["directive"] in {"list files", "list tiers", "search"}))
-            or r["steps"][-1].get("suggestions") for r, _ in parts):
+    if result["status"] != "ok":
         return plain
     text = group_text(result, parts, answers, reuse)
     if text is None:
@@ -681,7 +755,7 @@ def batch(result, reuse):
         standalone = group_text(result, parts, answers, None)
         if standalone:
             choices.insert(1, standalone)
-    return min(choices, key=lambda b: cost(b.decode()))
+    return min(choices, key=lambda b: cost(b.decode()) + (3 if b == plain else 0))
 
 
 def group_text(result, parts, answers, reuse):
@@ -737,7 +811,7 @@ def group_text(result, parts, answers, reuse):
                         shared = []
                         break
                     numbers = [str(r["line"]) for r in group]
-                    shared.append(f"Lexical {label} lines in group {origin}: " + ",".join(numbers))
+                    shared.append(f"Lexical {label} lines in group {origin} - " + ",".join(numbers))
                 if shared:
                     data = preferred(data.decode(), "\n".join(shared)).encode()
             if data.startswith(b"Lexical\n"):
@@ -762,6 +836,8 @@ def reused(result, inspections, current, previous, cache):
     if not isinstance(current, dict) or not current.get("versions"):
         return None
     rows = list(source_rows(result["items"], current.get("path")))
+    if any(CONTROL.search(row.get("text", "")) for row in rows):
+        return None
     cwd = result["cwd"]
     hits = []
     if result["code"] == "selections":
@@ -854,33 +930,22 @@ def render(result, view, reuse=None):
     if "groups" in result:
         return batch(result, reuse)
     if result["status"] != "ok":
+        if problem := diagnostics.syntax(result):
+            return problem
         warning = partial(result)
-        return brick.encode(warning) if warning else error_view(result, view)
-    if view is result or "code" in view:
+        if warning:
+            return partial_text(result, warning) or brick.encode(warning)
+        return error_view(result, view)
+    if view is result:
+        return None
+    if "code" in view:
+        if "pages_complete" in view:
+            return partial_text(result, view)
         return None
     if "change" in view:
-        if (view.get("changed") and view.get("reversible") and not result["next"]
-                and not result.get("offset") and result["complete"]
-                and not view.keys() - {"id", "change", "changed", "reversible", "undone", "paths", "differences", "syntax"}):
-            # Revision evidence stays in the journal and the full diff view.
-            out = {k: v for k, v in view.items() if k != "paths"}
-            if view["changed"] > 1:
-                if len(view.get("paths", ())) != view["changed"]:
-                    return None
-                out["paths"] = [[path, action] for path, action, revision in view["paths"]]
-            if "differences" in out:
-                diffs = []
-                for row in out["differences"]:
-                    if "diff" not in row or row.keys() - {"revision", "path", "state", "diff"}:
-                        return None
-                    diff = row["diff"].split("\n", 2)[2] if row["diff"] else ""
-                    diffs.append(dict(path=relative(row["path"], result["cwd"]), state=row["state"], diff=diff))
-                out["differences"] = diffs
-                if len(diffs) > 1 and [d["path"] for d in diffs] == [p for p, _ in out.get("paths", ())]:
-                    for d, (_, action) in zip(diffs, out.pop("paths")):
-                        d["action"] = action
-            return brick.encode(out)
-        return None
+        if result.get("offset") or result.get("next") or not result["complete"]:
+            return None
+        return diagnostics.edit(view, result["cwd"])
     extra = view.get("details", ())
     if (result["code"] in ("trace", "sites") and not result["items"] and len(extra) == 1
             and extra[0].keys() == {"step", "suggestions"}):
@@ -892,15 +957,15 @@ def render(result, view, reuse=None):
         if checked:
             return checked.encode()
     for detail in extra:
-        if (detail.keys() == {"step", "scope", "excluded_count", "totals_complete"}
-                and detail["scope"] == "text_files" and detail["totals_complete"]):
+        if (not detail.keys() - {"step", "scope", "excluded_count", "totals_complete", "exhausted"}
+                and detail.get("scope") == "text_files" and "excluded_count" in detail):
             continue
         if detail.keys() == {"step", "snapshot"} and isinstance(detail["snapshot"], dict):
             continue
         if result["code"] == "trace" and detail.keys() == {"step", "bare_calls"}:
             continue
-        if (result["code"] == "catalogue" and result["schema"] == "schema.v1"
-                and detail.keys() == {"step", "digest"}):
+        if (result["steps"] and result["steps"][0]["code"] == "catalogue" and "digest" in detail
+                and not detail.keys() - {"step", "digest", "demand", "deferred", "exhausted"}):
             continue  # Retain the catalogue digest in the @details header.
         if (detail.keys() - {"step", "exhausted", "demand", "deferred"} or detail.get("exhausted", False) is not False
                 or type(detail.get("demand", 0)) is not int or type(detail.get("deferred", 0)) is not int):
@@ -920,7 +985,7 @@ def render(result, view, reuse=None):
             # Cross-referencing a short guard or call can cost a follow-up.
             text = preferred(text, candidate, 48 if result["code"] in ("trace", "sites") else 4)
     if text and extra:
-        text = "@details " + brick.encode(extra).decode() + "\n" + text
+        text = "@details " + detail_text(extra) + "\n" + text
     if text and result["next"]:
         text = f'@page {result["next"]} {result["total_rows"]}\n' + text
     if "rows" in view or extra:
