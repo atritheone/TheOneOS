@@ -17,7 +17,6 @@ from .drives import SYSTEM, k
 from . import administration
 from .files import pinned, translate
 
-GIT = Path(os.environ.get("ProgramFiles", r"C:\Program Files")) / "Git/cmd/git.exe"
 MAX = 2**20
 
 
@@ -283,22 +282,7 @@ class Host:
         self.action = json.loads(os.environ.get("LINTEL_ACTION_GRANT", "{}"))
         self.console = False
         self.tools = {}
-        self.approval = json.loads(os.environ.get("LINTEL_GIT_APPROVAL", "{}"))
-        if not isinstance(self.approval, dict):
-            raise ValueError("Invalid Git approval.")
         self.jobs = {}
-        self.git_reads = (
-            (
-                "show history of",
-                "show branches in",
-                "show changes in",
-                "show staged changes in",
-                "show conflicts in",
-                "show difference in",
-            )
-            if GIT.is_file()
-            else ()
-        )
         # Only explicitly granted executables can run. Never search the
         # working directory, take grants from a program or interpret a shell line.
         for name in os.environ.get("LINTEL_WINDOWS_TOOLS", "").split(";"):
@@ -403,28 +387,3 @@ class Host:
                     raise brick.Fault("timed_out", status="timed_out")
             return result([state])
         return result(inventory(name, a))
-
-    def repository(self, request):
-        from .repositories import inspect
-
-        if request["name"] in (
-            "stage",
-            "unstage",
-            "create branch",
-            "switch to branch",
-            "commit staged changes in",
-        ):
-            from .repositories import mutate
-
-            approval, self.approval = self.approval, {}
-            return mutate(GIT, self.volumes, request, approval)
-        if request["name"] in ("fetch updates for", "publish branch"):
-            from .repositories import transfer
-
-            approval = self.approval
-            if not request["args"].get("preview"):
-                self.approval = {}
-            return transfer(GIT, self.volumes, request, approval)
-        if request["name"] not in self.git_reads:
-            raise PermissionError()
-        return inspect(GIT, self.volumes, request)

@@ -20,21 +20,6 @@ def execute(args, cwd, language=None):
             raise ValueError("Expected an action approval object.")
     if "LINTEL_WINDOWS_ROOT" in os.environ and not os.path.isdir(os.environ["LINTEL_WINDOWS_ROOT"]):
         raise ValueError("LINTEL_WINDOWS_ROOT must be a directory.")
-    if "LINTEL_GIT_APPROVAL" in os.environ:
-        import json
-
-        grant = json.loads(os.environ["LINTEL_GIT_APPROVAL"])
-        if not isinstance(grant, dict) or grant.get("action") not in (
-            "publish branch",
-            "fetch updates for",
-            "stage",
-            "unstage",
-            "create branch",
-            "switch to branch",
-            "commit staged changes in",
-        ):
-            raise ValueError("Invalid repository grant.")
-
     if (
         any(key in os.environ for key in ("LINTEL_GUEST_READS", "LINTEL_GUEST_ONLY"))
         or os.getenv("LINTEL_NATIVE_STAGE") == "0"

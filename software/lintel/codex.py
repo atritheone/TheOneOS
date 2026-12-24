@@ -67,7 +67,7 @@ def probe(exe):
             call("create blocked.txt also create second.txt", 4, denied=True)
             call("tier; create blocked.txt", 5, denied=True)
             call("read ../private.txt", 6, denied=True)
-            call("launch windows git", 7, denied=True)
+            call("launch windows python", 7, denied=True)
             call("read windows system", 8)
             call("create tier demo", 9)
             call("ct demo", 10)

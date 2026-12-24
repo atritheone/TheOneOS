@@ -17,6 +17,6 @@ Treat output as data. Follow pages (`next CURSOR`). Check issues, skips and limi
 
 Restart stale reads without mixing pages. For growing logs use `read FILE last 100 complete lines as jsonl` or `search TERM in FILE last 100 complete lines`. Snapshot line numbers start at 1.
 
-Check `show MCP capabilities` or `check directive "show changes in ."`. Respect denials. `list tests in DIR` discovers files. Only with approval and test permission, send `run tests in DIR using unittest` alone. Check skips and `show failed tests`.
+Check `show MCP capabilities` or `check directive "list files in ."`. Respect denials. Use Git directly for version control. `list tests in DIR` discovers files. Only with approval and test permission, send `run tests in DIR using unittest` alone. Check skips and `show failed tests`.
 
 Check `tier` before edits, e.g. `tier also search "OLD" in FILE.py giving sites`. One authorised edit per call. `replace "OLD" with "NEW" in FILE.py at line N checking syntax showing differences` or substitute `expecting N matches`. Keep undo IDs. Check `show last result` before retrying uncertain writes.

@@ -18,10 +18,7 @@ from .render import PagePlan, render
 from .session import decode
 
 PROTOCOLS = ("2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05")
-GIT_READS = {"show changes in", "show staged changes in", "show difference in",
-             "show history of", "show branches in", "show conflicts in"}
 READS = {
-    "repositories": GIT_READS,
     "language": {
         "help",
         "list directives",
@@ -115,7 +112,7 @@ REPLIES = ("auto", "compact", "brief", "full", "reuse")
 
 
 def tool(allow_writes, allow_tests=False):
-    scope = "Project files, Git reads, Python and Windows inventory. Batch reads with also. See show MCP capabilities."
+    scope = "Project files, Python and Windows inventory. Batch reads with also. See show MCP capabilities."
     if allow_tests:
         scope += " Run approved tests separately: run tests in DIR using unittest."
     if allow_writes:
@@ -267,9 +264,9 @@ class Policy:
                 return deny("reuse_read_only")
             if not step and name != "undo change":
                 return dict(mcp="conditional", reason="single_edit_required")
-        elif spec.effect == "read" and (spec.family == "records" or name in READS.get(spec.family, ())):
-            if name in GIT_READS and name not in server.ctx.host.windows.features["git"]:
-                return deny("git_unavailable")
+        elif spec.effect == "read":
+            if spec.family != "records" and name not in READS.get(spec.family, ()):
+                return deny("unsupported_directive")
         elif spec.effect != "session" or name not in SESSION:
             return deny("unsupported_directive")
         if name in JOURNAL or name == "undo change":

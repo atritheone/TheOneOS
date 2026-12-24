@@ -73,14 +73,9 @@ class Host:
         except FileNotFoundError:
             self.config = {}
 
-    def remote_available(self, spec):
-        return bool(getattr(self, "windows", None) and self.windows.features.get("remote") == spec.name)
-
     def supports(self, spec, ctx):
         if spec.family == "windows":
             return bool(getattr(self, "windows", None))
-        if spec.effect == "remote":
-            return self.remote_available(spec)
         if spec.name in UNSUPPORTED:
             return False
         if spec.family == "legacy":
@@ -88,8 +83,6 @@ class Host:
         return True
 
     def reason(self, spec):
-        if spec.effect == "remote":
-            return "This requires a configured remote repository provider."
         if spec.name in ("restart", "shut down"):
             return "To stop only Lintel, run lintel --shutdown from Windows."
         return f"“{spec.name}” requires a desktop or system service running on The One OS outside Lintel."

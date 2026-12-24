@@ -81,7 +81,6 @@ import subprocess
 import tarfile
 import unicodedata
 import zipfile
-import zlib
 from bisect import bisect_left
 from collections import OrderedDict
 from collections.abc import Callable
@@ -23034,20 +23033,17 @@ SAMPLES = {
     "check recipe": 'check recipe "check sources"',
     "check syntax": "check syntax project",
     "check tier": "check tier build",
-    "commit staged changes in": 'commit staged changes in repo with message "Fix empty reads"',
     "compare": "compare project with reference showing names only",
     "convert": "convert notes.txt to utf8 with windows line endings",
     "copy": "copy app.log to archive/next.log as a preview",
     "count": 'read events.jsonl as records then where level is "error" then count',
     "create": "create test.txt",
-    "create branch": 'create branch "fix-read" in repo',
     "create tier": "create tier work/inbox/ready with parents",
     "delete": "delete *.tmp as a preview",
     "discard plan": "discard plan P7",
     "download": 'download "https://example.org/release.zip" to release.zip',
     "explain": 'explain "copy *.log to archive"',
     "explain access to": "explain access to project for writing",
-    "fetch updates for": "fetch updates for repo",
     "find definition": 'find definition "syntaxpaths" in project',
     "find references to": 'find references to "syntaxpaths" in project',
     "follow": "follow app.log for 30 seconds",
@@ -23069,7 +23065,6 @@ SAMPLES = {
     "move": "move notes.txt to archive as a preview",
     "operation details": "operation details J4",
     "pack": "pack archive as logs.tar",
-    "publish branch": 'publish branch "fix-read" in repo as a preview',
     "read its log": "run software.py behind then wait for it up to 30 seconds then read its log",
     "read log": "read log J4 last 50 lines",
     "read next page of": "read next page of R9",
@@ -23088,16 +23083,11 @@ SAMPLES = {
     "save text to": "save text to notes.txt from input",
     "search files": 'search files "*.txt" in work',
     "set environment": 'set environment BRICK_STUDY to "test"',
-    "show branches in": "show branches in repo",
     "show change": "show change C8",
-    "show changes in": "show changes in repo",
     "show changes in plan": "show changes in plan P7",
-    "show conflicts in": "show conflicts in repo",
     "show dependencies of": "show dependencies of software.py",
     "show details": "show details project without counting contents",
-    "show difference in": "show difference in repo for src/app.py",
     "show environment": "show environment BRICK_STUDY",
-    "show history of": "show history of src/app.py",
     "show outline of": "show outline of brick.py",
     "show permissions for": "show permissions for project",
     "show project": "show project .",
@@ -23106,19 +23096,14 @@ SAMPLES = {
     "show run": "show run J4",
     "show service": "show service audio",
     "show space on drive": "show space on drive 1",
-    "show staged changes in": "show staged changes in repo",
     "show time": "show time in UTC",
     "show value": "read unicode.txt as text then remember as greeting then show value greeting twice",
     "sort by": 'search "timeout" in logs then count by file then sort by count descending',
-    "stage": "stage repo/note.txt",
-    "start repository in": "start repository in repo",
     "stop operation": "stop operation J4",
     "sum": "read costs.csv as a table then sum credits",
-    "switch to branch": 'switch to branch "fix-read" in repo',
     "sync": "sync project to backup keeping extra files as a preview",
     "undo change": "undo change C8",
     "unpack": "unpack project.zip to review as a preview",
-    "unstage": "unstage repo/note.txt",
     "verify": "verify project.zip",
     "wait for": "wait for J4 up to 2 minutes",
     "watch": "watch app.log for changes for 2 minutes",
@@ -23279,7 +23264,6 @@ NOTES = {
     "calculate": "Evaluate a bounded arithmetic expression.",
     "pack": "Create a tar or ZIP archive after checking every selected path.",
     "verify": "Check all entries and read their contents within the archive limits.",
-    "stage": "Update one file in a local repository. No commit, hook execution or remote access.",
     "save recipe": "Attach a version 2 recipe as input. Syntax and effects are checked before saving.",
 }
 
@@ -23404,20 +23388,6 @@ BRIEF = {
     "list contents of": "list the files in an archive",
     "unpack": "extract an archive to a new tier",
     "verify": "check an archive and its contents",
-    "start repository in": "start a local repository in a tier",
-    "stage": "prepare a file for the next commit",
-    "unstage": "remove a file from the next commit",
-    "show changes in": "list changed files in a repository",
-    "show staged changes in": "list changes ready to commit",
-    "show history of": "list commits for a file or repository",
-    "show branches in": "list branches in a repository",
-    "show conflicts in": "list unresolved conflicts",
-    "show difference in": "compare versions of a file or repository",
-    "create branch": "create a local branch",
-    "switch to branch": "switch to another local branch",
-    "commit staged changes in": "save staged changes as a commit",
-    "fetch updates for": "fetch updates from a remote repository",
-    "publish branch": "send a branch to a remote repository",
     "download": "download a file to a chosen path",
     "check connection to": "test a connection to a web address",
     "show services": "list running services",
@@ -23452,8 +23422,6 @@ def description(spec):
         return NOTES[spec.name]
     if spec.description:
         return spec.description
-    if spec.effect == "remote":
-        return "Requires an installed remote provider and approval bound to the repository and operation."
     if spec.effect == "write" and any("@preview" in c for c in spec.clauses):
         return "Use as a preview to inspect exact targets before applying this local change."
     if spec.accepts:
@@ -23575,17 +23543,6 @@ NOTES.update(
         "show build outputs": "List files created or changed by the last build observed in this session.",
         "list contents of": "Inspect the safe paths and sizes inside a tar or ZIP archive without extracting it.",
         "unpack": "Validate all paths, file types and sizes before extracting a tar or ZIP archive to a new tier.",
-        "start repository in": "Initialise a local repository with a main branch, creating the selected tier if absent.",
-        "unstage": "Reset a file's staged entry to its committed version, preserving working files.",
-        "show changes in": "Compare the current local commit, staged entries and regular working files.",
-        "show staged changes in": "List only the changes selected for the next local commit.",
-        "show history of": "Follow the first parent of local commits affecting a selected file or repository.",
-        "show branches in": "List local branch names and mark the current branch.",
-        "show conflicts in": "Inspect unresolved index stages without attempting to merge them.",
-        "show difference in": "Return local differences, optionally for one relative path, within the diff budget.",
-        "create branch": "Record a local branch pointing at the current commit without switching files.",
-        "switch to branch": "Switch to a local branch after checking for local edits and untracked collisions.",
-        "commit staged changes in": "Create a local commit from the index with the supplied message. Nothing is published.",
         "receive": "Read a bounded HTTP or HTTPS response through the system network provider. Redirects stay on the same origin.",
         "download": "Save a complete, bounded network response to a new file. Existing destinations fail.",
         "check connection to": "Check the endpoint through system DNS and the applicable TLS checks.",
@@ -23719,7 +23676,6 @@ ERRORS = {
     "archives": ("invalid_archive", "already_exists"),
     "projects": ("no_python_files", "syntax_error", "not_found"),
     "recipes": ("invalid_recipe", "recipe_limit", "recipe_effect_denied"),
-    "repositories": ("outside_workspace", "repository_not_found", "unsupported_repository"),
 }
 
 
@@ -23789,7 +23745,7 @@ class Spec:
             requires.append("target_permission")
         if self.legacy and self.effect == "restricted":
             requires.append("original_authority")
-        if self.effect in ("network", "remote"):
+        if self.effect == "network":
             requires.append("network")
         if self.effect == "launch" and self.name != "run recipe":
             requires.append("operations.runner")
@@ -24263,7 +24219,7 @@ def entries(original=(), *, windows=False):
         add("launch windows", ("{tool:word} with {arguments:words}", "{tool:word}"),
             ("in front @front", "in {path:word}", *TIME, "behind @behind"), "operation", effect="launch",
             description="Run an approved Windows program.",
-            examples=('launch windows git with "status" in 2/work behind',))
+            examples=('launch windows python with "--version" in 2/work behind',))
         for noun in ("tools", "services", "processes", "disks", "interfaces"):
             add("list windows " + noun, description="List Windows " + noun + ".")
         add("read windows events from", "{channel:word}", ("last {last:int}",),
@@ -24337,24 +24293,6 @@ def entries(original=(), *, windows=False):
     add("list contents of", PATH, output="entry")
     change("unpack", "{source:path} to {destination:path}")
     add("verify", PATH, output="entry")
-
-    family = "repositories"
-    for name in ("start repository in", "stage", "unstage"):
-        add(name, PATH, effect="write")
-    for name in (
-        "show changes in",
-        "show staged changes in",
-        "show history of",
-        "show branches in",
-        "show conflicts in",
-    ):
-        add(name, PATH)
-    add("show difference in", PATH, ("for {file:word}",))
-    for name in ("create branch", "switch to branch"):
-        add(name, "{branch:word} in " + PATH, effect="write")
-    add("commit staged changes in", "{path:path} with message {message:word}", effect="write")
-    add("fetch updates for", PATH, effect="remote")
-    add("publish branch", "{branch:word} in " + PATH, (PREVIEW,), effect="remote")
 
     family = "system"
     add("receive", "{url:word}", ("as {format:word}", *TIME), effect="network")
@@ -24864,6 +24802,9 @@ def bind(spec, args):
 
 
 def parse_args(spec, rest):
+    # A retired branch command must never fall through to file creation.
+    if spec.name == "create" and rest and rest[0].key == "branch":
+        raise Fault("unknown_directive", "Use Git for branches. To create a file, quote the full path.")
     if (spec.name == "search" and len(rest) >= 5 and rest[0].quoted
             and [w.key for w in rest[1:4]] == ["matching", "case", "in"]):
         # A single quoted term and single path token are unambiguous.
@@ -31409,428 +31350,6 @@ def perform_native(ctx, name, a, incoming):
     raise Fault("provider_unavailable")
 
 
-# Local Git provider. Loose objects, symbolic HEAD and regular files in a v2 index.
-
-ENTRY = struct.Struct(">10I20sH")
-HASH = re.compile(r"[a-f0-9]{40}\Z")
-REGULAR, EXEC = 0o100644, 0o100755
-
-
-def checksum(raw):
-    return hashlib.sha1(raw, usedforsecurity=False).digest()
-
-
-def object_data(kind, content):
-    raw = f"{kind} {len(content)}\0".encode() + content
-    return checksum(raw).hex(), raw
-
-
-def safe_path(name):
-    if (
-        not name
-        or "\\" in name
-        or ":" in name
-        or "\0" in name
-        or any(
-            w in ("", ".", "..") or w.casefold() == ".git" or w.endswith((".", " ")) for w in name.split("/")
-        )
-    ):
-        raise Fault("invalid_repository_path")
-    return name
-
-
-def branch(value):
-    if (
-        not re.fullmatch(r"[A-Za-z0-9_][A-Za-z0-9_./-]{0,199}", value)
-        or ".." in value
-        or any(not v or v.startswith(".") or v.endswith((".", ".lock")) for v in value.split("/"))
-    ):
-        raise Fault("invalid_branch")
-    return value
-
-
-def index_bytes(entries):
-    out = bytearray(struct.pack(">4sII", b"DIRC", 2, len(entries)))
-    for name in sorted(entries, key=lambda s: s.encode()):
-        mode, oid = entries[name]
-        raw = safe_path(name).encode()
-        entry = (
-            ENTRY.pack(0, 0, 0, 0, 0, 0, mode, 0, 0, 0, bytes.fromhex(oid), min(4095, len(raw))) + raw + b"\0"
-        )
-        out.extend(entry)
-        out.extend(b"\0" * ((-len(entry)) % 8))
-    return bytes(out) + checksum(out)
-
-
-def index_contents(raw):
-    if len(raw) < 32 or raw[:8] != b"DIRC\0\0\0\2" or checksum(raw[:-20]) != raw[-20:]:
-        raise Fault("unsupported_index")
-    entries, conflicts = {}, []
-    offset, length = 12, len(raw) - 20
-    count = int.from_bytes(raw[8:12], "big")
-    if count > LIMITS["selection"]:
-        raise Fault("selection_too_large")
-    for _ in range(count):
-        if offset + ENTRY.size > length:
-            raise Fault("invalid_index")
-        fields = ENTRY.unpack_from(raw, offset)
-        mode, oid, flags = fields[6], fields[10].hex(), fields[11]
-        end = raw.find(b"\0", offset + ENTRY.size, length)
-        if end < 0 or flags & 0xC000 or mode not in (REGULAR, EXEC):
-            raise Fault("unsupported_index")
-        key = safe_path(raw[offset + ENTRY.size : end].decode())
-        if flags & 0x3000:
-            conflicts.append({"path": key, "stage": (flags >> 12) & 3, "object": oid})
-        elif key in entries:
-            raise Fault("duplicate_entry")
-        else:
-            entries[key] = (mode, oid)
-        offset += ((end - offset) // 8 + 1) * 8
-    while offset + 8 <= length:
-        if raw[offset : offset + 4] not in (b"TREE", b"EOIE", b"IEOT", b"UNTR"):
-            raise Fault("unsupported_index_extension")
-        offset += 8 + int.from_bytes(raw[offset + 4 : offset + 8], "big")
-    if offset != length:
-        raise Fault("invalid_index")
-    return entries, conflicts
-
-
-class Repository:
-    def __init__(self, ctx, path, command):
-        self.ctx = ctx
-        self.tx = Change(ctx, command)
-        self.root = path
-        while not (self.root / ".git").is_dir():
-            if self.root == ctx.cwd or self.root in ctx.drives.values():
-                raise Fault("repository_not_found")
-            self.root = self.root.parent
-        self.base = self.root / ".git"
-        ctx.authorize(self.base)
-        if any(
-            (self.base / key).exists()
-            for key in ("commondir", "packed-refs", "objects/info/alternates", "shallow")
-        ):
-            raise Fault("unsupported_repository")
-        if (self.base / "config").exists():
-            config = ctx.read(self.base / "config", 65536).decode().casefold()
-            if re.search(
-                r"(?m)^\s*(?:objectformat|worktree|refstorage|sparsecheckout|repositoryformatversion\s*=\s*[^0\s])",
-                config,
-            ):
-                raise Fault("unsupported_repository")
-        head = ctx.read(self.base / "HEAD", 1024).decode().strip()
-        if not head.startswith("ref: refs/heads/"):
-            raise Fault("unsupported_head")
-        self.current = branch(head[len("ref: refs/heads/") :])
-        self.head = self.ref(self.current)
-        self.index = self.base / "index"
-        self.entries, self.conflicts = (
-            index_contents(ctx.read(self.index)) if ctx.record(self.index) else ({}, [])
-        )
-        if self.conflicts and command != "show conflicts in":
-            raise Fault("unresolved_conflicts")
-        self.cache = {}
-
-    def ref(self, name):
-        ref = self.base / "refs/heads" / branch(name)
-        if not self.ctx.record(ref):
-            return None
-        value = self.ctx.read(ref, 128).decode().strip()
-        if not HASH.fullmatch(value):
-            raise Fault("invalid_reference")
-        return value
-
-    def mkdir(self, path):
-        if not path.exists() and path not in self.tx.changes:
-            if not inside(path, self.root):
-                raise Fault("invalid_repository_path")
-            self.mkdir(path.parent)
-            self.tx.put(path, DIRECTORY)
-
-    def object_path(self, oid):
-        if not HASH.fullmatch(oid):
-            raise Fault("invalid_object_id")
-        return self.base / "objects" / oid[:2] / oid[2:]
-
-    def load(self, oid, kind):
-        if (oid, kind) not in self.cache:
-            path = self.object_path(oid)
-            if not path.is_file():
-                raise Fault("object_unavailable")
-            packed = self.ctx.read(path)
-            decoder = zlib.decompressobj()
-            try:
-                raw = decoder.decompress(packed, LIMITS["file"] + 64)
-            except zlib.error:
-                raise Fault("invalid_object") from None
-            if not decoder.eof or decoder.unused_data or checksum(raw).hex() != oid:
-                raise Fault("invalid_object")
-            self.ctx.tick(len(raw))
-            header, _, data = raw.partition(b"\0")
-            if header != f"{kind} {len(data)}".encode():
-                raise Fault("invalid_object")
-            self.cache[oid, kind] = data
-        return self.cache[oid, kind]
-
-    def store(self, kind, content):
-        oid, raw = object_data(kind, content)
-        path = self.object_path(oid)
-        if path.is_file():
-            if self.load(oid, kind) != content:
-                raise Fault("invalid_object")
-        elif path not in self.tx.changes:
-            self.mkdir(path.parent)
-            self.tx.put(path, zlib.compress(raw))
-        return oid
-
-    def commit_info(self, oid):
-        head, _, message = self.load(oid, "commit").partition(b"\n\n")
-        lines = head.decode().splitlines()
-        if not lines or not lines[0].startswith("tree "):
-            raise Fault("invalid_commit")
-        parents = [line[7:] for line in lines if line.startswith("parent ")]
-        return lines[0][5:], parents, message.decode(errors="replace").rstrip()
-
-    def snapshot(self, commit):
-        if not commit:
-            return {}
-        entries = {}
-
-        def descend(prefix, oid, depth=0):
-            if depth > 64:
-                raise Fault("limit_exceeded")
-            raw, pos = self.load(oid, "tree"), 0
-            while pos < len(raw):
-                self.ctx.tick(count=1)
-                end = raw.index(b"\0", pos)
-                mode, name = raw[pos:end].split(b" ", 1)
-                item = raw[end + 1 : end + 21].hex()
-                if b"/" in name or len(item) != 40:
-                    raise Fault("invalid_tree")
-                path = prefix + safe_path(name.decode())
-                if mode == b"40000":
-                    descend(path + "/", item, depth + 1)
-                elif mode in (b"100644", b"100755") and path not in entries:
-                    entries[path] = (int(mode, 8), item)
-                else:
-                    raise Fault("unsupported_tree_entry")
-                pos = end + 21
-
-        descend("", self.commit_info(commit)[0])
-        return entries
-
-    def tree(self):
-        root = {}
-        for name, value in self.entries.items():
-            folder = root
-            bits = name.split("/")
-            for part in bits[:-1]:
-                folder = folder.setdefault(part, {})
-                if not isinstance(folder, dict):
-                    raise Fault("name_collision")
-            if bits[-1] in folder:
-                raise Fault("name_collision")
-            folder[bits[-1]] = value
-
-        def save(folder):
-            data = bytearray()
-            for label in sorted(
-                folder, key=lambda k: (k + ("/" if isinstance(folder[k], dict) else "")).encode()
-            ):
-                value = folder[label]
-                mode, oid = (0o40000, save(value)) if isinstance(value, dict) else value
-                data.extend(f"{mode:o} {label}\0".encode() + bytes.fromhex(oid))
-            return self.store("tree", data)
-
-        return save(root)
-
-    def working(self):
-        files = {}
-        for path, kind, _, info in walk(
-            self.ctx, self.root, {"hidden": True, "except": ".git/*"}, recursive=True
-        ):
-            if kind == "tier":
-                continue
-            key = safe_path(path.relative_to(self.root).as_posix())
-            if kind != "file":
-                raise Fault("unsupported_file")
-            data = self.ctx.read(path)
-            files[key] = (EXEC if info.st_mode & 0o111 else REGULAR, object_data("blob", data)[0])
-        return files
-
-    def status(self, staged_only=False, diff=False, target=None):
-        head = self.snapshot(self.head)
-        working = self.entries if staged_only else self.working()
-        rows = []
-        for name in sorted(head.keys() | self.entries.keys() | working.keys()):
-            if target and name != safe_path(target):
-                continue
-            old, staged, current = head.get(name), self.entries.get(name), working.get(name)
-            if old == staged == current:
-                continue
-            change = (
-                "untracked"
-                if old is staged is None
-                else "deleted"
-                if current is None
-                else "added"
-                if old is None
-                else "modified"
-            )
-            row = {"path": name, "state": change, "staged": old != staged, "unstaged": staged != current}
-            if diff:
-                left = staged if staged != current else old
-                right = current if staged != current else staged
-                before = self.load(left[1], "blob") if left else b""
-                after = (
-                    self.ctx.read(self.root / name)
-                    if right and staged != current
-                    else self.load(right[1], "blob")
-                    if right
-                    else b""
-                )
-                if len(before) + len(after) > 262144:
-                    raise Fault("diff_limit")
-                try:
-                    row["diff"] = "".join(
-                        difflib.unified_diff(
-                            before.decode().splitlines(True),
-                            after.decode().splitlines(True),
-                            "a/" + name,
-                            "b/" + name,
-                        )
-                    )
-                except UnicodeError:
-                    row["binary"] = True
-            rows.append(row)
-        return result(rows, "changes")
-
-    def publish(self, **details):
-        if any(
-            (self.base / lock).exists() for lock in ("index.lock", "HEAD.lock", "MERGE_HEAD", "rebase-merge")
-        ):
-            raise Fault("repository_busy")
-        receipt = self.tx.finish()
-        receipt.data.update(details)
-        return receipt
-
-    def switch(self, name):
-        oid = self.ref(name)
-        if not oid:
-            raise Fault("unknown_branch")
-        before, after = self.snapshot(self.head), self.snapshot(oid)
-        working = self.working()
-        if before != self.entries or any(working.get(k) != v for k, v in before.items()):
-            raise Fault("dirty_worktree")
-        for path in sorted(before.keys() | after.keys()):
-            if before.get(path) == after.get(path):
-                continue
-            file = self.root / path
-            if path not in before and path in working:
-                raise Fault("untracked_collision", path=path)
-            self.mkdir(file.parent)
-            if path in after:
-                self.tx.put(
-                    file,
-                    self.load(after[path][1], "blob"),
-                    replace=path in before,
-                    mode=after[path][0] & 0o777,
-                )
-            else:
-                self.tx.put(file, None, replace=True)
-        self.tx.put(self.index, index_bytes(after), replace=True)
-        self.tx.put(self.base / "HEAD", f"ref: refs/heads/{name}\n".encode(), replace=True)
-        return self.publish(branch=name)
-
-
-def perform_repositories(ctx, name, a, incoming):
-    if name in ("fetch updates for", "publish branch"):
-        raise Fault(
-            "provider_unavailable", "No approved remote repository transport is installed.", provider="remote"
-        )
-    path = ctx.resolve(a["path"], links=False)
-    if not inside(path, ctx.cwd):
-        raise Fault("outside_workspace", status="denied")
-    if name == "start repository in":
-        ctx.authorize(path, write=True)
-        tx = Change(ctx, name)
-        if not stamp(path):
-            tx.put(path, DIRECTORY)
-        base = path / ".git"
-        for relative in ("", "objects", "refs", "refs/heads", "refs/tags"):
-            tx.put(base / relative, DIRECTORY)
-        tx.put(base / "HEAD", b"ref: refs/heads/main\n")
-        tx.put(base / "config", b"[core]\n\trepositoryformatversion = 0\n\tbare = false\n")
-        return tx.finish()
-    repo = Repository(ctx, path, name)
-    if name in ("stage", "unstage"):
-        rel = safe_path(path.relative_to(repo.root).as_posix())
-        if name == "stage" and path.is_file():
-            mode = EXEC if path.stat().st_mode & 0o111 else REGULAR
-            repo.entries[rel] = (mode, repo.store("blob", ctx.read(path)))
-        elif name == "unstage":
-            original = repo.snapshot(repo.head)
-            if rel in original:
-                repo.entries[rel] = original[rel]
-            else:
-                repo.entries.pop(rel, None)
-        elif rel in repo.entries and not stamp(path):
-            del repo.entries[rel]
-        else:
-            raise Fault("not_a_file")
-        repo.tx.put(repo.index, index_bytes(repo.entries), replace=True)
-        return repo.publish(path=rel, staged=name == "stage")
-    if name == "show conflicts in":
-        return result(repo.conflicts)
-    if name in ("show changes in", "show staged changes in", "show difference in"):
-        return repo.status(name == "show staged changes in", name == "show difference in", a.get("file"))
-    if name == "show branches in":
-        heads = repo.base / "refs/heads"
-        names = {
-            p.relative_to(heads).as_posix() for p, *_ in walk(ctx, heads, {}, recursive=True, kind="file")
-        }
-        return result(
-            [
-                {"name": b, "current": b == repo.current, "commit": repo.ref(b)}
-                for b in sorted(names | {repo.current})
-            ]
-        )
-    if name == "show history of":
-        oid, rows = repo.head, []
-        rel = None if path == repo.root else safe_path(path.relative_to(repo.root).as_posix())
-        while oid:
-            ctx.tick(count=1)
-            _, parents, message = repo.commit_info(oid)
-            previous = parents[0] if parents else None
-            if rel is None or repo.snapshot(oid).get(rel) != repo.snapshot(previous).get(rel):
-                rows.append({"commit": oid, "parents": parents, "message": message})
-            oid = previous
-        return result(rows, "history", traversal="first_parent")
-    if name == "create branch":
-        key = branch(a["branch"])
-        if not repo.head:
-            raise Fault("no_commit")
-        ref = repo.base / "refs/heads" / key
-        repo.mkdir(ref.parent)
-        repo.tx.put(ref, (repo.head + "\n").encode())
-        return repo.publish(branch=key)
-    if name == "switch to branch":
-        return repo.switch(branch(a["branch"]))
-    if name == "commit staged changes in":
-        if not a["message"].strip() or repo.entries == repo.snapshot(repo.head):
-            raise Fault("nothing_to_commit")
-        for _, oid in repo.entries.values():
-            repo.load(oid, "blob")
-        user = ctx.principal[0]
-        author = f"{user} <{user}@the-one.local> {int(time.time())} +0000"
-        parent = f"parent {repo.head}\n" if repo.head else ""
-        data = f"tree {repo.tree()}\n{parent}author {author}\ncommitter {author}\n\n{a['message']}\n"
-        commit = repo.store("commit", data.encode())
-        repo.tx.put(repo.base / "refs/heads" / repo.current, (commit + "\n").encode(), replace=True)
-        return repo.publish(commit=commit)
-    raise Fault("provider_unavailable")
-
-
 # Read-only system providers and T1OS network reads with explicit destinations.
 
 def fetch(ctx, url, duration, connect_only=False, helpers=None):
@@ -32141,12 +31660,12 @@ def register(language, services):
             or type(service.version) is not int
             or service.version not in (1, 2)
             or not all(callable(method) for method in (service.available, service.authorize, service.invoke))
-            or (not service.directives) != (service.name == "remote")
+            or not service.directives
         ):
             raise ValueError("invalid provider")
         if service.version == 2:
             schemas = dict(service.schemas)
-            if (not service.effects or set(service.effects) - {"read", "external", "remote"}
+            if (not service.effects or set(service.effects) - {"read", "external"}
                     or set(schemas) != {s.returns for s in service.directives}
                     or any(s.effect not in service.effects for s in service.directives)
                     or any(not isinstance(fields, dict) or not fields or any(
@@ -32185,25 +31704,6 @@ def register(language, services):
     return installed
 
 
-def remote_target(ctx, step):
-    """Bind an installed remote service to the inspected local repository and ref."""
-
-    path = ctx.resolve(step.args["path"], links=False)
-    if not inside(path, ctx.cwd):
-        raise Fault("outside_workspace", status="denied")
-    repo = Repository(ctx, path, step.name)
-    label = branch(step.args["branch"]) if "branch" in step.args else repo.current
-    commit = repo.ref(label)
-    if step.name == "publish branch" and not commit:
-        raise Fault("unknown_branch")
-    return {
-        "path": ctx.display(repo.root),
-        "branch": label,
-        "commit": commit,
-        "preview": step.args.get("preview", False),
-    }
-
-
 def call(ctx, service, step, incoming):
     """Use a typed request and opaque, one-use service grant. Never keep the grant in a receipt."""
     ctx.verify()
@@ -32223,15 +31723,13 @@ def call(ctx, service, step, incoming):
         "deadline": ctx.deadline,
         "input": list(incoming) if step.spec.accepts else [],
     }
-    if step.spec.effect == "remote":
-        frame["args"] = remote_target(ctx, step)
     versions = dict(ctx.versions)
     signature = digest(encode(frame))
     grant = service.authorize(frame, signature)
     if not grant:
         raise Fault(
             "service_approval_required",
-            status="needs_approval" if step.spec.effect in ("external", "remote") else "denied",
+            status="needs_approval" if step.spec.effect == "external" else "denied",
         )
     ctx.tick()
     ctx.verify()
@@ -32252,7 +31750,7 @@ def call(ctx, service, step, incoming):
     if service.version == 2:
         if step.spec.effect not in service.effects:
             raise Fault("undeclared_effect", status="denied")
-        if receipt.status == "ok" and service.name != "remote":
+        if receipt.status == "ok":
             receipt.items = typed_rows(receipt.items, dict(service.schemas)[step.spec.returns])
     return receipt
 
@@ -32366,17 +31864,9 @@ def available(ctx, spec):
         return False
     if not ctx.gui and (not spec.headless or spec.effect == "gui"):
         return False
-    key = "remote" if spec.effect == "remote" else spec.family
-    if key in ctx.language.services:
-        return bool(ctx.language.services[key].available(spec.id))
-    adapter = getattr(ctx, "adapter", None)
-    if key == "remote" and hasattr(adapter, "remote_available"):
-        return adapter.remote_available(spec)
-    if (
-        spec.effect == "remote"
-        or not ctx.gui
-        and spec.name in ("change master password", "change master name")
-    ):
+    if spec.family in ctx.language.services:
+        return bool(ctx.language.services[spec.family].available(spec.id))
+    if not ctx.gui and spec.name in ("change master password", "change master name"):
         return False
     return bool(ctx.host) or spec.family not in ("legacy", "native")
 
@@ -32393,10 +31883,8 @@ def dispatch(ctx, step, incoming):
         outcome = ctx.adapter.provide(ctx, step, a, incoming)
         if outcome is not NotImplemented:
             return outcome
-    service_key = "remote" if step.spec.effect == "remote" else family
-    if service_key in ctx.language.services:
-
-        return call(ctx, ctx.language.services[service_key], step, incoming)
+    if family in ctx.language.services:
+        return call(ctx, ctx.language.services[family], step, incoming)
     if family == "language":
         return explain(ctx, name, a)
     if family == "legacy":
@@ -32422,8 +31910,6 @@ def dispatch(ctx, step, incoming):
         provider = perform_system
     elif family == "archives":
         provider = perform_archives
-    elif family == "repositories":
-        provider = perform_repositories
     elif family == "recipes":
         provider = perform_recipes
     else:
@@ -32458,14 +31944,8 @@ def validate(ctx, steps):
                         span=step.span)
         if step.name == "cancel request" and len(steps) > 1:
             raise Fault("control_frame_required", span=step.span)
-        if (step.spec.effect == "remote" or step.spec.family in ctx.language.services) and not available(
-            ctx, step.spec
-        ):
-            raise Fault(
-                "provider_unavailable",
-                provider="remote" if step.spec.effect == "remote" else step.spec.family,
-                span=step.span,
-            )
+        if step.spec.family in ctx.language.services and not available(ctx, step.spec):
+            raise Fault("provider_unavailable", provider=step.spec.family, span=step.span)
         if not ctx.gui and (not step.spec.headless or step.spec.effect == "gui" or step.args.get("editor")):
             raise Fault("graphical_only", span=step.span)
         if step.name in ("change master name", "change master password") and not ctx.gui:
@@ -33515,8 +32995,7 @@ class Engine:
             "stream_rows": True,
             "limits": LIMITS,
             "providers": sorted({s.family for s in ctx.language.specs.values()}),
-            "remote": "remote" in ctx.language.services or any(
-                available(ctx, s) for s in ctx.language.specs.values() if s.effect == "remote"),
+            "remote": False,  # Retained for older protocol clients.
             "cwd": ctx.display(),
             "pending_changes": self.recovery,
         }
@@ -34282,7 +33761,6 @@ HELP_ORDER = (
     "jobs",
     "projects",
     "archives",
-    "repositories",
     "recipes",
 )
 

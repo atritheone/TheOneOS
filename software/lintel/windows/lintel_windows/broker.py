@@ -87,8 +87,6 @@ class Native:
                 copy_files=True,
                 edit_source=True,
                 reducers=files.REDUCERS,
-                remote=host.approval.get("action"),
-                git=host.git_reads,
                 tools=sorted(host.tools),
             )
         elif op == "console_io" and host.console:
@@ -124,8 +122,6 @@ class Native:
             value = files.verify(volumes, args["records"])
         elif op == "windows":
             value = host.invoke(args["name"], args["args"])
-        elif op == "git":
-            value = host.repository(args)
         else:
             raise ValueError("unsupported operation")
         return value
@@ -203,24 +199,9 @@ class Native:
         ):
             if str(args.get("target", "")).startswith("WIN"):
                 return brick.Result(**self.call("windows", name=name, args=args))
-        if step.spec.family == "repositories" and self.features.get("remote") == name:
-            path = ctx.resolve(args["path"], links=False)
-            if not brick.inside(path, ctx.cwd):
-                raise brick.Fault("outside_workspace", status="denied")
-            return brick.Result(
-                **self.call(
-                    "git",
-                    name=name,
-                    args=args,
-                    path=ctx.display(path),
-                    cwd=ctx.display(),
-                )
-            )
-        repo = step.spec.family == "repositories" and name in self.features["git"]
-        scoped_repo = repo and hasattr(ctx, "connector_policy")
         if "complete_lines" in args:
             return NotImplemented
-        if not scoped_repo and (
+        if (
             not getattr(ctx, "read_to_value", False)
             or hasattr(ctx, "workspace")
             or (getattr(ctx, "project_batch", False) and step.spec.family == "files")
@@ -229,7 +210,7 @@ class Native:
             or ctx.demand
         ):
             return NotImplemented
-        if not repo and (
+        if (
             name not in self.features["files"]
             or args.get("each")
             or args.get("streaming")
@@ -240,17 +221,12 @@ class Native:
         path = ctx.lexical_path(args.get("path", "."))
         number = ctx.drive(path)
         if number not in self.features["drives"]:
-            if scoped_repo:
-                raise brick.Fault("unsupported_repository")
             return NotImplemented
         ctx._scope(path, metadata=True)
-        if repo and not brick.inside(path, ctx.cwd):
-            raise brick.Fault("outside_workspace", status="denied")
         started = time.monotonic()
         before = self.transferred
         data = self.call(
-            "git" if repo else "files",
-            connector=scoped_repo,
+            "files",
             name=name,
             args=args,
             path=ctx.display(path),

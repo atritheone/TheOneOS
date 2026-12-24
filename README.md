@@ -157,7 +157,7 @@ Run `lintel --codex` after upgrades and reconnect. It migrates managed entries i
 
 Direct clients use `lintel --local --mcp --auto` over stdio. Add `--allow-writes` for edits and send former `change` calls to `brick`. Older launch commands stay read-only. File access stays within the project. Drive roots and home directories are excluded. MCP runs with your Windows permissions, independently of the shell sandbox. Clients must enforce approvals.
 
-Use `show MCP capabilities` for this connection. `list directives available here` checks the engine. `list directives available through MCP` includes conditional permissions. Check a particular call with `check directive "show changes in ."`. Read-only Git queries require an ordinary local checkout with supported settings. A denied step rejects the batch before execution and names its group.
+Use `show MCP capabilities` for this connection. `list directives available here` checks the engine. `list directives available through MCP` includes conditional permissions. Check a particular call with `check directive "list files in ."`. Use Git directly for version control. A denied step rejects the batch before execution and names its group.
 
 `list tests in scripts/brick` finds test files without running code. With separate `--allow-tests` permission and approval, send `run tests in scripts/brick using unittest matching "test_language.py"` alone. Omit `matching` for the suite. `show failed tests` recalls failure details.
 
@@ -233,14 +233,12 @@ Omit `reply` for `auto` in Codex or `brief` in direct MCP sessions. Use `compact
 </details>
 
 <details>
-<summary>Windows tools, system actions and Git permissions</summary>
+<summary>Windows tools and system actions</summary>
 
 **Direct Windows effects have no Brick undo.** Grant access only to trusted sessions. Clear approval variables afterwards. Each launch can renew a grant. `LINTEL_WINDOWS_ROOT` limits native file providers only.
 
-- `LINTEL_WINDOWS_TOOLS` lists full executable paths separated by semicolons. Each permits arbitrary arguments with your Windows rights. Use `list windows tools` and `launch windows git with "status"`. For `behind` jobs use `wait for`, `read log` or `stop operation` with the returned ID. Output is capped at 1 MiB per stream.
+- `LINTEL_WINDOWS_TOOLS` lists full executable paths separated by semicolons. Each permits arbitrary arguments with your Windows rights. Use `list windows tools` and `launch windows python with "--version"`. For `behind` jobs use `wait for`, `read log` or `stop operation` with the returned ID. Output is capped at 1 MiB per stream.
 - Preview service, registry and process actions first. `LINTEL_SERVICE_GRANT` takes an exact action such as `Spooler/restart`. `LINTEL_ACTION_GRANT` takes the preview row as JSON plus `action` set to the directive name. Process actions require creation time. Registry writes support text in existing user application keys. Review sensitive results before sharing.
-- Git inspection uses Git for Windows in Program Files. `LINTEL_GIT_APPROVAL` authorises one attempt. For `fetch updates for` or `publish branch` supply JSON fields `action`, numbered `path`, `destination`, `branch` and `commit`. Use a trusted local repository or HTTPS URL. Check uncertain transfers before retrying.
-- For `stage`, `unstage`, `create branch`, `switch to branch` or `commit staged changes in`, supply `action`, `workspace`, `path`, full `commit` and `index` (SHA-256 or `absent`). Add `sha256` for staging, `branch` for branch operations, full `target` for switching or `message` for committing.
 
 </details>
 
