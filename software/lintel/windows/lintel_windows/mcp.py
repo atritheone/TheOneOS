@@ -112,12 +112,13 @@ REPLIES = ("auto", "compact", "brief", "full", "reuse")
 def tool(allow_writes):
     scope = "Project files, Python and Windows inventory."
     if allow_writes:
-        scope += (' One reversible edit per call: replace "OLD" with "NEW" in FILE showing differences.'
+        scope += (' One reversible edit per call: replace "OLD" with "NEW" in FILE at line N showing differences.'
                   ' Use check syntax FILE or undo change ID here.')
     return {
         "name": "brick",
         "description": scope + (
-            " Batch reads with also. Examples: read FILE also read FILE2 | search TERM in PATH giving locations"
+            " Batch reads with also. Start Python investigations with trace TERM in PATH."
+            " Use search TERM in DIR giving sites for lines with owners. Examples: read FILE also read FILE2"
             " | list files in DIR recursively matching *.py then count | inspect NAME in DIR including callers"
             " | read FILE as csv then summarize total price and count where price exceeds 30."
         ),
@@ -299,7 +300,7 @@ class Server:
             batch = any(s.link == "also" for s in steps)
             if all(s.spec.effect == "read" for s in steps) and (batch or any(
                     s.spec.family == "projects" or s.args.get("enclosing") or s.args.get("implementations")
-                    or s.args.get("signatures") for s in steps)):
+                    or s.args.get("signatures") or s.args.get("sites") or s.args.get("trace") for s in steps)):
                 self.ctx.source_pool = SourcePool(inspections.index, batch)
             try:
                 result = self.engine.run(text, _parsed=(steps, parse_ms), reply="full" if compact else reply,

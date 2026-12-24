@@ -23544,6 +23544,7 @@ VALUE = "{value:word}"
 FIELD = "{field:field}"
 PAIR = ("{source:glob} to {destination:path}", "{source:glob} {destination:word}")
 SCOPE = (RECURSE, DEPTH, MATCH, EXCEPT, HIDDEN)
+SEARCH_PROJECTIONS = {"locations", "files", "enclosing", "implementations", "signatures", "trace", "sites"}
 
 
 def entries(original=(), *, windows=False):
@@ -23617,11 +23618,13 @@ def entries(original=(), *, windows=False):
     )
     add(
         "read",
-        ("first {first:int} from {path:path}", "last {last:int} from {path:path}", PATH),
+        ("first {first:int} from {path:path}", "last {last:int} from {path:path}",
+         *(("lines {from:int} to {to:int} in " + PATH,) if windows else ()), PATH),
         (
             "from byte {byte:int} to {end:int}",
             "from the end up to {kilobytes:int} kilobytes",
             "from {from:int} to {to:int}",
+            *(("lines {from:int} to {to:int}",) if windows else ()),
             "with numbers @numbers",
             "giving lines @lines",
             "as rows @rows",
@@ -23682,6 +23685,7 @@ def entries(original=(), *, windows=False):
             "giving locations @locations",
             "giving enclosing definitions @enclosing",
             *(("giving implementations @implementations", "giving signatures @signatures",
+               "giving sites @sites", "giving context @trace",
                "if changed @conditional", "giving changes @delta", "giving updates @updates") if windows else ()),
             LIMIT,
         ),
@@ -23724,6 +23728,7 @@ def entries(original=(), *, windows=False):
         (
             MATCH,
             EXCEPT,
+            *(("at line {line:int}",) if windows else ()),
             "expecting {matches:int} match",
             "expecting {matches:int} matches",
             "once per file @once",
@@ -24211,6 +24216,7 @@ OPERATORS = (
 )
 VECTORS = {"words", "fields", "paths"}
 VARIABLE = VECTORS | {"path", "glob", "text", "field"}
+MEASURE_OPS = {"total", "average", "maximum", "minimum"}
 IDENTIFIER = re.compile(r"[A-Za-z_][A-Za-z0-9_]{0,63}\Z")
 
 
@@ -24359,11 +24365,14 @@ def match(rule, words, reserved=(), *, whole_source=False):
                 # binding a conditional aggregate through the where grammar.
                 group = []
                 metric = 0
+                conditional = False
                 for word in [*chunk, Token("and", 0, 0)]:
                     if word.key != "and":
                         group.append(word)
                         continue
-                    if [t.key for t in group[:2]] == ["count", "where"]:
+                    if group[0].key == "count" or group[0].key in MEASURE_OPS:
+                        conditional = [t.key for t in group[:2]] == ["count", "where"]
+                    if conditional:
                         val[metric] = " ".join('"' + t.text.replace('"', '""') + '"' if t.quoted else t.text
                                               for t in group)
                     group = []
@@ -24440,9 +24449,8 @@ def bind(spec, args):
             raise Fault("conflicting_clauses")
     if spec.name == "read" and args.get("conditional") and args.keys() - {"path", "conditional"}:
         raise Fault("conflicting_clauses")
-    projections = {"locations", "files", "enclosing", "implementations", "signatures"}
-    if spec.name == "search" and projections & args.keys():
-        if "path" not in args or len((projections | {"context"}) & args.keys()) != 1:
+    if spec.name == "search" and SEARCH_PROJECTIONS & args.keys():
+        if "path" not in args or len((SEARCH_PROJECTIONS | {"context"}) & args.keys()) != 1:
             raise Fault("conflicting_clauses")
     if len({"conditional", "delta", "updates"} & args.keys()) > 1:
         raise Fault("conflicting_clauses")
@@ -24482,6 +24490,11 @@ def bind(spec, args):
         args.get(k) == "" for k in ("old", "path", "source", "destination")
     ):
         raise Fault("invalid_arguments")
+    if spec.name == "replace" and "line" in args and (
+        {"all", "matching", "except", "once"} & args.keys() or args.get("matches", 1) != 1
+        or any(c in args[k] for c in "\r\n" for k in ("old", "new"))
+    ):
+        raise Fault("conflicting_clauses", "Use at line for one match on one line of one file.")
     if spec.name == "run" and args.get("behind") and ("output" in args or "errors" in args):
         raise Fault("conflicting_clauses", "Use a foreground run to save captured output.")
     if spec.name == "save recipe" and not args.get("recipe"):
@@ -24576,7 +24589,11 @@ def infer_rows(source, consumer):
     a = consumer.args
     fields = [a[key] for key in ("left", "source_field", "primary", "field", "lhs") if key in a]
     if consumer.name in ("summarize", "summarize by"):
-        fields += [name["field"] if isinstance(name, dict) else name for _, name, _ in measures(a) if name]
+        for op, field, _ in measures(a):
+            if op == "count":
+                fields.extend(c["field"] for c in field)
+            elif field:
+                fields.append(field)
         if "group" in a:
             fields.append(a["group"])
     if fields and all(f not in ("line", "text", "name", "first word") for f in fields):
@@ -24700,6 +24717,14 @@ def inspection_words(words):
         at = words[position]
         return [Token(s, at.start, at.end) for s in text.split()]
 
+    if keys[0] == "trace" and "in" in keys[2:]:
+        # The projection precedes incremental-read and match-limit clauses.
+        end = len(words)
+        if keys[-4:-2] == ["up", "to"] and keys[-1] == "matches":
+            end -= 4
+        if keys[end-2:end] in (["if", "changed"], ["giving", "changes"], ["giving", "updates"]):
+            end -= 2
+        return phrase("search", 0) + words[1:end] + phrase("giving context", end-1) + words[end:]
     if keys[0] == "in" and keys[2:3] == ["inspect"]:
         end = next((i for i in range(3, len(keys)) if keys[i] in ("to", "including", "within", "if", "giving")),
                    len(keys))
@@ -24714,6 +24739,8 @@ def inspection_words(words):
                 return words[:i] + phrase("including", i) + words[i+1:]
     if keys[:1] == ["from"] and keys[2:3] == ["show"]:
         return words[:2] + inspection_words(phrase("summarize", 2) + words[3:])
+    if keys[:2] == ["summarize", "giving"]:
+        words, keys = words[:1] + words[2:], keys[:1] + keys[2:]
     if keys[0] == "summarize" and len(keys) >= 4 and keys[1] != "by" and keys[-2] == "by":
         return words[:1] + words[-2:] + phrase("giving", 1) + words[1:-2]
     return words
@@ -28527,28 +28554,38 @@ QUERY_NAMES = frozenset(
 def measures(a):
     if "metrics" not in a:
         return [("sum", None, "sum")]
-    seen = {a.get("group")}
     out = []
     for entry in a["metrics"]:
         op, _, field = entry.partition(" ")
         op = op.lower()
-        if op == "count" and field.lower().startswith("where "):
+        if entry.lower() == "count":
+            out.append(("count", [], "count"))
+        elif op in MEASURE_OPS and field:
+            out.append((op, field, op + "_" + field.replace(" ", "_")))
+        else:
+            # In "count where A is X and B exceeds 1 and total C", the
+            # second predicate belongs to the count, not to the whole group.
+            if op == "count" and field.lower().startswith("where "):
+                conditions, name = [], "count_" + field.partition(" ")[0]
+            elif out and out[-1][0] == "count" and out[-1][1]:
+                _, conditions, name = out.pop()
+                field = "where " + entry
+                name += "_and"
+            else:
+                raise Fault(
+                    "invalid_arguments", "Use count, total, minimum, maximum or average followed by a field."
+                )
             words = query_words(list(tokens(field)))
             condition = match("{field:field} {operator:operator} {value:text}", words[1:])
             if not condition:
                 raise Fault("invalid_arguments", "Use count where FIELD is VALUE.")
-            name = "count_" + "_".join(w.text for w in words)
-            field = condition
-        elif not (entry.lower() == "count" or op in ("total", "average", "maximum", "minimum") and field):
-            raise Fault(
-                "invalid_arguments", "Use count, total, minimum, maximum or average followed by a field."
-            )
-        else:
-            name = op + ("_" + field.replace(" ", "_") if field else "")
+            conditions.append(condition)
+            out.append(("count", conditions, name + "_" + "_".join(w.text for w in words[1:])))
+    seen = {a.get("group")}
+    for _, _, name in out:
         if name in seen:
             raise Fault("duplicate_field", field=name)
         seen.add(name)
-        out.append((op, field, name))
     return out
 
 
@@ -28723,7 +28760,7 @@ def grouped(ctx, a, incoming):
                 vals = state[2]
                 for j, (op, field, _) in enumerate(specs):
                     if op == "count":
-                        if not field or satisfies(row, field):
+                        if not field or all(satisfies(row, test) for test in field):
                             vals[j] += 1
                         continue
                     n = number(field_value(row, field), i, field) if field else calculate(row, a, i)
@@ -29923,14 +29960,28 @@ def replace_text(ctx, tx, a):
         read = getattr(ctx, "read_for_edit", ctx.read) if len(paths) == 1 and not a.get("preview") else ctx.read
         raw = read(file)
         bom, text = decode(raw)
-        hits = text.count(a["old"])
+        start, end = 0, len(text)
+        if "line" in a:
+            # Match the line numbering of read and search. Keep the original
+            # bytes outside the selected line, including its line ending.
+            for _ in range(a["line"] - 1):
+                start = text.find("\n", start) + 1
+                if not start:
+                    raise Fault("invalid_range")
+            if start == len(text):
+                raise Fault("invalid_range")
+            newline = text.find("\n", start)
+            if newline >= 0:
+                end = newline - int(newline > start and text[newline - 1] == "\r")
+        hits = text.count(a["old"], start, end)
         totals.append({"path": ctx.display(file), "matches": hits})
         if not a.get("all") and hits != a.get("matches", 1):
             invalid.append(totals[-1])
             continue
         if len(text) + hits * (len(a["new"]) - len(a["old"])) > LIMITS["file"]:
             raise Fault("file_too_large")
-        new = bom + text.replace(a["old"], a["new"]).encode()
+        changed = text[start:end].replace(a["old"], a["new"])
+        new = bom + (text[:start] + changed + text[end:]).encode()
         if a.get("syntax") or (a.get("once") and file.suffix == ".py"):
             try:
                 compile(new, str(file), "exec", dont_inherit=True)
@@ -29941,7 +29992,10 @@ def replace_text(ctx, tx, a):
         tx.put(file, new, replace=True, matches=hits, observed=raw)
     if invalid:
         return result(totals, "match_count", status="failed", changed=0, conflicts=len(invalid))
-    return tx.finish(a.get("preview"))
+    outcome = tx.finish(a.get("preview"))
+    if a.get("syntax") and outcome.status == "ok":
+        outcome.data["syntax"] = "valid"
+    return outcome
 
 
 def edit(ctx, tx, name, a):
@@ -32014,7 +32068,8 @@ def chain(ctx, steps):
         ctx.bound = dict(ctx.versions)
         next_step = steps[index + 1] if index + 1 < len(steps) else None
         ctx.path_fields = None
-        ctx.count_matches = (step.name == "search" and not {"files", "locations", "enclosing"} & step.args.keys()
+        ctx.search_hints = step.name == "search" and (not next_step or next_step.link == "also")
+        ctx.count_matches = (step.name == "search" and not SEARCH_PROJECTIONS & step.args.keys()
                              and can_pipe(step, next_step)
                              and next_step.name == "count" and not next_step.args)
         if step.spec.returns == "path" and can_pipe(step, next_step):

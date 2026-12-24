@@ -35,17 +35,20 @@ HELP = {
     "behavior": ["show calls made by NAME in FILE", "show conditions in NAME in FILE",
                  "show return statements of NAME in FILE", "show error handling in NAME in FILE",
                  "show assignments to FIELD in FILE", "show uses of FIELD in NAME in FILE"],
-    "code": ["inspect NAME in FILE including callers", "show signatures of FILE", "help behavior",
+    "code": ["trace TERM in DIR", "search TERM in DIR giving sites",
+             "inspect NAME in FILE including callers", "show signatures of FILE", "help behavior",
              "read definition NAME in FILE giving updates",
              "search TERM in PATH giving implementations", "find callers of NAME in PATH giving definitions"],
     "reuse": ["read definition NAME in FILE if changed", "from last result then count",
               "read FILE as csv then remember as X without output", "check value X", "refresh value X"],
     "edit": ['replace "OLD" with "NEW" in FILE expecting 1 match showing differences',
+             'replace "OLD" with "NEW" in FILE.py at line 10 checking syntax showing differences',
              'replace "OLD" with "NEW" in FILE.py checking syntax showing differences', "check syntax FILE",
              "show differences for change ID", "verify change ID checking syntax", "undo change ID"],
     "changes": ["read changes to definition NAME in FILE", "search TERM in PATH giving changes",
                 "verify change ID checking syntax", "show affected definitions for change ID"],
     "analysis": ["list files then count", "read FILE as csv then summarize count and total price",
+                 "read FILE as csv then summarize by region giving count where status is open and price exceeds 30",
                  "from X if current then sum price"],
 }
 
@@ -245,7 +248,7 @@ class Inspections:
                 response["steps"][0].update(code="relocated", rows=1)
         if (self.defer and len(steps) == 1 and response["items"]
                 and response["schema"] in ("line.v1", "context.v1", "match.v1")
-                and response["code"] in ("read", "context", "selections", "behavior", "searched")):
+                and response["code"] in ("read", "context", "selections", "behavior", "searched", "trace", "sites")):
             path = response["steps"][0].get("path")
             labels = {r.get("path", path) for r in response["items"] if "text" in r}
             if labels and None not in labels and len(labels) <= 256:
@@ -263,8 +266,9 @@ class Inspections:
                             label = row.get("path", path)
                             line = row["line"]
                             lo, hi = ranges.get(label, (line, line))
+                            tail = row.get("after", row.get("continuation", ()))
                             ranges[label] = (min(lo, line - len(row.get("before", ()))),
-                                             max(hi, line + len(row.get("after", ()))))
+                                             max(hi, line + len(tail)))
                     saved.update(versions=versions, path=path, ranges=ranges)
         return saved
 
@@ -323,6 +327,9 @@ class Inspections:
             return context.behavior(ctx, self.index, name, a)
         if name in ("read context for", "show signatures of", "show public definitions in"):
             return context.inspect(ctx, self.index, name, a)
+        if name == "search" and (a.get("trace") or a.get("sites")):
+            from .tracing import evidence
+            return evidence(ctx, self.index, a)
         if name in ("search", "find callers of") and (a.get("implementations") or a.get("signatures")):
             self.hits = [] if self.positions is not None and a.get("implementations") else None
             try:
@@ -341,9 +348,10 @@ def source_rows(rows, path):
     """Expand search windows without duplicating overlapping source lines."""
     seen = set()
     for row in rows:
-        if "before" in row:
-            text = [*row["before"], row["text"], *row["after"]]
-            for n, line in enumerate(text, row["line"] - len(row["before"])):
+        if "before" in row or "continuation" in row:
+            before = row.get("before", ())
+            text = [*before, row["text"], *row.get("after", row.get("continuation", ()))]
+            for n, line in enumerate(text, row["line"] - len(before)):
                 key = row["path"], n
                 if key not in seen:
                     seen.add(key)

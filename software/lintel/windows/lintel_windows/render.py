@@ -335,6 +335,46 @@ def table(rows):
     return "\n".join(output)
 
 
+def sites(rows, cwd, trace, step=None, sources=None):
+    out = ["Lexical excerpts (* match, > caller, + related)" if trace else "Lexical matches"]
+    if step:
+        matches, files = step["matches"], step["scanned"]
+        out[0] += f" ({matches} matching line" + ("" if matches == 1 else "s")
+        out[0] += f", {files} file" + ("" if files == 1 else "s") + " scanned)"
+    if not trace and any(r.get("continuation") for r in rows):
+        out[0] += " (+ continuation)"
+    for path, file in groupby(rows, key=lambda r: r["path"]):
+        label = relative(path, cwd)
+        if not safe(label) or label.startswith("@"):
+            return None
+        out.append(label)
+        for owner, block in groupby(file, key=lambda r: r["owner"]):
+            if not safe(owner):
+                return None
+            out.append(owner)
+            previous = None
+            for r in block:
+                if UNSAFE.search(r["text"].replace("\t", "")):
+                    return None
+                mark = {"match": "*", "context": "", "caller": ">", "related": "+"}[r["role"]] if trace else ""
+                if sources and r["role"] in ("context", "related"):
+                    source = sources.get((path, r["line"], r["text"]))
+                    if source:
+                        if previous == (source, mark):
+                            out[-1] += f',{r["line"]}'
+                        else:
+                            out.append(f'{mark}group {source} lines {r["line"]}')
+                        previous = source, mark
+                        continue
+                previous = None
+                out.append(f'{mark}{r["line"]}:{r["text"]}')
+                for line, text in enumerate(r.get("continuation", ()), r["line"] + 1):
+                    if UNSAFE.search(text.replace("\t", "")):
+                        return None
+                    out.append(f"+{line}:{text}")
+    return "\n".join(out)
+
+
 def context_rows(rows, cwd, code):
     out = [] if code == "signatures" else ["Lexical"]
     for (path, notes), group in groupby(rows, key=lambda r: (r["path"], "note" in r)):
@@ -446,6 +486,8 @@ def body(result, view):
     if last["code"] == "relocated":
         return None
     if rows and result["schema"] == "context.v1":
+        if last["code"] in ("trace", "sites"):
+            return sites(rows, cwd, last["code"] == "trace", last)
         text = context_rows(rows, cwd, last["code"])
         if text and last["code"] == "behavior" and all(
                 r["path"] == rows[0]["path"] and "text" in r for r in rows):
@@ -560,14 +602,16 @@ def batch(result, reuse):
     if answers is None:
         return None
     plain = brick.encode(answers)
-    if result["status"] != "ok" or not any(len(r["items"]) > 1 or (
-            r["items"] and r["schema"] == "context.v1") for r, _ in parts):
+    if result["status"] != "ok" or not any(
+            len(r["items"]) > 1 or (r["items"] and r["schema"] == "context.v1")
+            or r["steps"][-1].get("suggestions") for r, _ in parts):
         return plain
     history = {}
     if reuse and isinstance(reuse[1], list):
         history = {s["first_step"]: s for s in reuse[1] if s.get("versions")}
     blocks = []
     sources = {}
+    matches = {}
     if result["next"]:
         blocks.append(f'@page {result["next"]} {result["total_rows"]}'.encode())
     for number, (branch, answer) in enumerate(parts, 1):
@@ -576,6 +620,29 @@ def batch(result, reuse):
         local = (reuse[0], saved, previous, reuse[3]) if saved else None
         data = render(branch, answer, local) or brick.encode(answer)
         group_number = answers["groups"][number-1]["group"] if isinstance(answers, dict) else number
+        if (branch["schema"] == "line.v1" and branch["code"] == "read" and len(branch["steps"]) == 1
+                and not isinstance(answers, dict) and not data.startswith(b"@reuse")):
+            path = branch["steps"][0]["path"]
+            for row in branch["items"]:
+                sources[path, row["line"], row["text"]] = group_number
+        if (branch["code"] in ("trace", "sites") and branch["items"]
+                and not isinstance(answers, dict) and branch["schema"] == "context.v1"):
+            # Only refer to labelled matches visible in this very reply.
+            # Preserve the new search's file count even when its hits coincide.
+            body = data.partition(b"\n")[2] if data.startswith(b"@details ") else data
+            if body.startswith((b"Lexical excerpts (", b"Lexical matches")):
+                if sources and branch["code"] == "trace":
+                    shared = sites(branch["items"], branch["cwd"], True, branch["steps"][-1], sources)
+                    if shared:
+                        data = data[:-len(body)] + preferred(body.decode(), shared).encode()
+                hits = tuple((r["path"], r["line"], r["owner"], r["text"], tuple(r.get("continuation", ())))
+                             for r in branch["items"] if r["role"] == "match")
+                if hits and hits in matches and branch["code"] == "sites" and not answer.get("details"):
+                    origin, mark = matches[hits]
+                    header = body.split(b"\n", 1)[0].decode()
+                    data = preferred(data.decode(), f"{header} = {mark}matches in group {origin}").encode()
+                elif hits:
+                    matches[hits] = group_number, "* " if branch["code"] == "trace" else ""
         if (branch["schema"] == "context.v1" and branch["items"] and not answer.get("details")
                 and data.startswith(b"Lexical\n")):
             lines = [r for r in branch["items"] if "text" in r]
@@ -610,7 +677,9 @@ def reused(result, inspections, current, previous, cache):
     """Render exact references only when requested and cheaper than the original."""
     from .inspections import source_rows
 
-    if not isinstance(current, dict) or not current.get("versions"):
+    # A delivered trace can supply lines to later reads. A plain source
+    # reference cannot replace a trace's declaration names and match roles.
+    if result["code"] in ("trace", "sites") or not isinstance(current, dict) or not current.get("versions"):
         return None
     rows = list(source_rows(result["items"], current.get("path")))
     cwd = result["cwd"]
@@ -683,7 +752,7 @@ def render(result, view, reuse=None):
     if "change" in view:
         if (view.get("changed") and view.get("reversible") and not result["next"]
                 and not result.get("offset") and result["complete"]
-                and not view.keys() - {"id", "change", "changed", "reversible", "undone", "paths", "differences"}):
+                and not view.keys() - {"id", "change", "changed", "reversible", "undone", "paths", "differences", "syntax"}):
             # Revision evidence stays in the journal and the full diff view.
             out = {k: v for k, v in view.items() if k != "paths"}
             if view["changed"] > 1:
@@ -704,11 +773,18 @@ def render(result, view, reuse=None):
             return brick.encode(out)
         return None
     extra = view.get("details", ())
+    if (result["code"] in ("trace", "sites") and not result["items"] and len(extra) == 1
+            and extra[0].keys() == {"step", "suggestions"}):
+        hints = sites(extra[0]["suggestions"], result["cwd"], False)
+        if hints:
+            return hints.replace("Lexical matches", "No literal matches. Possible related sites", 1).encode()
     if result["steps"][-1]["directive"] == "check syntax" and len(result["steps"]) == 1:
         checked = body(result, view)
         if checked:
             return checked.encode()
     for detail in extra:
+        if result["code"] == "trace" and detail.keys() == {"step", "bare_calls"}:
+            continue
         if (result["code"] == "catalogue" and result["schema"] == "schema.v1"
                 and detail.keys() == {"step", "digest"}):
             continue  # Retain the catalogue digest in the @details header.

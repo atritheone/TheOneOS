@@ -116,9 +116,9 @@ After installing Lintel, register the Brick MCP tool and install the optional Li
 lintel --codex
 ```
 
-Restart the MCP connection and open a trusted project folder. Try `$lintel find all TODOs in this project`.
+Restart the MCP connection and open a trusted project folder. Start requests with `$lintel` to load the skill and call Brick directly. Try `$lintel find all TODOs in this project`.
 
-`brick` handles project queries, selected Windows inventory and one reversible edit per call. Check `tier` before editing. Use `undo change <id>` on the same connection. Codex may prompt for reads too because the tool can write.
+`brick` handles project queries, selected Windows inventory and one reversible edit per call. Check `tier` before editing. Use `at line N` in a replacement to require one match on that line. See `help edit`. Undo with `undo change <id>` on the same connection. Codex may prompt for reads too because the tool can write.
 
 </details>
 
@@ -164,15 +164,19 @@ Use `python -I software/lintel/check_recovery.py --exe PATH_TO_LAB_LINTEL_EXE` t
 Use `then` for pipelines and `also` for independent reads, including combined queries. Try `help combined`, `help code`, `help edit` or `help reuse`. Run the Python examples in the folder containing [mcp.py](software/lintel/windows/lintel_windows/mcp.py).
 
 ```text
-read orders.csv as csv then summarize total price and count where price exceeds 30
+read orders.csv as csv then summarize total price and count where status is open and price exceeds 30
 read orders.csv as csv then remember as orders without output
 from orders sum price
 in mcp.py show signatures and dependencies also check syntax mcp.py
+search response_too_large in . giving sites
+trace response_too_large in .
 inspect response in . including callers within 900 tokens
 read method Server.call in mcp.py if changed
 ```
 
-Python inspection is static. Choose a directory to include callers across files. Callers and references match spelling. Qualify ambiguous names. Depth 0 includes imports, 1 adds direct signatures by default, and 2–3 follow further dependencies. Increase the extra context budget if `deferred` is positive.
+Use `search names TERM` to locate files. For Python, `giving sites` shows matching lines and their enclosing declarations. `trace` adds selected context and related calls. Use `giving sites then count` to count matching lines. Suggestions for unmatched names are labelled separately. Use `read` for complete source.
+
+Python inspection is static. Choose a directory to include callers across files. Callers and references match spelling. Qualify ambiguous names. For `inspect`, depth 0 includes imports, 1 adds direct signatures by default, and 2–3 follow further dependencies. Increase the context budget or narrow the query if `deferred` is positive.
 
 For overlapping reads, send these requests on one MCP connection.
 

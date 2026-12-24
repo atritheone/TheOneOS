@@ -46,8 +46,7 @@ class SourcePool:
 
     def scan(self, ctx, name, args, provider):
         """Share one exhausted, verified scan between adjacent projections."""
-        key = name, brick.encode(sorted((k, v) for k, v in args.items()
-                            if k not in {"locations", "enclosing", "files", "signatures", "implementations"}))
+        key = name, brick.encode(sorted((k, v) for k, v in args.items() if k not in brick.SEARCH_PROJECTIONS))
         if self.last_scan and self.last_scan[0] == key:
             _, rows, code, schema, data, versions = self.last_scan
             ctx.tick()
