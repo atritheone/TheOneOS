@@ -106,10 +106,16 @@ WRITES = {
 }
 
 
-def tool(name, description, read):
+REPLIES = ("auto", "compact", "brief", "full", "reuse")
+
+
+def tool(allow_writes):
+    scope = "Project queries, code inspection and Windows inventory."
+    if allow_writes:
+        scope += " Or one reversible edit. Undo with undo change ID on this connection."
     return {
-        "name": name,
-        "description": description,
+        "name": "brick",
+        "description": scope + " Chain then, batch reads with also. Use help combined. next CURSOR continues pages.",
         "inputSchema": {
             "type": "object",
             "required": ["directive"],
@@ -120,26 +126,11 @@ def tool(name, description, read):
                     "minLength": 1,
                     "maxLength": 8192,
                 },
-                "reply": {"type": "string", "enum": ["auto", "compact", "brief", "full"] + (["reuse"] if read else [])},
+                "reply": {"type": "string", "enum": REPLIES},
             },
         },
-        "annotations": {"readOnlyHint": read, "destructiveHint": not read, "openWorldHint": False},
+        "annotations": {"readOnlyHint": not allow_writes, "destructiveHint": allow_writes, "openWorldHint": False},
     }
-
-
-TOOLS = [
-    tool(
-        "brick",
-        "Project reads and Windows inventory. Chain then, batch also. Try help combined, code, behavior or reuse. "
-        "reply=reuse may reference delivered lines. next CURSOR continues @page or JSON next. Receipt: show last result.",
-        True,
-    ),
-    tool(
-        "change",
-        "One approved reversible project edit. Use undo change ID on this connection.",
-        False,
-    ),
-]
 
 
 def response(value, error=False, *, compact=False, auto=False, undo=None, reuse=None):
@@ -230,7 +221,7 @@ class References:
 
 
 class Server:
-    def __init__(self, engine, reply="brief"):
+    def __init__(self, engine, reply="brief", *, allow_writes=False):
         self.engine = engine
         self.reply = reply
         self.changes = set()
@@ -238,18 +229,19 @@ class Server:
         self.requests = queue.Queue(16)
         self.active = None
         self.ready = False
-        self.commands = {t["name"] for t in TOOLS}
+        # Older clients may have preapproved brick as a read-only tool.
+        self.allow_writes = allow_writes
         self.ctx = engine.ctx
         root = self.ctx.cwd
         if root.parent == root or root == Path.home() or root.resolve(strict=True) != root:
             raise brick.Fault("project_directory_required")
         self.ctx.workspace = root
 
-    def call(self, name, args):
+    def call(self, args):
         if not isinstance(args, dict) or "directive" not in args or args.keys() - {"directive", "reply"}:
             raise ValueError("One directive is required")
         reply = args.get("reply", self.reply)
-        if reply not in ("auto", "compact", "brief", "full") and not (name == "brick" and reply == "reuse"):
+        if reply not in REPLIES:
             raise ValueError("Invalid reply mode")
         text = args["directive"]
         if not isinstance(text, str) or not 0 < len(text) <= 8192 or "\0" in text:
@@ -262,7 +254,7 @@ class Server:
                 raise ValueError("Empty directive")
             for step in steps:
                 spec = step.spec
-                if name == "brick":
+                if spec.effect != "write":
                     allowed = (
                         spec.effect == "read"
                         and (spec.family == "records" or step.name in READS.get(spec.family, ()))
@@ -270,19 +262,24 @@ class Server:
                     ) or (spec.effect == "session" and step.name in SESSION)
                 else:
                     allowed = (
-                        name == "change"
+                        self.allow_writes
                         and len(steps) == 1
-                        and spec.effect == "write"
+                        and reply != "reuse"
                         and step.name in WRITES
                         and not step.args.get("preview")
                         and (step.name != "undo change" or step.args.get("target") in self.changes)
                     )
                 if not allowed or step.args.get("each"):
+                    message = "Use project queries or one supported reversible change."
+                    if spec.effect == "write" and not self.allow_writes:
+                        message = "Read-only connection. Run lintel --codex and reconnect to enable edits."
+                    elif spec.effect == "write" and reply == "reuse":
+                        message = "Use reuse only for reads."
                     return response(
                         {
                             "code": "not_allowed",
                             "directive": step.name,
-                            "message": "Use project queries or one supported reversible change.",
+                            "message": message,
                         },
                         True,
                     )
@@ -308,7 +305,7 @@ class Server:
                 inspections.positions = None
                 inspections.defer = False
             for item in result["steps"]:
-                if name == "change" and item.get("change") and item["code"] == "committed":
+                if steps[0].spec.effect == "write" and item.get("change") and item["code"] == "committed":
                     self.changes.add(item["change"])
             undo = steps[0].args["target"] if steps[0].name == "undo change" else None
             cursor = self.ctx.cursors.get(result.get("next"))
@@ -384,10 +381,10 @@ class Server:
                 elif not self.ready:
                     packet["error"] = {"code": -32600, "message": "Initialize first"}
                 elif method == "tools/list":
-                    packet["result"] = {"tools": TOOLS}
-                elif method == "tools/call" and params.get("name") in self.commands:
+                    packet["result"] = {"tools": [tool(self.allow_writes)]}
+                elif method == "tools/call" and params.get("name") == "brick":
                     self.active = uid
-                    packet["result"] = self.call(params["name"], params.get("arguments", {}))
+                    packet["result"] = self.call(params.get("arguments", {}))
                 else:
                     packet["error"] = {"code": -32601, "message": "Unknown method or tool"}
             except (ValueError, TypeError, KeyError):
@@ -399,5 +396,5 @@ class Server:
         return 0
 
 
-def serve(engine, reply="brief"):
-    return Server(engine, reply).run()
+def serve(engine, reply="brief", *, allow_writes=False):
+    return Server(engine, reply, allow_writes=allow_writes).run()

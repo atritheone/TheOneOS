@@ -29,7 +29,8 @@ HELP = """Lintel    The One OS on Windows
 
 Use --local first to ignore media containing The One OS, or --usb [D:] to require it.
 Use --here for the caller's current directory. --json is an alias for execute.
-  lintel --local --mcp [--auto|--compact]  Serve project tools for Codex on stdio
+  lintel --codex                           Register Brick and the Lintel skill (--help for options)
+  lintel --local --mcp [--auto|--compact] [--allow-writes]  Serve Brick on stdio
 
 With piped stdin and no directive, each line is a Brick directive.
 Inside Brick, enter help, list drives or help run. Press Ctrl+D to leave."""
@@ -103,7 +104,11 @@ def run(drives, current, args, channel, language=None):
     if args == ["--version"]:
         print(f"Lintel · The One OS {release['version']} · Brick · Python {release['python']}")
         return 0
-    if args in (["--mcp"], ["--mcp", "--compact"], ["--mcp", "--auto"]):
+    if args[:1] == ["--mcp"]:
+        allow_writes = args[-1] == "--allow-writes"
+        options = args[1:-1] if allow_writes else args[1:]
+        if options not in ([], ["--compact"], ["--auto"]):
+            raise Fault("invalid_arguments", "Use --mcp [--auto|--compact] [--allow-writes]")
         mode, start, words = "mcp", translate(drives, current), []
     else:
         mode, start, words = ("status", "1/", []) if args == ["--status"] else configure(args, current, drives)
@@ -127,7 +132,7 @@ def run(drives, current, args, channel, language=None):
         if mode == "mcp":
             from .mcp import serve
 
-            return serve(engine, args[1][2:] if len(args) == 2 else "brief")
+            return serve(engine, options[0][2:] if options else "brief", allow_writes=allow_writes)
         if mode == "session":
             from .session import Session
 

@@ -1,13 +1,17 @@
-"""Register the installed Lintel stdio tools for this Windows user's Codex."""
+"""Register Brick and the optional per-user Lintel skill for Codex."""
 
 import argparse
 import ctypes
+import hashlib
 import json
 import os
 import subprocess
 import tempfile
 import tomllib
 from pathlib import Path
+
+SERVER_ARGS = ["--local", "--mcp", "--auto", "--allow-writes"]
+SKILL = Path(__file__).resolve().parent / "skills/lintel/SKILL.md"
 
 
 def probe(exe):
@@ -19,7 +23,7 @@ def probe(exe):
         env = {k: v for k, v in os.environ.items() if not k.upper().startswith("LINTEL_")}
         env["LOCALAPPDATA"] = folder
         proc = subprocess.Popen(
-            [exe, "--local", "--mcp", "--auto"], cwd=work, env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE
+            [exe, *SERVER_ARGS], cwd=work, env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE
         )
         try:
 
@@ -36,16 +40,15 @@ def probe(exe):
                     raise RuntimeError("Invalid MCP response")
                 return reply["result"]
 
-            def call(command, uid, *, change=False, denied=False):
+            def call(command, uid, *, denied=False):
                 result = send(
                     "tools/call",
-                    {"name": "change" if change else "brick", "arguments": {"directive": command}},
+                    {"name": "brick", "arguments": {"directive": command}},
                     uid,
                 )
                 if result.get("isError", False) != denied:
                     raise RuntimeError(f"Unexpected result for {command!r}: {result}")
-                text = result["content"][0]["text"]
-                return json.loads(text) if change else text
+                return result["content"][0]["text"]
 
             send(
                 "initialize",
@@ -57,23 +60,24 @@ def probe(exe):
                 1,
             )
             send("notifications/initialized", {}, None)
-            if {t["name"] for t in send("tools/list", {}, 2)["tools"]} != {"brick", "change"}:
-                raise RuntimeError("Missing Lintel tools")
+            tools = send("tools/list", {}, 2)["tools"]
+            if len(tools) != 1 or tools[0]["name"] != "brick" or tools[0]["annotations"]["readOnlyHint"]:
+                raise RuntimeError("Expected one write-capable Brick tool. Update Lintel first.")
             call("read example.txt", 3)
-            call("create blocked.txt", 4, denied=True)
+            call("create blocked.txt also create second.txt", 4, denied=True)
             call("tier; create blocked.txt", 5, denied=True)
             call("read ../private.txt", 6, denied=True)
-            call("launch windows git", 7, change=True, denied=True)
+            call("launch windows git", 7, denied=True)
             call("read windows system", 8)
-            call("create tier demo", 9, change=True)
+            call("create tier demo", 9)
             call("ct demo", 10)
             if not call("tier", 11).endswith("/demo"):
                 raise RuntimeError("Session lost current tier")
-            answer = call("create test.txt", 12, change=True)
+            answer = json.loads(call("create test.txt", 12))
             if not (work / "demo/test.txt").is_file():
                 raise RuntimeError("Missing change")
-            call("undo change " + answer["change"], 13, change=True)
-            call("create ../../blocked.txt", 14, change=True, denied=True)
+            call("undo change " + answer["change"], 13)
+            call("create ../../blocked.txt", 14, denied=True)
             call("run example.txt", 15, denied=True)
             if (work / "demo/test.txt").exists() or list(Path(folder).rglob("blocked.txt")):
                 raise RuntimeError("Unexpected file effects")
@@ -90,51 +94,70 @@ def probe(exe):
     print("Passed MCP discovery, project scope, Windows inventory, tier navigation, change and undo.")
 
 
-def configure(exe, remove):
-    folder = Path(os.environ.get("CODEX_HOME") or Path.home() / ".codex")
-    conf = folder / "config.toml"
-    old = conf.read_bytes() if conf.exists() else b""
-    body = old.decode("utf-8-sig")
+def contents(path):
+    if path.is_symlink() or path.is_junction():
+        raise RuntimeError(f"Refusing to modify a linked path: {path}")
+    return path.read_bytes() if path.exists() else None
+
+
+def replace(path, old, new):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    if contents(path) != old:
+        raise RuntimeError(f"{path} changed, try again")
+    if new is None:
+        path.unlink()
+        return
+    with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as out:
+        tmp = Path(out.name)
+        out.write(new)
+    try:
+        if old is None:
+            tmp.rename(path)
+        elif not ctypes.windll.kernel32.ReplaceFileW(str(path), str(tmp), None, 0, None, None):
+            raise ctypes.WinError()
+    finally:
+        tmp.unlink(missing_ok=True)
+
+
+def registration(exe, old, remove):
+    body = (old or b"").decode("utf-8-sig")
     before = tomllib.loads(body)
     current = before.get("mcp_servers", {}).get("lintel")
     header = "# BEGIN Lintel managed MCP\n"
     end = "# END Lintel managed MCP\n"
-    settings = {
-        "command": str(exe),
-        "args": ["--local", "--mcp", "--auto"],
-        "default_tools_approval_mode": "writes",
-        "tools": {"change": {"approval_mode": "prompt"}},
-    }
 
-    def managed(args):
+    def managed(args, tool):
         return (
             header + "[mcp_servers.lintel]\ncommand = " + json.dumps(str(exe), ensure_ascii=False)
             + "\nargs = " + json.dumps(args)
-            + '\ndefault_tools_approval_mode = "writes"\ntools.change.approval_mode = "prompt"\n' + end
+            + f'\ndefault_tools_approval_mode = "writes"\ntools.{tool}.approval_mode = "prompt"\n' + end
         )
 
-    block = managed(settings["args"])
+    block = managed(SERVER_ARGS, "brick")
+    settings = tomllib.loads(block)["mcp_servers"]["lintel"]
+    legacy = [managed(["--local", "--mcp", *options], "change") for options in ([], ["--compact"], ["--auto"])]
     previous = None
-    for args in (["--local", "--mcp"], ["--local", "--mcp", "--compact"], settings["args"]):
-        if current == dict(settings, args=args) and body.count(managed(args)) == 1:
-            previous = managed(args)
-    if remove:
-        if current is None:
-            print("Lintel is already absent from Codex.")
-            return
-        if previous is None:
-            raise RuntimeError(
-                "Lintel registration was customized. Preserve the custom settings and remove it manually."
-            )
-        body = body.replace(previous, "", 1)
-    elif previous and previous != block:
-        body = body.replace(previous, block, 1)
-    else:
+    for candidate in [block, *legacy]:
+        if current == tomllib.loads(candidate)["mcp_servers"]["lintel"]:
+            for form in (candidate, candidate.replace("\n", "\r\n")):
+                if body.count(form) == 1:
+                    previous = form
+    if current is not None and not previous:
+        if remove:
+            print("Preserved the custom Lintel registration.")
+            return old
         if current == settings:
-            print("Lintel already configured.")
-            return
-        if current is not None or header in body:
-            raise RuntimeError("A different Lintel entry already exists. No configuration was changed.")
+            return old
+        raise RuntimeError("Custom Lintel registration preserved. Review config.toml manually.")
+    if previous:
+        if not remove and current == settings:
+            return old
+        body = body.replace(previous, "" if remove else block, 1)
+    elif remove:
+        return old
+    elif header.strip() in body or end.strip() in body:
+        raise RuntimeError("Incomplete Lintel registration. Review config.toml manually.")
+    else:
         body += ("" if not body or body.endswith("\n") else "\n") + block
     updated = tomllib.loads(body)
     if updated.get("mcp_servers", {}).get("lintel") != (None if remove else settings):
@@ -143,36 +166,104 @@ def configure(exe, remove):
         table.setdefault("mcp_servers", {}).pop("lintel", None)
     if before != updated:
         raise RuntimeError("Refusing unrelated settings changes")
-    folder.mkdir(parents=True, exist_ok=True)
-    if conf.is_symlink():
-        raise RuntimeError("Refusing to replace a linked configuration")
-    with tempfile.NamedTemporaryFile(dir=folder, delete=False) as out:
-        tmp = Path(out.name)
-        out.write(body.encode("utf-8-sig" if old.startswith(b"\xef\xbb\xbf") else "utf-8"))
+    return body.encode("utf-8-sig" if (old or b"").startswith(b"\xef\xbb\xbf") else "utf-8")
+
+
+def stamp(data):
+    return hashlib.sha256(data).hexdigest().encode() + b"\n"
+
+
+def skill_changes(codex, removing, check):
+    folder = codex / "skills/lintel"
+    skill = folder / "SKILL.md"
+    marker = folder / ".lintel.sha256"
+    for directory in (folder.parent, folder):
+        if directory.is_symlink() or directory.is_junction():
+            raise RuntimeError(f"Linked skill directory preserved: {directory}")
+    installed = contents(skill)
+    receipt = contents(marker)
+    owned = installed is not None and receipt == stamp(installed)
+    if removing:
+        if owned:
+            return [(skill, installed, None), (marker, receipt, None)]
+        if installed is not None:
+            print("Preserved the customised or unmanaged Lintel skill.")
+        return []
+
+    other = Path.home() / ".agents/skills/lintel/SKILL.md"
+    if other.exists() and other.resolve() != skill.resolve():
+        raise RuntimeError(f"Another Lintel skill exists at {other}. Use --mcp-only to keep it.")
+    if not owned and (installed is not None or receipt is not None or (folder.exists() and any(folder.iterdir()))):
+        raise RuntimeError(f"Unmanaged or edited skill preserved at {folder}. Use --mcp-only to keep it.")
+    source = SKILL.read_bytes().replace(b"\r\n", b"\n")
+    if check and installed is None:
+        print("Optional Lintel skill absent.")
+    elif source != installed:
+        return [(skill, installed, source), (marker, receipt, stamp(source))]
+    elif check:
+        print("Lintel skill matches the package.")
+    return []
+
+
+def configure(exe, args):
+    codex = Path(os.environ.get("CODEX_HOME") or Path.home() / ".codex")
+    conf = codex / "config.toml"
+    changes = []
+    if not args.remove_skill:
+        old = contents(conf)
+        new = registration(exe, old, args.remove)
+        if old != new:
+            changes.append((conf, old, new))
+    removing = args.remove or args.remove_skill
+    skills = [] if args.mcp_only else skill_changes(codex, removing, args.check)
+    changes.extend(skills)
+    if args.check:
+        if changes:
+            raise RuntimeError("Codex integration missing or outdated. Run lintel --codex.")
+        print("Brick registration is current.")
+        return
+    applied = []
     try:
-        if conf.exists():
-            if conf.read_bytes() != old:
-                raise RuntimeError("Codex settings changed, try again")
-            if not ctypes.windll.kernel32.ReplaceFileW(str(conf), str(tmp), None, 0, None, None):
-                raise ctypes.WinError()
-        else:
-            tmp.rename(conf)
-    finally:
-        tmp.unlink(missing_ok=True)
-    print("Removed Lintel from Codex." if remove else "Registered Lintel for Codex. Restart the MCP connection.")
+        for path, old, new in changes:
+            replace(path, old, new)
+            applied.append((path, old, new))
+    except BaseException:
+        for path, old, new in reversed(applied):
+            replace(path, new, old)
+        raise
+    if removing and skills:
+        try:
+            (codex / "skills/lintel").rmdir()
+        except OSError:
+            pass  # Keep unrelated files.
+    if not changes:
+        print("No changes needed.")
+    elif removing:
+        print("Removed managed Lintel files." + (" Restart the MCP connection." if args.remove else ""))
+    else:
+        print("Registered Brick" + ("" if args.mcp_only else " and the Lintel skill") + ". Restart the MCP connection.")
+
+
+def main(argv=None, default_exe=None):
+    parser = argparse.ArgumentParser(prog="lintel --codex" if default_exe else None, description=__doc__)
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--remove", action="store_true", help="remove managed registration and skill")
+    mode.add_argument("--remove-skill", action="store_true", help="remove only the managed skill")
+    mode.add_argument("--check", action="store_true", help="verify integration without changing settings")
+    mode.add_argument("--mcp-only", action="store_true", help="register Brick without touching skills")
+    parser.add_argument(
+        "--exe", type=Path, default=default_exe or Path(os.environ["LOCALAPPDATA"]) / "Programs/Lintel" / "bin/lintel.exe"
+    )
+    args = parser.parse_args(argv)
+    exe = args.exe.resolve()
+    try:
+        if not (args.remove or args.remove_skill):
+            probe(exe)
+        configure(exe, args)
+    except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as error:
+        parser.exit(1, f"lintel: {error}\n")
+    return 0
 
 
 if __name__ == "__main__":
-    parser = argparse.ArgumentParser()
-    mode = parser.add_mutually_exclusive_group()
-    mode.add_argument("--remove", action="store_true")
-    mode.add_argument("--check", action="store_true")
-    parser.add_argument(
-        "--exe", type=Path, default=Path(os.environ["LOCALAPPDATA"]) / "Programs/Lintel/bin/lintel.exe"
-    )
-    args = parser.parse_args()
-    exe = args.exe.resolve()
-    if not args.remove:
-        probe(exe)
-    if not args.check:
-        configure(exe, args.remove)
+    raise SystemExit(main())

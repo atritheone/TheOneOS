@@ -50,6 +50,8 @@ def inspect(path):
             if z.read("assets/" + p.name) != p.read_bytes():
                 raise ValueError(p.name)
         for key, source in {
+            "app/lintel_windows/codex.py": HERE / "codex.py",
+            "app/lintel_windows/skills/lintel/SKILL.md": HERE / "skills/lintel/SKILL.md",
             "__main__.py": HERE / "setup.py",
             "profile.json": HERE / "windows/profile.json",
             "app/windows_brick.py": ROOT / "source/build software/brick/brick.py",

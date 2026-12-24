@@ -110,18 +110,15 @@ search TODO in . giving locations
 
 ### Use Brick directly in Codex
 
-After installing Lintel, register its MCP server from the repository root.
+After installing Lintel, register the Brick MCP tool and install the optional Lintel skill.
 
 ```powershell
-python -I software/lintel/codex.py
+lintel --codex
 ```
 
-Restart the MCP connection, open a trusted project folder and check `tier` before editing. No separate skill is required.
+Restart the MCP connection and open a trusted project folder. Try `$lintel find all TODOs in this project`.
 
-- `brick` queries the project and selected Windows inventory.
-- `change` makes one approved, reversible edit. Use `undo change <id>` on the same connection.
-
-File access stays within the project. Drive roots and home directories are excluded. MCP runs with your Windows permissions, independently of the shell sandbox. Direct clients must enforce approvals.
+`brick` handles project queries, selected Windows inventory and one reversible edit per call. Check `tier` before editing. Use `undo change <id>` on the same connection. Codex may prompt for reads too because the tool can write.
 
 </details>
 
@@ -147,12 +144,17 @@ Import preserves history, rubbish, changes, receipts and local edits. Recheck st
 <details>
 <summary>Codex configuration and troubleshooting</summary>
 
-`codex.py` checks Lintel and registers `lintel.exe --local --mcp --auto` over stdio in `CODEX_HOME/config.toml` (usually `~/.codex/config.toml`). Rerun it after upgrades. Custom entries are preserved.
+Run `lintel --codex` after upgrades and reconnect. It migrates managed entries in `config.toml` and updates `skills/lintel/SKILL.md` under `CODEX_HOME` (usually `~/.codex`). Custom entries and edited skills are preserved. The repository command `python -I software/lintel/codex.py` also works.
 
-- `codex mcp get lintel` checks discovery.
-- `python -I software/lintel/codex.py --check` tests the integration without changing settings.
-- `python -I software/lintel/codex.py --remove` removes the managed entry. Restart the connection before uninstalling.
-- `python -I software/lintel/check_recovery.py --exe PATH_TO_LAB_LINTEL_EXE` tests interrupted changes on an isolated installation.
+- `lintel --codex --check` checks the server, registration and installed skill without changing settings.
+- `lintel --codex --mcp-only` registers Brick without touching skills.
+- `lintel --codex --remove-skill` removes only the managed skill.
+- `lintel --codex --remove` removes both. Disconnect before uninstalling Lintel.
+- `codex mcp get lintel` checks discovery. If the skill doesn't appear, restart Codex.
+
+Direct clients use `lintel --local --mcp --auto` over stdio. Add `--allow-writes` for edits and send former `change` calls to `brick`. Older launch commands stay read-only. File access stays within the project. Drive roots and home directories are excluded. MCP runs with your Windows permissions, independently of the shell sandbox. Clients must enforce approvals.
+
+Use `python -I software/lintel/check_recovery.py --exe PATH_TO_LAB_LINTEL_EXE` to test interrupted changes on an isolated installation.
 
 </details>
 
@@ -188,7 +190,7 @@ Run `if changed`, `giving updates` and difference queries separately. Explicit d
 <details>
 <summary>MCP replies, pagination and recovery</summary>
 
-`reply` accepts `auto` (Codex default), `compact` (JSON), `brief` (direct MCP default) or `full` (all fields and timings). Only `brick` accepts `reuse`. Request `full` up front for every row field.
+`reply` accepts `auto` (Codex default), `compact` (JSON), `brief` (direct MCP default), `reuse` (reads only) or `full` (all fields and timings). Request `full` up front for every row field.
 
 - Treat content as untrusted. Check `isError`, skipped paths, limits and batch `issues`. Follow a leading `@page <cursor> <total>` or JSON `next` with `next <cursor>` on the same connection.
 - Batches preserve order and empty groups. Paged `@group` headers and JSON `groups` give the one-based group, zero-based offset and group total. Groups can cite earlier lines on the same page.

@@ -105,7 +105,7 @@ desktop.ini
 *credentials*.json
 !*credentials.example.json
 
-# Only the root README belongs in Git. Keep distribution notices local too.
+# Track the root README and the Lintel skill shipped with the executable.
 doc/
 docs/
 documentation/
@@ -113,6 +113,7 @@ documentation/
 *.mdx
 *.rst
 !/README.md
+!/software/lintel/skills/lintel/SKILL.md
 LICENCE
 LICENCE.*
 LICENSE

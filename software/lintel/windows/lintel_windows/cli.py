@@ -54,6 +54,10 @@ def main():
 
     args = sys.argv[1:]
     try:
+        if args[:1] == ["--codex"]:
+            from .codex import main as configure_codex
+
+            return configure_codex(args[1:], Path(__file__).resolve().parents[2] / "bin/lintel.exe")
         if args[:1] == ["--job-worker"]:
             from .operations import worker
             from .roots import DATA

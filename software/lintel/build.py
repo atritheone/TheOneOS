@@ -48,6 +48,8 @@ def build(cache, target, offline):
     for p in sorted((HERE / "windows/lintel_windows").glob("*.py")):
         files["app/lintel_windows/" + p.name] = p.read_bytes()
     for key, src in {
+        "app/lintel_windows/codex.py": HERE / "codex.py",
+        "app/lintel_windows/skills/lintel/SKILL.md": HERE / "skills/lintel/SKILL.md",
         "app/windows_brick.py": ROOT / "source/build software/brick/brick.py",
         "app/GODDESS/calculation.py": ROOT / "source/build software/GODDESS/calculation.py",
         "client.py": ROOT / "scripts/brick/client.py",
