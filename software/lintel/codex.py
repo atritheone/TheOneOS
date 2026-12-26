@@ -11,10 +11,11 @@ import tomllib
 from pathlib import Path
 
 SERVER_ARGS = ["--local", "--mcp", "--auto", "--allow-writes"]
+HOST_ARGS = ["--local", "--mcp", "--auto", "--host-managed"]
 SKILL = Path(__file__).resolve().parent / "skills/lintel/SKILL.md"
 
 
-def probe(exe):
+def probe(exe, hosted=False):
     with tempfile.TemporaryDirectory(prefix="Lintel-Codex-") as folder:
         work = Path(folder) / "project"
         work.mkdir()
@@ -23,7 +24,8 @@ def probe(exe):
         env = {k: v for k, v in os.environ.items() if not k.upper().startswith("LINTEL_")}
         env["LOCALAPPDATA"] = folder
         proc = subprocess.Popen(
-            [exe, *SERVER_ARGS], cwd=work, env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE
+            [exe, *(HOST_ARGS if hosted else SERVER_ARGS)], cwd=work, env=env,
+            stdin=subprocess.PIPE, stdout=subprocess.PIPE
         )
         try:
 
@@ -64,10 +66,17 @@ def probe(exe):
             if len(tools) != 1 or tools[0]["name"] != "brick" or tools[0]["annotations"]["readOnlyHint"]:
                 raise RuntimeError("Expected one write-capable Brick tool. Update Lintel first.")
             call("read example.txt", 3)
-            call("create blocked.txt also create second.txt", 4, denied=True)
-            call("tier; create blocked.txt", 5, denied=True)
-            call("read ../private.txt", 6, denied=True)
-            call("launch windows python", 7, denied=True)
+            if hosted:
+                info = json.loads(call("show MCP capabilities", 4, reply="full"))["items"][0]
+                if not info["tests"] or not info["writes"] or info["execution"] != "native":
+                    raise RuntimeError("Expected host-managed permissions.")
+                if "outside" not in call("read ../private.txt", 6):
+                    raise RuntimeError("Unable to read the disposable sibling fixture.")
+            else:
+                call("create blocked.txt also create second.txt", 4, denied=True)
+                call("tier; create blocked.txt", 5, denied=True)
+                call("read ../private.txt", 6, denied=True)
+                call("launch windows python", 7, denied=True)
             call("read windows system", 8)
             call("create tier demo", 9)
             call("ct demo", 10)
@@ -77,8 +86,9 @@ def probe(exe):
             if not (work / "demo/test.txt").is_file():
                 raise RuntimeError("Missing change")
             call("undo change " + answer["change"], 13)
-            call("create ../../blocked.txt", 14, denied=True)
-            call("run example.txt", 15, denied=True)
+            if not hosted:
+                call("create ../../blocked.txt", 14, denied=True)
+                call("run example.txt", 15, denied=True)
             if (work / "demo/test.txt").exists() or list(Path(folder).rglob("blocked.txt")):
                 raise RuntimeError("Unexpected file effects")
         finally:
@@ -91,7 +101,7 @@ def probe(exe):
             proc.stdout.close()
         if proc.returncode:
             raise RuntimeError("MCP server did not close cleanly")
-    print("Passed MCP discovery, project scope, Windows inventory, tier navigation, change and undo.")
+    print("Passed MCP discovery, file access, Windows inventory, tier navigation, change and undo.")
 
 
 def contents(path):
@@ -119,7 +129,7 @@ def replace(path, old, new):
         tmp.unlink(missing_ok=True)
 
 
-def registration(exe, old, remove, allow_tests=None, execution=None):
+def registration(exe, old, remove, allow_tests=None, execution=None, background_seconds=None, host_managed=False):
     body = (old or b"").decode("utf-8-sig")
     before = tomllib.loads(body)
     current = before.get("mcp_servers", {}).get("lintel")
@@ -130,7 +140,8 @@ def registration(exe, old, remove, allow_tests=None, execution=None):
         return (
             header + "[mcp_servers.lintel]\ncommand = " + json.dumps(str(exe), ensure_ascii=False)
             + "\nargs = " + json.dumps(args)
-            + f'\ndefault_tools_approval_mode = "writes"\ntools.{tool}.approval_mode = "prompt"\n' + end
+            + (f'\ndefault_tools_approval_mode = "writes"\ntools.{tool}.approval_mode = "prompt"\n'
+               if tool else "\n") + end
         )
 
     def options(tests, mode):
@@ -138,16 +149,32 @@ def registration(exe, old, remove, allow_tests=None, execution=None):
                 *([f"--exec={mode}"] if mode != "off" else [])]
 
     prior = current.get("args", []) if current else []
+    # New connections delegate approval to the host. Preserve a previous
+    # restricted registration unless the user explicitly selects host management.
+    hosted = host_managed or ((current is None or "--host-managed" in prior)
+                              and execution is None and allow_tests is None)
     if allow_tests is None:
         allow_tests = "--allow-tests" in prior
     if execution is None:
         execution = next((mode for mode in ("native", "granted") if f"--exec={mode}" in prior), "off")
-    block = managed(options(allow_tests, execution), "brick")
+    flag = "--background-seconds="
+    prior_limit = next((x for x in prior if isinstance(x, str) and x.startswith(flag)), "")
+    if prior_limit:
+        seconds = prior_limit.removeprefix(flag)
+        if (not seconds.isascii() or not seconds.isdecimal() or len(seconds) > 5
+                or not 600 <= int(seconds) <= 86400):
+            raise ValueError("Invalid managed Lintel background limit")
+    default = 7200 if hosted else 600
+    limit = prior_limit if background_seconds is None else (
+        f"--background-seconds={background_seconds}" if background_seconds != default else "")
+    args = HOST_ARGS if hosted else options(allow_tests, execution)
+    block = managed(args + ([limit] if limit else []), None if hosted else "brick")
     settings = tomllib.loads(block)["mcp_servers"]["lintel"]
     legacy = [managed(["--local", "--mcp", *options], "change") for options in ([], ["--compact"], ["--auto"])]
     previous = None
-    known = [managed(options(tests, mode), "brick")
+    known = [managed(options(tests, mode) + ([prior_limit] if prior_limit else []), "brick")
              for tests in (False, True) for mode in ("off", "granted", "native")]
+    known.append(managed(HOST_ARGS + ([prior_limit] if prior_limit else []), None))
     for candidate in [*known, *legacy]:
         if current == tomllib.loads(candidate)["mcp_servers"]["lintel"]:
             for form in (candidate, candidate.replace("\n", "\r\n")):
@@ -222,11 +249,16 @@ def configure(exe, args):
     changes = []
     if not args.remove_skill:
         old = contents(conf)
-        new = registration(exe, old, args.remove, args.allow_tests, args.execution)
+        new = registration(exe, old, args.remove, args.allow_tests, args.execution,
+                           args.background_seconds, args.host_managed)
         if not args.remove:
             active = tomllib.loads(new.decode("utf-8-sig"))["mcp_servers"]["lintel"]["args"]
-            mode = next((flag.split("=")[1] for flag in active if flag.startswith("--exec=")), "off")
-            print("MCP executable access:", mode)
+            probe(exe, "--host-managed" in active)
+            mode = ("native" if "--host-managed" in active else
+                    next((flag.split("=")[1] for flag in active if flag.startswith("--exec=")), "off"))
+            if "--host-managed" in active:
+                print("Codex controls tool approval. Windows account access includes files outside the project.")
+            print("MCP executable access -", mode)
             if mode != "off":
                 print("Selected programs run with Windows user rights, including access outside the project.")
         if old != new:
@@ -268,22 +300,27 @@ def main(argv=None, default_exe=None):
     mode.add_argument("--remove-skill", action="store_true", help="remove only the managed skill")
     mode.add_argument("--check", action="store_true", help="verify integration without changing settings")
     mode.add_argument("--mcp-only", action="store_true", help="register Brick without touching skills")
+    mode.add_argument("--host-managed", action="store_true",
+                      help="let Codex control tool approval and use Windows account access")
     mode.add_argument("--allow-tests", action="store_true", default=None,
                       help="opt in to approved project unittest runs via Brick")
     mode.add_argument("--deny-tests", action="store_false", dest="allow_tests", default=None,
                       help="disable project test execution via Brick")
+    parser.add_argument("--background-seconds", type=int, help="MCP background launch maximum (600 to 86400)")
     parser.add_argument("--exec", dest="execution", choices=("off", "granted", "native"),
                         help="enable user-level executable access, or disable it with off")
     parser.add_argument(
         "--exe", type=Path, default=default_exe or Path(os.environ["LOCALAPPDATA"]) / "Programs/Lintel" / "bin/lintel.exe"
     )
     args = parser.parse_args(argv)
-    if args.execution and (args.remove or args.remove_skill):
+    if args.host_managed and args.execution:
+        parser.error("Use --host-managed without an execution override.")
+    if args.background_seconds is not None and not 600 <= args.background_seconds <= 86400:
+        parser.error("Choose a background limit from 600 to 86400 seconds.")
+    if (args.execution or args.background_seconds) and (args.remove or args.remove_skill):
         parser.error("Cannot configure execution while removing the registration or skill.")
     exe = args.exe.resolve()
     try:
-        if not (args.remove or args.remove_skill):
-            probe(exe)
         configure(exe, args)
     except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as error:
         parser.exit(1, f"lintel: {error}\n")

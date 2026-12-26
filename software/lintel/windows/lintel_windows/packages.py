@@ -1,8 +1,7 @@
-"""Private, wheel-only Python environments with a single durable activation pointer."""
+"""Manage private wheel-only environments and activate updates under a per-user lock."""
 
 import base64
 import hashlib
-import importlib.metadata
 import json
 import os
 import re
@@ -10,12 +9,11 @@ import subprocess
 import sys
 import tempfile
 import time
-import urllib.request
 import uuid
 from pathlib import Path
 
-from windows_brick import Fault, persist
-from .roots import APP, DATA
+from windows_brick import Change, Fault, persist, result
+from .storage import APP, DATA, exclusive
 
 ABI = f"cp{sys.version_info.major}{sys.version_info.minor}"
 STORE = DATA / "python" / ABI
@@ -47,6 +45,8 @@ def index(path):
 
 
 def metadata(name):
+    import urllib.request
+
     url = "https://pypi.org/pypi/" + normalize(name) + "/json"
     with urllib.request.urlopen(url, timeout=15) as response:
         info = json.loads(response.read(16 * 1024**2))["info"]
@@ -95,7 +95,9 @@ def activate(state, generation, operation):
     return dict(generation=generation, operation=operation)
 
 
-def operate(operation, fields, fd):
+def _operate(operation, fields, fd):
+    import importlib.metadata
+
     STORE.mkdir(exist_ok=True, parents=True)
     state = active()
     current = STORE / state["generation"]
@@ -269,3 +271,72 @@ def operate(operation, fields, fd):
         )
         stage.rename(STORE / generation)
     return activate(state, generation, operation)
+
+
+# Serialized package operations
+
+
+MUTATIONS = {
+    "install python module": "install_module",
+    "install python wheel": "install_wheel",
+    "remove python module": "remove_module",
+    "update python module": "update_module",
+    "update python modules": "update_modules",
+    "pin python module": "pin_module",
+    "unpin python module": "unpin_module",
+    "repair python modules": "repair_modules",
+    "restore python modules": "restore_modules",
+    "export python lock": "export_lock",
+    "apply python lock": "apply_lock",
+}
+QUERIES = {"status", "history", "check_modules", "list_modules", "show_module", "find_module", "list_updates"}
+ROOT = DATA / "python"
+
+
+def configure():
+    ROOT.mkdir(exist_ok=True, mode=0o700)
+
+
+def operate(operation, fields=None, fd=None):
+    if operation not in QUERIES | set(MUTATIONS.values()):
+        raise Fault("unsupported_operation")
+    with (ROOT / "manager.lock").open("ab") as channel:
+        exclusive(channel)
+        return _operate(operation, fields or {}, fd)
+
+
+def query(operation, fields=None, **kwargs):
+    data = operate(operation, fields)
+    if operation == "status":
+        data["authorization"] = "lintel user"
+    return {"ok": True, "data": data}
+
+
+def change(ctx, name, args):
+    ctx.verify()
+    operation = MUTATIONS[name]
+    if operation == "export_lock":
+        target = ctx.resolve(" ".join(args), write=True)
+        response = operate(operation)
+        content = base64.b64decode(response["content"], validate=True)
+        if not content or hashlib.sha256(content).hexdigest() != response["sha256"]:
+            raise Fault("invalid_lock")
+        tx = Change(ctx, name)
+        tx.put(target, content)
+        return tx.finish()
+    if operation in ("apply_lock", "install_wheel"):
+        path = ctx.resolve(" ".join(args))
+        with ctx.open(path) as stream:
+            size = os.fstat(stream.fileno()).st_size
+            if size > (1024 * 1024 if operation == "apply_lock" else 512 * 1024 * 1024):
+                raise Fault("file_too_large")
+            fields = {"size": size, "sha256": hashlib.file_digest(stream, "sha256").hexdigest()}
+            if operation == "install_wheel":
+                fields["filename"] = path.name
+            response = operate(operation, fields, stream.fileno())
+    else:
+        fields = {"name": args[0]} if args else {}
+        if operation == "install_module" and len(args) == 3:
+            fields["version"] = args[2]
+        response = operate(operation, fields)
+    return result([response], operation)

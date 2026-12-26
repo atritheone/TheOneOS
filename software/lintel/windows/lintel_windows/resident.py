@@ -2,7 +2,7 @@
 
 import _winapi
 import ctypes as c
-from .peer import address, verify
+from .quick import address, verify
 import json
 import os
 import subprocess
@@ -11,7 +11,7 @@ import threading
 import time
 from multiprocessing.connection import PipeClient, PipeListener
 
-from .drives import SYSTEM, k
+from .storage import SYSTEM, k
 
 
 class LocalPipe(PipeListener):
@@ -63,7 +63,7 @@ class LocalPipe(PipeListener):
 def background():
     import contextlib
     import io
-    from .cli import execute
+    from .quick import execute
     from .files import language
     from .quick import eligible
 

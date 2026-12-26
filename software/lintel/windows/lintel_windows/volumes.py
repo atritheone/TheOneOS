@@ -9,11 +9,10 @@ from pathlib import Path, PureWindowsPath
 
 from windows_brick import Context, Fault, LIMITS, inside
 
-from .drives import guid
 from .files import hold_parents, pinned
-from . import locks
-from .inspections import Inspections
-from .roots import APP, DATA, INTERNAL, MOUNTED, PROTECTED, checked_stat
+from . import storage
+from .inspection import Inspections
+from .storage import APP, DATA, INTERNAL, MOUNTED, PROTECTED, checked_stat, guid
 
 
 def translate(drives, name):
@@ -34,7 +33,7 @@ class LintelContext(Context):
     # The Windows mounts and the private rubbish tier use different filesystems.
     # Both the destination copy and source removal go in one change journal.
     cross_drive_moves = True
-    writer_scope = locks.writer_scope
+    writer_scope = storage.writer_scope
 
     def check_other_journals(self, volumes):
         # Called inside the common writer lock. Never race a different
@@ -69,7 +68,7 @@ class LintelContext(Context):
         )
 
     def release_prepared(self):
-        from .transactions import close_held
+        from .files import close_held
 
         channel = self.host.windows
         channel.reservations.clear()
@@ -126,7 +125,7 @@ class LintelContext(Context):
         if host.windows and any(
             root.anchor.lower() == self.state.anchor.lower() for root, _ in host.windows.host.volumes.values()
         ):
-            from .transactions import WindowsSegment
+            from .files import WindowsSegment
 
             self.segment_writer = WindowsSegment
         self.legacy = lambda name, args: host.service(self, name, args)
@@ -281,6 +280,8 @@ class LintelContext(Context):
         return number
 
     def authorize(self, target, write=False):
+        if self.metrics is not None:
+            self.metrics["authorizations"] = self.metrics.get("authorizations", 0) + 1
         if not isinstance(target, Path):
             target = Path(target)
         if self.drive(target) == 1:
@@ -306,6 +307,7 @@ class LintelContext(Context):
     def keep(self, name, rows):
         super().keep(name, rows)
         self.inspections.sources.pop(name, None)
+        self.inspections.failed.discard(name)
 
     def read(self, path, maximum=LIMITS["file"], *, observed=None):
         pool = getattr(self, "source_pool", None)
@@ -371,7 +373,6 @@ class LintelContext(Context):
         return data
 
     def read_for_edit(self, path):
-
         channel = getattr(self.host, "windows", None)
         if (
             not channel
@@ -390,7 +391,6 @@ class LintelContext(Context):
         return data
 
     def copy_files(self, tx, source, destination, wildcard):
-
         folder, sep, pattern = source.rpartition("/")
         channel = getattr(self.host, "windows", None)
         if (
@@ -443,7 +443,6 @@ class LintelContext(Context):
         return True
 
     def pack_windows(self, source, dest, args):
-
         channel = getattr(self.host, "windows", None)
         if (
             not channel
@@ -477,7 +476,6 @@ class LintelContext(Context):
         )
 
     def prepare_windows_tree(self, root, temp, changes):
-
         rows = []
         for path, change in changes.items():
             if path == root:

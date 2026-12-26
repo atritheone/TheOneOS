@@ -108,16 +108,20 @@ codex.skill_changes(home, False, False)
 def permissions(data):
     server = tomllib.loads((data or b"").decode("utf-8-sig")).get("mcp_servers", {}).get("lintel", {})
     args = server.get("args", [])
+    if "--host-managed" in args:
+        return "Codex-managed", True
     return next((s for s in args if s.startswith("--exec=")), "--exec=off"), "--allow-tests" in args
 
-prior = permissions(prepared)
-print("Preserving", prior[0], "and project tests", prior[1])
+prior = permissions(prepared) if prepared and "lintel" in tomllib.loads(
+    prepared.decode("utf-8-sig")).get("mcp_servers", {}) else None
+if prior:
+    print("Preserving", prior[0], "and project tests", prior[1])
 if sys.argv[3] == "apply":
     if prepared != original:
         codex.replace(config, original, prepared)
     try:
         subprocess.run([exe, "--codex"], check=True)
-        if permissions(codex.contents(config)) != prior:
+        if prior and permissions(codex.contents(config)) != prior:
             raise RuntimeError("Unexpected Lintel permission change during registration.")
     except BaseException:
         if prepared != original:
@@ -142,7 +146,7 @@ try {
     if ($Offline) { $buildOptions += '--offline' }
     Invoke-LintelPython -File 'build.py' -Options $buildOptions
     Write-LintelUpdate 'Verifying the release and testing a disposable installation...'
-    Invoke-LintelPython -File 'verify.py'
+    Invoke-LintelPython -File 'build.py' -Options @('verify')
     Write-LintelUpdate 'Checking access to the installed application...'
     Confirm-LintelAccess
     if ($CheckOnly) {
@@ -151,7 +155,7 @@ try {
     }
 
     Write-LintelUpdate 'Installing Lintel for the current Windows user...'
-    Invoke-LintelPython -File 'LintelSetup.pyz'
+    Invoke-LintelPython -File 'dist\LintelSetup.pyz'
     Write-LintelUpdate 'Updating and checking the Brick MCP and Lintel skill...'
     Sync-LintelCodex
     Write-LintelUpdate 'Lintel updated. Reconnect the Lintel MCP in Codex to load the new version.'

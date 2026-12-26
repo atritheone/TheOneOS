@@ -1,6 +1,7 @@
 """Per-user Lintel installer. Start with python -I LintelSetup.pyz."""
 
 import argparse
+import contextlib
 import ctypes
 import hashlib
 import io
@@ -169,6 +170,23 @@ def uninstall():
     print("Removed Lintel. User data was retained.")
 
 
+@contextlib.contextmanager
+def installation_stage():
+    # Windows can retain a mapped launcher after the old directory was renamed.
+    # Only a cleanup error in the retired installation is safe to defer.
+    published = False
+    try:
+        with tempfile.TemporaryDirectory(dir=HOME.parent, prefix="Lintel-stage-") as scratch:
+            retired = Path(scratch) / "before"
+            yield scratch
+            published = True
+    except PermissionError as exc:
+        if (not published or exc.winerror not in (5, 32) or not exc.filename
+                or not Path(exc.filename).is_relative_to(retired)):
+            raise
+        print(f"Update installed. Windows still holds files under {retired}. Reconnect existing sessions.")
+
+
 def install(archive, lab):
     if lab:
         folder = lab.resolve()
@@ -179,7 +197,7 @@ def install(archive, lab):
         print(folder / "bin/lintel.exe")
         return
     HOME.parent.mkdir(parents=True, exist_ok=True)
-    with tempfile.TemporaryDirectory(dir=HOME.parent, prefix="Lintel-stage-") as scratch:
+    with installation_stage() as scratch:
         stage = Path(scratch) / "package"
         meta = assemble(archive, stage)
         binary = stage / "bin/lintel.exe"
@@ -189,7 +207,7 @@ def install(archive, lab):
             if not options.sha256:
                 raise ValueError("Supply the SHA-256 of the trusted export.")
             sys.path.insert(0, str(stage / "app"))
-            from lintel_windows.migrate import restore
+            from lintel_windows.storage import restore
 
             restore(options.import_data, options.sha256)
         status = json.loads(subprocess.check_output([binary, "--local", "--status"], env=env, timeout=30))

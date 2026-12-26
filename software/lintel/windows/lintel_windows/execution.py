@@ -1,12 +1,14 @@
-"""Connection-owned Windows jobs and bounded, seekable stdout/stderr snapshots."""
+"""Resolve native commands and run Windows jobs with pipes or a pseudoconsole."""
 
 import base64
 import codecs
+import contextlib
 import csv
 import ctypes as c
 import json
 import msvcrt
 import os
+import re
 import subprocess
 import tempfile
 import threading
@@ -14,10 +16,341 @@ import time
 import uuid
 from collections import deque
 from contextlib import ExitStack
+from ctypes import wintypes as w
+from pathlib import Path
 
 import windows_brick as brick
-from .console import H, Process, Startup, checked, k
-from .executables import command
+from .files import check_handle, handle, pinned
+from .storage import k
+
+MODES = ("off", "granted", "native")
+CONTROLS = {"operation details", "stop operation", "wait for", "read log", "follow log"}
+DISCOVERY = {"list windows tools", "find windows tool"}
+
+
+def environment():
+    # Don't pass the MCP server's config, tokens, Python injection variables or grants.
+    names = {
+        "systemroot", "windir", "systemdrive", "comspec", "programdata", "programfiles",
+        "programfiles(x86)", "programw6432", "commonprogramfiles", "userprofile", "appdata",
+        "localappdata", "temp", "tmp", "home", "homedrive", "homepath", "username", "userdomain",
+        "pathext", "processor_architecture", "number_of_processors", "os", "computername",
+    }
+    return {key: value for key, value in os.environ.items() if key.casefold() in names}
+
+
+def directories():
+    seen = set()
+    for entry in os.environ.get("PATH", "").split(";"):
+        path = Path(entry.strip().strip('"'))
+        if path.is_absolute() and len(path.drive) == 2 and path not in seen:
+            seen.add(path)
+            yield path
+
+
+def command(exe, args):
+    if any("\0" in a for a in args):
+        raise brick.Fault("invalid_arguments")
+    line = subprocess.list2cmdline([str(exe), *args])
+    if len(line.encode("utf-16-le")) >= 65534:
+        raise brick.Fault("argument_limit")
+    return line
+
+
+def identity(path):
+    info = path.stat()
+    return (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns)
+
+
+class Resolver:
+    def __init__(self):
+        self.mode = "granted"
+        self.grants = {}
+        self.ambiguous = set()
+        for name in os.environ.get("LINTEL_WINDOWS_TOOLS", "").split(";"):
+            path = Path(name)
+            if not (path.is_absolute() and path.suffix.lower() == ".exe" and path.is_file()):
+                continue
+            key = path.stem.casefold()
+            path = path.resolve(strict=True)
+            if path.suffix.lower() != ".exe":
+                continue
+            if key in self.grants and self.grants[key] != path:
+                self.ambiguous.add(key)
+            self.grants[key] = path
+        for key in self.ambiguous:
+            self.grants.pop(key)
+        self.cache = {}
+        self.dirs = tuple(directories())
+        self.env = dict(environment(), PATH=os.pathsep.join(map(str, self.dirs)))
+
+    def locate(self, ctx, tool, cwd):
+        if self.mode == "off":
+            raise brick.Fault("execution_disabled", status="denied")
+        if not tool or any(c in tool for c in '\0*?"<>|') or tool.endswith((" ", ".", "\\", "/")):
+            raise brick.Fault("invalid_arguments")
+        value = Path(tool)
+        if value.suffix.casefold() in (".cmd", ".bat", ".ps1", ".py", ".com", ".sh"):
+            raise brick.Fault("unsupported_executable_type", "Specify an authorised interpreter explicitly.")
+        if ":" in tool[2:] or value.drive and (not value.is_absolute() or len(value.drive) != 2):
+            raise brick.Fault("invalid_arguments")
+        filename = tool if tool.lower().endswith(".exe") else tool + ".exe"
+        if any(c in filename for c in "/\\:"):
+            path = Path(filename)
+            if not path.is_absolute():
+                if path.root:
+                    raise brick.Fault("invalid_arguments")
+                if re.match(r"^\d+[/\\]", filename):
+                    path = ctx.resolve(filename)
+                else:
+                    path = cwd / path
+            if self.mode == "granted" and path not in self.grants.values():
+                raise brick.Fault("tool_not_granted", status="denied")
+        else:
+            key = filename[:-4].casefold()
+            if key in self.ambiguous:
+                raise brick.Fault("ambiguous_tool")
+            path = self.grants.get(key)
+            if path is None:
+                if self.mode == "granted":
+                    raise brick.Fault("tool_not_granted", status="denied")
+                # Cache only positive PATH lookups. Revalidate and pin the executable for every launch.
+                cached = self.cache.get((key, cwd))
+                if cached and time.monotonic() < cached[0] and cached[1].is_file():
+                    path = cached[1]
+                else:
+                    path = next((d / filename for d in self.dirs if d != cwd and (d / filename).is_file()), None)
+                    if path:
+                        if len(self.cache) >= 128:
+                            self.cache.clear()
+                        self.cache[key, cwd] = (time.monotonic() + 2, path)
+        if path is None or not path.is_file():
+            raise brick.Fault("executable_not_found", "Check PATH or use an absolute .exe path.")
+        final = path.resolve(strict=True)
+        if final.suffix.casefold() != ".exe":
+            raise brick.Fault("unsupported_executable_type")
+        if self.mode == "granted" and final not in self.grants.values():
+            raise brick.Fault("tool_not_granted", status="denied")
+        return final
+
+    def prepare(self, ctx, args):
+        if self.mode == "off":
+            raise brick.Fault("execution_disabled", status="denied")
+        try:
+            cwd = ctx.resolve(args.get("path", "."))
+            limit = os.getenv("LINTEL_WINDOWS_ROOT")
+            if limit and not cwd.is_relative_to(Path(limit).resolve(strict=True)):
+                raise brick.Fault("outside_workspace", status="denied")
+            if not cwd.is_dir():
+                raise brick.Fault("invalid_working_directory")
+            with pinned(cwd):
+                exe = self.locate(ctx, args["tool"], cwd)
+                command(exe, args.get("arguments", ()))
+                brick.seconds(args, 60, maximum=brick.duration_limit(ctx, "launch windows", args))
+                return exe, cwd, identity(exe)
+        except PermissionError:
+            raise brick.Fault("access_denied", status="denied") from None
+        except OSError:
+            raise brick.Fault("executable_not_found") from None
+
+
+@contextlib.contextmanager
+def verified(exe, expected):
+    with pinned(exe):
+        h = handle(exe, 0x80, share=1)
+        try:
+            check_handle(h)
+            if identity(exe) != expected:
+                raise brick.Fault("executable_changed", status="denied")
+            yield
+        finally:
+            k.CloseHandle(h)
+
+
+def result(rows=(), code="done", **meta):
+    return dict(items=list(rows), code=code, data=meta)
+
+
+# Pseudoconsole jobs
+
+
+H = c.c_void_p
+
+
+class Startup(c.Structure):
+    _fields_ = [
+        ("cb", w.DWORD),
+        ("reserved", H),
+        ("desktop", H),
+        ("title", H),
+        ("display", w.DWORD * 8),
+        ("show", w.WORD),
+        ("bytes", w.WORD),
+        ("data", H),
+        ("stdin", H),
+        ("stdout", H),
+        ("stderr", H),
+        ("attributes", H),
+    ]
+
+
+class Process(c.Structure):
+    _fields_ = [("process", H), ("thread", H), ("pid", w.DWORD), ("tid", w.DWORD)]
+
+
+def checked(ok):
+    if not ok:
+        raise c.WinError(c.get_last_error())
+
+
+def dimensions(cols, lines):
+    return min(500, max(2, cols)) | min(300, max(2, lines)) << 16
+
+
+class ConsoleJob:
+    def __init__(self, exe, args, cwd, timeout, size, *, security=None, environment=None):
+        self.id = "WIN" + uuid.uuid4().hex[:16]
+        self.done = threading.Event()
+        self.lock = threading.RLock()
+        self.changed = threading.Condition(self.lock)
+        self.blocks = deque()
+        self.timedout = False
+        self.status = w.DWORD()
+        self.job = self.console = self.input = None
+        self.end = time.monotonic() + timeout
+        with ExitStack() as resources:
+            def pipe():
+                a, b = H(), H()
+                checked(k.CreatePipe(c.byref(a), c.byref(b), None, 65536))
+                resources.callback(k.CloseHandle, a)
+                resources.callback(k.CloseHandle, b)
+                return a, b
+
+            rin, self.input = pipe()
+            reader, wout = pipe()
+            self.size = dimensions(*size)
+            console = H()
+            if k.CreatePseudoConsole(self.size, rin, wout, 0, c.byref(console)):
+                raise OSError("Windows pseudoconsole creation failed")
+            self.console = console
+            k.CloseHandle(rin)
+            k.CloseHandle(wout)
+            rin.value = wout.value = None
+            resources.callback(k.ClosePseudoConsole, console)
+            length = c.c_size_t()
+            count = 2 if security is not None else 1
+            k.InitializeProcThreadAttributeList(None, count, 0, c.byref(length))
+            attrs = c.create_string_buffer(length.value)
+            checked(k.InitializeProcThreadAttributeList(attrs, count, 0, c.byref(length)))
+            resources.callback(k.DeleteProcThreadAttributeList, attrs)
+            checked(k.UpdateProcThreadAttribute(attrs, 0, 0x20016, console, c.sizeof(H), None, None))
+            if security is not None:
+                checked(
+                    k.UpdateProcThreadAttribute(attrs, 0, 0x20009, security, c.sizeof(security), None, None)
+                )
+            si = Startup()
+            si.cb, si.attributes = c.sizeof(si), c.addressof(attrs)
+            proc = Process()
+            k.CreateJobObjectW.restype = H
+            self.job = H(k.CreateJobObjectW(None, None))
+            checked(self.job)
+            resources.callback(k.CloseHandle, self.job)
+            limits = (c.c_uint * 36)()
+            limits[4] = 0x2000
+            checked(k.SetInformationJobObject(self.job, 9, limits, c.sizeof(limits)))
+            cmd = c.create_unicode_buffer(subprocess.list2cmdline([str(exe), *args]))
+            checked(
+                k.CreateProcessW(
+                    c.c_wchar_p(str(exe)),
+                    cmd,
+                    None,
+                    None,
+                    0,
+                    0x80404,
+                    environment,
+                    c.c_wchar_p(str(cwd)),
+                    c.byref(si),
+                    c.byref(proc),
+                )
+            )
+            self.proc = H(proc.process)
+            resources.callback(k.CloseHandle, self.proc)
+            thread = H(proc.thread)
+            try:
+                checked(k.AssignProcessToJobObject(self.job, self.proc))
+                if k.ResumeThread(thread) == -1:
+                    raise c.WinError(c.get_last_error())
+            except BaseException:
+                k.TerminateProcess(self.proc, 1)
+                raise
+            finally:
+                k.CloseHandle(thread)
+            self.resources = resources.pop_all()
+            self.drain = threading.Thread(target=self.read, args=(reader,), daemon=True)
+            self.drain.start()
+            threading.Thread(target=self.wait, daemon=True).start()
+
+    def read(self, reader):
+        count, buf = w.DWORD(), c.create_string_buffer(16384)
+        while k.ReadFile(reader, buf, len(buf), c.byref(count), None) and count.value:
+            with self.changed:
+                while len(self.blocks) >= 64 and time.monotonic() < self.end:
+                    self.changed.wait(0.1)
+                if len(self.blocks) < 64:
+                    self.blocks.append(buf.raw[: count.value])
+                    self.changed.notify_all()
+
+    def stop(self):
+        with self.lock:
+            self.end = 0
+            if self.job:
+                k.TerminateJobObject(self.job, 1)
+
+    def wait(self):
+        while k.WaitForSingleObject(self.proc, 100) == 258:
+            if time.monotonic() >= self.end:
+                self.timedout = True
+                self.stop()
+        k.GetExitCodeProcess(self.proc, c.byref(self.status))
+        with self.lock:
+            k.TerminateJobObject(self.job, 1)
+            self.job = None
+            self.console = None
+        self.resources.close()
+        self.drain.join(2)
+        self.done.set()
+
+    def exchange(self, data, size):
+        raw = base64.b64decode(data, validate=True)
+        if len(raw) > 4096:
+            raise ValueError("Input chunk too large")
+        with self.changed:
+            if self.console and self.size != dimensions(*size):
+                self.size = dimensions(*size)
+                k.ResizePseudoConsole(self.console, self.size)
+            handle = self.input if self.console else None
+        if raw and handle:
+            count = w.DWORD()
+            k.WriteFile(handle, raw, len(raw), c.byref(count), None)
+        with self.changed:
+            if not self.blocks and not self.done.is_set():
+                self.changed.wait(0.015)
+            out = b"".join(self.blocks)
+            self.blocks.clear()
+            self.changed.notify_all()
+            return dict(
+                output=base64.b64encode(out).decode(),
+                done=self.done.is_set(),
+                exit=self.status.value,
+                timedout=self.timedout,
+            )
+
+    def report(self):
+        return result([dict(id=self.id, state="running")], "started")
+
+
+# Native jobs and output snapshots
+
 
 STREAMS = ("stdout", "stderr")
 MIB = 1024 * 1024

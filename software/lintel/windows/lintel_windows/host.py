@@ -1,26 +1,129 @@
-"""The One OS service bindings for the Lintel distribution.
+"""Windows service bindings and command line for the shared Brick engine."""
 
-The engine retains its parser, preflight, journal, capabilities and receipts.
-Never call an offline USB's code or change Windows settings on its behalf.
-"""
-
+import contextlib
 import datetime as dt
+import hashlib
 import json
 import os
 import re
 import shutil
 import socket
 import stat
+import sys
 import time
 from pathlib import Path
 
-from . import modules
+BOOT = time.monotonic()
+
 import windows_brick as brick
-from windows_brick import Fault, ident, inside, persist, result
-from .operations import Operations
-from .programs import foreground
-from .services import STARTUP, Services
-from .volumes import DATA, checked_stat
+from windows_brick import Engine, Fault, available, ident, inside, persist, quote, result
+from . import packages
+from .execution import MODES
+from .files import language as windows_language
+from .programs import Operations, foreground
+from .storage import DATA, checked_stat, exclusive
+from .volumes import LintelContext, translate
+
+STARTUP = {"add startup operation", "change startup operation", "remove startup operation"}
+
+
+class Services:
+    def __init__(self, host):
+        self.host = host
+        self.path = host.data / "startup.json"
+        self.log = host.data / "brick.log"
+
+    def message(self, event):
+        # Record only lifecycle events. Do not log directives or file data.
+        now = dt.datetime.now(dt.UTC).isoformat(timespec="seconds")
+        with contextlib.suppress(OSError), self.log.open("a+", encoding="utf-8") as out:
+            exclusive(out)
+            if out.tell() >= 128 * 1024:
+                out.seek(0)
+                tail = out.readlines()[-256:]
+                out.seek(0)
+                out.truncate()
+                out.writelines(tail)
+            out.write(f"{now}  {os.getpid()}  {event}\n")
+            out.flush()
+
+    def read(self, args):
+        if args["name"].casefold() != "brick":
+            raise Fault("service_unavailable")
+        lines = self.log.read_text(encoding="utf-8").splitlines()
+        count = args.get("last", 30)
+        return result(
+            [{"line": n, "text": line} for n, line in enumerate(lines, 1) if n > len(lines) - count],
+            "read",
+            schema="line",
+        )
+
+    def registrations(self):
+        try:
+            return json.loads(self.path.read_bytes())
+        except FileNotFoundError:
+            return []
+
+    def startup(self, ctx, directive, args):
+        ctx.verify()
+        name = args[0]
+        key = name.casefold()
+        if key == "brick":
+            raise Fault("required_software", status="denied")
+        with (self.host.data / "startup.lock").open("ab") as lock:
+            exclusive(lock)
+            items = self.registrations()
+            existing = next((e for e in items if e["software"].casefold() == key), None)
+            if directive.startswith("add"):
+                if existing:
+                    raise Fault("already_exists")
+                apps = [row for row in self.host.softwarecatalogue() if row["name"].casefold() == key]
+                if len(apps) != 1 or apps[0]["handler"] != "python":
+                    raise Fault("ambiguous_software" if apps else "not_found")
+                if len(items) >= 16:
+                    raise Fault("operation_limit")
+                path = apps[0]["path"]
+                entry = {
+                    "software": apps[0]["name"],
+                    "path": path,
+                    "mode": args[1].casefold(),
+                    "sha256": hashlib.sha256(ctx.read(ctx.resolve(path))).hexdigest(),
+                }
+                items.append(entry)
+            elif not existing:
+                raise Fault("not_found")
+            elif directive.startswith("change"):
+                existing["mode"] = args[1].casefold()
+            else:
+                items.remove(existing)
+            persist(self.path, items)
+        return result([{"software": name, "startup": not directive.startswith("remove")}], "updated")
+
+    def start(self, console):
+        # Only interactive Lintel launches run registrations. Removable media
+        # cannot supply a startup list, and changing a program invalidates it.
+        for entry in self.registrations():
+            try:
+                ctx = console.ctx
+                ctx.begin()
+                name = entry["path"]
+                path = ctx.resolve(name)
+                if (
+                    path.parent != ctx.drives[1] / "software"
+                    or path.suffix.lower() != ".py"
+                    or hashlib.sha256(ctx.read(path)).hexdigest() != entry["sha256"]
+                ):
+                    raise Fault("changed_program", "The registered program has changed.")
+                mode = entry["mode"]
+                if mode not in ("front", "behind"):
+                    raise Fault("invalid_arguments")
+                console.submit("run " + quote(name) + " " + mode)
+            except (OSError, Fault, ValueError, KeyError) as error:
+                console.write("> startup skipped  " + str(error), colour=self.host.ERRORCOLOUR)
+
+
+# Brick host
+
 
 MODULES = DATA / "drivers"
 LEGACY = {
@@ -50,7 +153,7 @@ class Host:
     BRICKDRIVEMODULESTATE = str(MODULES)
 
     def __init__(self, drives, release, *, shared):
-        modules.configure()
+        packages.configure()
         self.DRIVES = drives
         self.release = release
         self.OSVERSION = release["version"]
@@ -79,7 +182,7 @@ class Host:
         if spec.name in UNSUPPORTED:
             return False
         if spec.family == "legacy":
-            return spec.name in LEGACY or spec.name in modules.MUTATIONS or spec.name in STARTUP
+            return spec.name in LEGACY or spec.name in packages.MUTATIONS or spec.name in STARTUP
         return True
 
     def reason(self, spec):
@@ -89,7 +192,7 @@ class Host:
 
     def provide(self, ctx, step, a, incoming):
         if step.name == "run tests in" and (hasattr(ctx, "connector_policy") or a.get("unittest")):
-            from .unittest_runner import run_suite
+            from .programs import run_suite
             return run_suite(ctx, a)
         if hasattr(ctx, "inspections"):
             value = ctx.inspections.provide(ctx, step, a, incoming)
@@ -400,7 +503,7 @@ class Host:
 
         return ssl.create_default_context().wrap_socket(connection, server_hostname=host)
 
-    pythoncall = staticmethod(modules.query)
+    pythoncall = staticmethod(packages.query)
 
     def service(self, ctx, name, args):
         key = " ".join(args)
@@ -489,8 +592,8 @@ class Host:
             return result(code="emptied")
         if name in STARTUP:
             return self.services.startup(ctx, name, args)
-        if name in modules.MUTATIONS:
-            return modules.change(ctx, name, args)
+        if name in packages.MUTATIONS:
+            return packages.change(ctx, name, args)
         if name == "view" and self.console and ctx.gui:
             return self.console.view(ctx, key)
         if name == "write" and self.console:
@@ -503,3 +606,193 @@ def history(path):
         return path.read_text(encoding="utf-8").splitlines()[-2000:]
     except FileNotFoundError:
         return []
+
+
+# Command line
+
+
+HERE = Path(__file__).parent
+
+HELP = """Lintel    The One OS on Windows
+
+  lintel                                   Open Brick at 1/
+  lintel tier                              Run a directive in the Windows working tier
+  lintel --cd 1/ 'list drives'             Choose a starting tier
+  lintel -e 'read 2/Users/example/a.txt'    Write plain text to stdout
+  lintel execute 'list drives'             Return a Brick JSON receipt
+  lintel session --jsonl                    Keep a Brick session open over stdin/stdout
+  lintel --status                          Show the system, mounted drives and providers
+  lintel 'list windows tools'              Show explicitly granted Windows programs
+  lintel --exec=native launch git with status   Run a Windows executable with user rights
+  lintel --version                         Show versions of The One OS and Python
+  lintel --shutdown                        Stop only Lintel workers
+
+Use --local first to ignore media containing The One OS, or --usb [D:] to require it.
+Use --here for the caller's current directory. --json is an alias for execute.
+  lintel --codex                           Register Brick and the Lintel skill (--help for options)
+  lintel --local --mcp [--auto|--compact] [--host-managed|--allow-writes] [--allow-tests] [--exec=off|granted|native] [--background-seconds=N]
+  --exec=MODE precedes standalone directives. Default granted for local use, off for MCP.
+
+With piped stdin and no directive, each line is a Brick directive.
+Inside Brick, enter help, list drives or help run. Press Ctrl+D to leave."""
+
+
+def sentence(words):
+    if len(words) == 1:
+        return words[0]
+    return " ".join(quote(s) if not s or any(c.isspace() or c in """'";""" for c in s) else s for s in words)
+
+
+def configure(args, current, drives):
+    start = None
+    if args[:1] == ["--cd"]:
+        if len(args) < 2:
+            raise Fault("missing_tier")
+        start, args = translate(drives, args[1]), args[2:]
+    elif args[:1] == ["--here"]:
+        start, args = translate(drives, current), args[1:]
+    if args[:1] in (["--jsonl"], ["session"]):
+        if args not in (["--jsonl"], ["session"], ["session", "--jsonl"]):
+            raise Fault("invalid_arguments", "Use lintel session --jsonl")
+        return "session", start or "1/", []
+    if args[:1] in (["execute"], ["--json"]):
+        if len(args) < 2:
+            raise Fault("missing_directive")
+        return "json", start or "1/", args[1:]
+    if args[:1] in (["-e"], ["--exec"], ["--"]):
+        args = args[1:]
+        if not args:
+            raise Fault("missing_directive")
+    elif args and args[0].startswith("-"):
+        raise Fault("unknown_option", "Unknown Lintel option. Use lintel --help.")
+    if not args and sys.stdin.isatty() and sys.stdout.isatty():
+        return "interactive", start or "1/", []
+    return "plain", start or translate(drives, current), args
+
+
+def status(engine):
+    ctx = engine.ctx
+    host = ctx.host
+    release = host.release
+    reply = engine.run("list drives")
+    if reply["status"] != "ok":
+        raise Fault("drive_unavailable")
+    unavailable = [s.name for s in ctx.language.specs.values() if not available(ctx, s)]
+    return {
+        "distribution": release["name"],
+        "shell": "Brick",
+        "windows": host.windows.features if host.windows else None,
+        "execution": host.windows.host.resolver.mode,
+        "one_os": host.OSVERSION,
+        "python": release["python"],
+        "runtime": "windows-native",
+        "kernel": "Windows " + str(sys.getwindowsversion().build),
+        "cwd": ctx.display(),
+        "drives": reply["items"],
+        "usb_conflicts": host.DRIVES[1].get("conflicts", []),
+        "catalogue": ctx.language.digest,
+        "directives": len(ctx.language.specs),
+        "headless": len(ctx.language.specs) - len(unavailable),
+        "unavailable": unavailable,
+    }
+
+
+def run(drives, current, args, channel, language=None):
+    started = BOOT if language is None else time.monotonic()
+    if args in (["--help"], ["-h"]):
+        print(HELP)
+        return 0
+    release = json.loads((HERE / "release.json").read_bytes())
+    if args == ["--version"]:
+        print(f"Lintel · The One OS {release['version']} · Brick · Python {release['python']}")
+        return 0
+    mcp = args[:1] == ["--mcp"]
+    execution = "off" if mcp else "granted"
+    flags = [x for x in (args[1:] if mcp else args[:1]) if x.startswith("--exec=")]
+    if flags:
+        execution = flags[0].partition("=")[2]
+        if len(flags) != 1 or execution not in MODES:
+            raise Fault("invalid_arguments", "Choose --exec=off, --exec=granted or --exec=native.")
+        args = args.copy()
+        args.remove(flags[0])
+    channel.host.resolver.mode = execution
+    if mcp:
+        host_managed = "--host-managed" in args
+        if host_managed:
+            if flags or "--allow-tests" in args or "--allow-writes" in args:
+                raise Fault("invalid_arguments", "Use --host-managed without separate permission flags.")
+            channel.host.resolver.mode = execution = "native"
+            channel.host.background_seconds = 7200
+        limits = [x for x in args[1:] if x.startswith("--background-seconds=")]
+        if limits:
+            value = limits[0].partition("=")[2]
+            if (len(limits) != 1 or not value.isascii() or not value.isdecimal()
+                    or len(value) > 5 or not 600 <= int(value) <= 86400):
+                raise Fault("invalid_arguments", "Use --background-seconds=600 to 86400.")
+            channel.host.background_seconds = int(value)
+            args = [x for x in args if x not in limits]
+        allow_writes = host_managed or "--allow-writes" in args
+        allow_tests = host_managed or "--allow-tests" in args
+        options = [x for x in args[1:] if x not in ("--allow-writes", "--allow-tests", "--host-managed")]
+        if len(set(args)) != len(args) or options not in ([], ["--compact"], ["--auto"]):
+            raise Fault("invalid_arguments", "Use --mcp [--auto|--compact] [--allow-writes] [--allow-tests] "
+                        "[--exec=MODE] [--background-seconds=N]")
+        mode, start, words = "mcp", translate(drives, current), []
+    else:
+        mode, start, words = ("status", "1/", []) if args == ["--status"] else configure(args, current, drives)
+    host = Host(drives, release, shared=mode == "json" or bool(words))
+    host.windows = channel
+    lang = language or windows_language()
+    if lang.digest != release["catalogue"]:
+        raise Fault("catalogue_mismatch")
+    ctx = LintelContext(host=host, language=lang, gui=mode == "interactive")
+    channel.ctx = ctx
+    cwd = ctx.resolve(start)
+    if not cwd.is_dir():
+        raise Fault("not_a_tier", "Starting tier unavailable. Choose --cd 1/ or --here.")
+    ctx.cwd = cwd
+    engine = Engine(context=ctx)
+    host.services.message("opened " + mode)
+    try:
+        if mode == "status":
+            print(json.dumps(status(engine), ensure_ascii=True, separators=(",", ":")))
+            return 0
+        if mode == "mcp":
+            from .mcp import serve
+
+            return serve(engine, options[0][2:] if options else "brief",
+                         allow_writes=allow_writes, allow_tests=allow_tests, execution=execution,
+                         host_managed=host_managed)
+        if mode == "session":
+            from .mcp import Session
+
+            return Session(engine).run()
+        if mode == "json":
+            return brick.execute(
+                engine, sentence(words), setup_ms=round(1000 * (time.monotonic() - started), 3)
+            )
+        from .terminal import Console
+
+        host.console = Console(engine)
+        host.guiprint = host.console.write
+        if mode == "interactive":
+            return host.console.interact()
+        if words:
+            text = sentence(words)
+            # A lone foreground run may borrow all three handles. Pipelines,
+            # background work and JSON requests go through the job broker.
+            with contextlib.suppress(Fault):
+                parsed = lang.parse(text)
+                host.foreground = len(parsed) == 1 and parsed[0].name == "run"
+            return host.console.submit(text)
+        code = 0
+        for line in sys.stdin:
+            if line.strip():
+                code = host.console.submit(line.rstrip("\r\n")) or code
+                if host.exit:
+                    break
+        return code
+    finally:
+        host.services.message("closed " + mode)
+        engine.shutdown()
+        host.operations.close()

@@ -23873,7 +23873,8 @@ def entries(original=(), *, windows=False):
         forms = ("", PATH) if windows and name == "check tier" else PATH
         add(name, forms, ("for writing @writing",), "predicate")
     add("show details", PATH, ("without counting contents @shallow",), "path")
-    add("hash", PATH, (RECURSE, HIDDEN), "digest")
+    add("hash", PATH, (RECURSE, HIDDEN, "files only @files_only"), "digest",
+        examples=("hash notes.txt", "hash src recursively files only"))
     add(
         "compare",
         ("{left:path} with {right:path}", "{left:word} {right:word}"),
@@ -23889,6 +23890,8 @@ def entries(original=(), *, windows=False):
         (
             "last {complete_lines:int} complete lines",
             "last {complete_lines:int} complete line",
+            "last {last:int} lines",
+            "last {last:int} line",
             "from byte {byte:int} to {end:int}",
             "from the end up to {kilobytes:int} kilobytes",
             "from {from:int} to {to:int}",
@@ -24035,7 +24038,8 @@ def entries(original=(), *, windows=False):
     add("show changes in plan", TARGET)
     add("apply plan", TARGET, effect="write")
     add("discard plan", TARGET, effect="session")
-    add("show change", TARGET)
+    add("show change", TARGET, ("paths only @manifest",),
+        examples=("show change C8", "show change C8 paths only"))
     add("undo change", TARGET, effect="write")
     add("list changes", ("", "in " + PATH), ("since yesterday @yesterday",))
     add("recover changes", effect="write")
@@ -24722,6 +24726,8 @@ def bind(spec, args):
             raise Fault("conflicting_clauses")
     if spec.name == "read" and args.get("conditional") and args.keys() - {"path", "conditional"}:
         raise Fault("conflicting_clauses")
+    if spec.name == "hash" and args.get("files_only") and not args.get("recursive"):
+        raise Fault("invalid_arguments", "Use hash DIR recursively files only.")
     if spec.name == "search" and args.get("text_only") and "path" not in args:
         raise Fault("invalid_arguments", "Specify in PATH before text files only.")
     if "complete_lines" in args:
@@ -25235,7 +25241,8 @@ class Language:
             reuse = ("from" in self.by_name and len(words) >= 3 and (
                 [w.key for w in words[1:3]] == ["last", "result"] or words[1].key == "request"
                 or [w.key for w in words[2:4]] == ["if", "current"]))
-            if words[0].key == "from" and len(words) >= 3 and not reuse:
+            if (words[0].key == "from" and not reuse
+                    and (len(words) >= 3 or len(words) == 2 and words[1].key not in ("last", "request"))):
                 if link not in ("start", "also", ";") or words[1].parameter:
                     raise Fault("invalid_arguments")
                 source = self.by_name["show value"]
@@ -25249,6 +25256,9 @@ class Language:
                     )
                 )
                 words = words[2:]
+                if not words:
+                    link = token.key
+                    continue
                 spec, _ = self.head(words)
                 if not spec or "records" not in spec.accepts or spec.effect != "read":
                     raise Fault("incompatible_input")
@@ -25439,10 +25449,17 @@ def revision(key):
     return "-".join(format(x, "x") for x in key) if key else None
 
 
-def seconds(args, default=30):
+def duration_limit(ctx, name, args):
+    if name == "launch windows" and args.get("behind"):
+        return getattr(ctx, "background_seconds", LIMITS["seconds"])
+    return LIMITS["seconds"]
+
+
+def seconds(args, default=30, *, maximum=None):
     value = args.get("seconds", args.get("minutes", 0) * 60 or default)
-    if value > LIMITS["seconds"]:
-        raise Fault("limit_exceeded", "The maximum duration is 10 minutes.")
+    maximum = LIMITS["seconds"] if maximum is None else maximum
+    if value > maximum:
+        raise Fault("limit_exceeded", f"Requested - {value} seconds. Maximum - {maximum} seconds.")
     return value
 
 
@@ -26427,7 +26444,8 @@ def read_record(ctx, change):
         tree = doc.get("tree")
         if (
             doc["v"] not in (2, 3)
-            or doc.get("directive") != "unpack"
+            or (doc.get("directive") != "unpack"
+                and not (doc["v"] == 3 and doc.get("directive") == "copy tier"))
             or not doc["entries"]
             or not isinstance(tree, dict)
             or set(tree) - {"parent", "identity", "ready"}
@@ -26627,9 +26645,11 @@ def restore_one(ctx, path, entry, after_boot=False):
 
 def tree_candidate(tx):
     """Only publish an entire new tree on a mount with no-clobber rename support."""
-    if tx.name != "unpack":
+    if tx.name not in ("unpack", "copy tier"):
         return False
     root = next(iter(tx.changes))
+    if tx.name == "copy tier" and not getattr(tx, "staged_copy", False):
+        return False
     if (getattr(tx.ctx, "can_stage", lambda p: False)(root) and len(tx.changes) > 1
             and tx.changes[root]["new"] is DIRECTORY and tx.size <= LIMITS["output"]):
         return all(v["old"] is None and inside(p, root) for p, v in tx.changes.items())
@@ -26768,7 +26788,10 @@ def publish_tree(tx, doc, record, segment=None):
     dirs = []
     files = []
     native = ctx.drive(root) != 1
+    started = time.monotonic()
     evidence = ctx.prepare_windows_tree(root, temp, tx.changes) if native else None
+    if ctx.metrics is not None and native:
+        ctx.metrics["tree_stage_ms"] = elapsed(started)
     for (path, change), entry in zip(tx.changes.items(), doc["entries"]):
         ctx.tick()
         if native:
@@ -26835,10 +26858,14 @@ def publish_tree(tx, doc, record, segment=None):
         raise Fault("stale_revision")
     ctx.recheck(tx.guards)
     if native:
+        started = time.monotonic()
         ctx.publish_windows_tree(root, temp)
+        if ctx.metrics is not None:
+            ctx.metrics["tree_publish_ms"] = elapsed(started)
     else:
         publish_new(temp, root)
     syncdir(root.parent)
+    verified = time.perf_counter()
     tx.published = {}
     for path, entry, info in zip(tx.changes, doc["entries"], tree_evidence(ctx, tx.changes, native), strict=True):
         if native and (getattr(info, "st_file_attributes", 0) & 1024
@@ -26850,6 +26877,8 @@ def publish_tree(tx, doc, record, segment=None):
             raise Fault("stale_revision")
         entry["revision"] = live
         entry["state"] = "committed"
+    if ctx.metrics is not None:
+        ctx.metrics["tree_verify_ms"] = elapsed(verified)
 
 
 def recover(ctx, doc):
@@ -27042,12 +27071,14 @@ class Change:
         if source is not None:
             self.sources[path] = ctx.display(source)
 
-    def put_tree_member(self, root, path, data, source=None):
+    def put_tree_member(self, root, path, data, source=None, mode=None):
         # One no-clobber rename covers all members below the absent root.
         if not getattr(self, "private_tree", False):
-            return self.put(path, data, source=source)
+            return self.put(path, data, source=source, mode=mode)
         ctx = self.ctx
         ctx.tick()
+        if hasattr(ctx, "workspace") or getattr(self, "staged_copy", False):
+            ctx.authorize(path, write=True)
         key = ctx.tree_child(path).casefold()
         if key in self.keys:
             raise Fault("duplicate_destination", path=ctx.display(path))
@@ -27063,9 +27094,9 @@ class Change:
                 raise Fault("change_too_large")
         self.keys.add(key)
         self.volumes[path] = self.volumes[root]
-        mode = 0o700 if data is DIRECTORY else 0o600
+        original = 0o700 if data is DIRECTORY else 0o600
         self.changes[path] = dict(new=data, old=None, before=None, after=fingerprint(data),
-                                  mode=mode, original_mode=mode, matches=None)
+                                  mode=original if mode is None else mode, original_mode=original, matches=None)
         if source is not None:
             self.sources[path] = ctx.display(source)
 
@@ -27502,11 +27533,13 @@ class Change:
                 raise Fault("publish_failed", change=cid, rolled_back=True) from error
         # The terminal record already owns the outcome. Cleanup failure cannot
         # turn a committed change into a request the caller should repeat.
+        cleanup = time.perf_counter()
         with contextlib.suppress(OSError):
             # A leftover marker for a durable terminal record is ignored by pending().
             marker.unlink(missing_ok=True)
         if ctx.metrics is not None:
             ctx.metrics["commit_ms"] = elapsed(phase)
+            ctx.metrics["cleanup_ms"] = elapsed(cleanup)
         rows = doc["paths"]
         published = getattr(self, "published", {})
         for path, row in zip(self.changes, rows):
@@ -27532,7 +27565,14 @@ def control(ctx, name, a):
             ctx.deleted = [r["id"] for r in plan.rubbish]
         return receipt
     if name == "show change":
-        return result([public(read_record(ctx, key))])
+        doc = read_record(ctx, key)
+        if a.get("manifest"):
+            if doc["state"] != "committed":
+                raise Fault("change_unavailable")
+            # Return the recorded evidence, even if the live path has since changed.
+            return result([dict(row, revision=entry.get("revision"))
+                           for row, entry in zip(doc["paths"], doc["entries"], strict=True)], "manifest")
+        return result([public(doc)])
     if name == "list changes":
         root = ctx.resolve(a["path"]) if "path" in a else None
         return result(
@@ -27601,7 +27641,7 @@ def control(ctx, name, a):
 
 # Tiers, exact byte/line windows, search, metadata and comparisons.
 
-def sorted_entries(ctx, root):
+def sorted_entries(ctx, root, *, strict=False):
     ctx.authorize(root)
     ctx.record(root)
     if ctx.metrics is not None:
@@ -27612,6 +27652,9 @@ def sorted_entries(ctx, root):
         for entry in scan:
             ctx.tick(count=1)
             if omit and omit(root, entry):
+                if strict:
+                    raise Fault("excluded_entry", "Cannot include a protected entry or link.",
+                                path=ctx.display(root / entry.name), status="denied")
                 continue
             if root != ctx.state_parent or not ctx.private(root / entry.name):
                 children.append(entry.name)
@@ -27631,7 +27674,7 @@ def walk(ctx, root, args, *, recursive=False, kind=None, fold_names=False):
     while stack:
         folder, level = stack.pop()
         children = []
-        for name in sorted_entries(ctx, folder):
+        for name in sorted_entries(ctx, folder, strict=args.get("strict", False)):
             if not hidden and name.startswith("."):
                 continue
             child = folder / name
@@ -27698,10 +27741,10 @@ def filehash(ctx, path, observed=None):
     return h.hexdigest()
 
 
-def checked_digest(reader, path, expected, cancel, stop, deadline):
+def checked_digest(reader, path, expected, cancel, stop, deadline, *, retain=False):
     # Workers share only cancellation signals. A growing file cannot outrun
     # the byte budget reserved on the session thread.
-    digest = hashlib.sha256()
+    content = bytearray() if retain else hashlib.sha256()
     with os.fdopen(reader(path), "rb", buffering=0) as stream:
         if statkey(os.fstat(stream.fileno())) != expected:
             raise Fault("stale_revision")
@@ -27715,14 +27758,17 @@ def checked_digest(reader, path, expected, cancel, stop, deadline):
             if not block:
                 raise Fault("stale_revision")
             left -= len(block)
-            digest.update(block)
+            if retain:
+                content.extend(block)
+            else:
+                content.update(block)
         if statkey(os.fstat(stream.fileno())) != expected or stamp(path) != expected:
             raise Fault("stale_revision")
-    return digest.hexdigest()
+    return bytes(content) if retain else content.hexdigest()
 
 
-def file_manifest(ctx, root, hidden):
-    entries = walk(ctx, root, {"hidden": hidden}, recursive=True)
+def file_manifest(ctx, root, hidden, *, strict=False):
+    entries = walk(ctx, root, {"hidden": hidden, "strict": strict}, recursive=True)
     reader = ctx.manifest_reader(root) if hasattr(ctx, "manifest_reader") else None
     if reader is None:
         return {
@@ -27740,6 +27786,8 @@ def file_manifest(ctx, root, hidden):
         for path, kind, _, info in entries:
             key = path.relative_to(root).as_posix()
             manifest[key] = kind
+            if strict and kind == "special":
+                raise Fault("unsupported_file", path=ctx.display(path))
             if kind == "file":
                 # walk() calls metadata(), including the drive scope check.
                 expected = ctx.record(path, statkey(info))
@@ -28523,7 +28571,8 @@ def perform_files(ctx, name, a, incoming):
             return result(
                 [
                     {"path": k, "sha256": v if v != "tier" else None}
-                    for k, v in file_manifest(ctx, path, a.get("hidden")).items()
+                    for k, v in file_manifest(ctx, path, a.get("hidden"), strict=a.get("files_only", False)).items()
+                    if v != "tier" or not a.get("files_only")
                 ],
                 "hashed",
             )
@@ -28959,6 +29008,9 @@ def perform_records(ctx, name, a, incoming):
                 return result(external_order(ctx, incoming, value, a.get("descending", False)), "sorted")
             return result(sorted(incoming, key=value, reverse=a.get("descending", False)), "sorted")
         except TypeError:
+            if field == "sha256":
+                raise Fault("incompatible_fields", "Use hash DIR recursively files only to sort file digests.",
+                            field=field) from None
             raise Fault("incompatible_fields", field=field) from None
     if name == "reverse order":
         return result(reversed(incoming))
@@ -30308,7 +30360,7 @@ def perform_archives(ctx, name, a, incoming):
         tx.put(dest, DIRECTORY)
         tx.private_tree = bool(entries and dest in tx.changes and not a.get("preview")
                                and getattr(ctx, "can_stage", lambda p: False)(dest)
-                               and hasattr(ctx, "tree_child") and not hasattr(ctx, "workspace")
+                               and hasattr(ctx, "tree_child")
                                and sum(len(data) for _, data in entries if isinstance(data, bytes)) <= LIMITS["output"])
         directories = set()
         for key, data in entries:
@@ -30377,26 +30429,92 @@ def selection(ctx, value, wildcard, tier):
     return paths
 
 
+def plan_tree_members(tx, source, target, entries):
+    """Read bounded batches from the authorised traversal. Mutate the plan on one thread."""
+    ctx = tx.ctx
+    reader = ctx.manifest_reader(source)
+    if len(entries) > LIMITS["changes"]:
+        raise Fault("selection_too_large")
+    remaining = LIMITS["output"] - tx.size
+    pool = io_workers()
+    for start in range(1, len(entries), 8):
+        reading = time.perf_counter()
+        pending = {}
+        batch = entries[start:start + 8]
+        try:
+            for path, kind, info in batch:
+                # walk() checked scope and components. The worker pins each
+                # component, checks the handle and verifies the final name.
+                expected = ctx.record(path, statkey(info))
+                if kind == "tier":
+                    continue
+                if kind != "file":
+                    raise Fault("unsupported_file", path=ctx.display(path))
+                if info.st_nlink != 1:
+                    raise Fault("multiple_links", path=ctx.display(path))
+                if info.st_size > LIMITS["file"]:
+                    raise Fault("file_too_large", path=ctx.display(path))
+                remaining -= info.st_size
+                if remaining < 0:
+                    raise Fault("change_too_large")
+                ctx.tick(info.st_size)
+                if ctx.metrics is not None:
+                    ctx.metrics["content_opens"] = ctx.metrics.get("content_opens", 0) + 1
+                pending[path] = pool.submit(checked_digest, reader, path, expected,
+                                            ctx.cancel, ctx.stop, ctx.deadline, retain=True)
+        finally:
+            join_workers(list(pending.values()))
+        if ctx.metrics is not None:
+            ctx.metrics["tree_read_ms"] = ctx.metrics.get("tree_read_ms", 0) + elapsed(reading)
+        for path, kind, info in batch:
+            data = DIRECTORY if kind == "tier" else pending[path].result()
+            tx.put_tree_member(target, target / path.relative_to(source), data,
+                               source=path, mode=stat.S_IMODE(info.st_mode) & 0o777)
+
+
 def transfer(tx, source, target, move=False, sync=False):
     ctx = tx.ctx
     if source == target or inside(target, source) or move and inside(source, target):
         raise Fault("invalid_destination")
     if move and ctx.drive(source) != ctx.drive(target) and not getattr(ctx, "cross_drive_moves", False):
         raise Fault("cross_drive_move")
-    entries = [(source, "tier" if source.is_dir() else "file")]
-    if source.is_dir():
+    started = time.monotonic()
+    staged = getattr(tx, "staged_copy", False)
+    directory = source.is_dir()
+    entries = [(source, "tier" if directory else "file", None)]
+    if directory:
         if inside(ctx.state, source):
             raise Fault("protected_target", status="denied")
-        entries.extend((p, k) for p, k, _, _ in walk(ctx, source, {"hidden": True}, recursive=True))
-    for path, kind in entries:
+        entries.extend((p, k, info) for p, k, _, info in
+                       walk(ctx, source, {"hidden": True, "strict": staged}, recursive=True))
+    if staged and any(info is not None and not info.st_mode & stat.S_IWRITE for _, _, info in entries):
+        # Private staging currently creates normal writable Windows files.
+        # Leave unusual modes to the existing per-path publisher.
+        staged = tx.staged_copy = False
+    if staged:
+        # The root still goes through put(), including absence, parent, space
+        # and drive checks. Children share that guard only on no-clobber publication.
+        tx.private_tree = len(entries) > 1
+    if ctx.metrics is not None:
+        ctx.metrics["transfer_walk_ms"] = elapsed(started)
+    started = time.monotonic()
+    if staged:
+        tx.put(target, DIRECTORY, source=source, mode=stat.S_IMODE(source.stat().st_mode) & 0o777)
+        plan_tree_members(tx, source, target, entries)
+        if ctx.metrics is not None:
+            ctx.metrics["transfer_plan_ms"] = elapsed(started)
+        return
+    for path, kind, _ in entries:
         dst = target / path.relative_to(source)
-        ctx.authorize(path, write=move)
         if kind == "special":
             raise Fault("unsupported_file")
+        ctx.authorize(path, write=move)
         data = DIRECTORY if kind == "tier" else ctx.read(path)
         tx.put(dst, data, source=path, replace=sync, mode=stat.S_IMODE(path.stat().st_mode) & 0o777)
+    if ctx.metrics is not None:
+        ctx.metrics["transfer_plan_ms"] = elapsed(started)
     if move:
-        for path, _ in reversed(entries):
+        for path, _, _ in reversed(entries):
             tx.put(path, None, replace=True)
 
 
@@ -30449,6 +30567,13 @@ def copy_move(ctx, tx, name, a):
             )
         if dest and dest.is_dir() and name != "sync" and not name.startswith("rename"):
             target = dest / source.name
+        # Reuse the verified Windows tree publisher only for a new, single tree.
+        # Keep per-path authorisation and source version guards from transfer().
+        if (name == "copy tier" and not a.get("preview") and len(selected) == 1
+                and getattr(ctx, "can_stage", lambda path: False)(target)
+                and ctx.drive(source) == ctx.drive(target) != 1 and not os.path.lexists(target)
+                and os.getenv("LINTEL_DISABLE_TREE_COPY") != "1"):
+            tx.staged_copy = True
         transfer(tx, source, target, move=name.startswith(("move", "rename")), sync=name == "sync")
 
 
@@ -31932,7 +32057,14 @@ def validate_pattern(step):
 
 def validate(ctx, steps):
     if any("complete_lines" in s.args for s in steps) and any(s.spec.effect != "read" for s in steps):
-        raise Fault("standalone_read_required", "Use a completed-line snapshot only with read-only queries.")
+        if ("complete_lines" not in steps[0].args or steps[0].name not in ("read", "search")
+                or sum(s.name == "remember as" for s in steps) != 1
+                or any(s.args.keys() & {"reference", "each", "conditional", "delta", "updates"}
+                       or "value" in s.name or s.name == "from" for s in steps)
+                or any(s.link != "then" or s.spec.family != "records"
+                       or (s.spec.effect != "read" and s.name != "remember as")
+                       or "records" not in s.spec.accepts for s in steps[1:])):
+            raise Fault("standalone_read_required", "Use a read-only pipeline with at most one remember as.")
     for step in steps:
         if getattr(ctx, "adapter", None) and not ctx.adapter.supports(step.spec, ctx):
             raise Fault("provider_unavailable", ctx.adapter.reason(step.spec), span=step.span)
@@ -31966,8 +32098,12 @@ def validate(ctx, steps):
             and ctx.input is None
         ):
             raise Fault("input_required", span=step.span)
-        if step.args.get("seconds", 0) > LIMITS["seconds"] or step.args.get("minutes", 0) > 10:
-            raise Fault("limit_exceeded", span=step.span)
+        if "seconds" in step.args or "minutes" in step.args:
+            try:
+                seconds(step.args, maximum=duration_limit(ctx, step.name, step.args))
+            except Fault as exc:
+                exc.fields["span"] = step.span
+                raise
         if step.spec.effect == "irreversible" and not step.args.get("confirmed"):
             raise Fault("confirmation_required", status="needs_approval", span=step.span)
         validate_pattern(step)
@@ -32121,6 +32257,36 @@ def together(ctx, steps):
 
 
 def chain(ctx, steps):
+    # A bounded read may save one complete value. A downstream error must
+    # never replace a previous binding with a partial or unverified window.
+    if not steps or "complete_lines" not in steps[0].args:
+        return run_chain(ctx, steps)
+    save = next((i for i, s in enumerate(steps) if s.name == "remember as"), None)
+    if save is None:
+        return run_chain(ctx, steps)
+    key = steps[save].args["name"]
+    values, schemas = ctx.values.copy(), ctx.value_schemas.copy()
+    inspections = getattr(ctx, "inspections", None)
+    prior = inspections.sources.get(key) if inspections else None
+    committed = False
+    try:
+        answer = run_chain(ctx, steps)
+        if answer["status"] == "ok":
+            ctx.recheck(ctx.versions)
+            if inspections:
+                inspections.bind(ctx, key, steps[:save], answer["steps"][0])
+            committed = True
+        return answer
+    finally:
+        if not committed:
+            ctx.values, ctx.value_schemas = values, schemas
+            if inspections and key in values:
+                if prior:
+                    inspections.sources[key] = prior
+                    inspections.failed.add(key)
+
+
+def run_chain(ctx, steps):
     ctx.pure_read = all(step.spec.effect == "read" for step in steps)
     ctx.read_to_value = all(step.spec.effect == "read" or step.name == "remember as" for step in steps)
     ctx.large_stream = bool(ctx.pure_read and steps[0].name == "read" and steps[0].args.get("streaming")
@@ -32182,6 +32348,11 @@ def chain(ctx, steps):
             ctx.tick()
             if ctx.bound and step.spec.effect in ("write", "launch", "irreversible"):
                 ctx.recheck(ctx.bound)
+            if step.name == "remember as" and "complete_lines" in steps[0].args:
+                if any(s.get("limited") or s.get("skipped") or s.get("deferred")
+                       or s.get("exhausted") is False for s in receipts):
+                    raise Fault("incomplete_snapshot")
+                ctx.recheck(ctx.versions)
             outcome = dispatch(ctx, step, incoming)
             if not isinstance(outcome, type(output)):
                 raise Fault("missing_result")
@@ -33399,6 +33570,9 @@ def events(response, *, seq=1, encoded=None):
 # Bridge the pilot's one-directive vector to the ordinary Brick call API.
 
 LEGACY_READ = {
+    # The operation broker already limits visibility to the caller. As with
+    # version, keep this a single approved request, outside read pipelines.
+    "list operations",
     "version",
     "time",
     "role",
@@ -33710,7 +33884,17 @@ def display_rows(reply):
                 break
             yield line
         return
-    for row in reply["items"]:
+    rows = reply["items"]
+    if (schema in ("record", "csv", "jsonl", "bytes") and len(rows) > 1
+            and isinstance(rows[0], dict) and len(rows[0]) > 1):
+        keys = list(rows[0])
+        if (all(isinstance(k, str) and k.isprintable() and k.strip() == k and k for k in keys)
+                and all(isinstance(r, dict) and list(r) == keys for r in rows)):
+            yield "\t".join(keys)
+            for row in rows:
+                yield "\t".join(json_text(v) for v in row.values())
+            return
+    for row in rows:
         if not isinstance(row, dict):
             yield json.dumps(row, ensure_ascii=False, default=str)
         elif schema == "schema" and "usages" in row:

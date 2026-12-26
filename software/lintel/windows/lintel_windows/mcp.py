@@ -1,5 +1,9 @@
-"""Local stdio MCP transport for a single project-bound Brick engine."""
+"""Serve Brick JSONL sessions and MCP connections over standard input and output."""
 
+import base64
+import contextlib
+import json
+import math
 import os
 import queue
 import secrets
@@ -10,13 +14,137 @@ from dataclasses import replace
 from pathlib import Path
 
 import windows_brick as brick
+from windows_brick import ID, LIMITS
+from .execution import CONTROLS, DISCOVERY, MODES
+from .inspection import BEHAVIOR, SourcePool
+from .output import PagePlan, execution, native_output, page_rows, project, rejection, render
 
-from .compact import native_output, page_rows, project
-from .context import BEHAVIOR, SourcePool
-from .executables import CONTROLS, DISCOVERY, MODES
-from .presentation import execution, rejection
-from .render import PagePlan, render
-from .session import decode
+def unique(pairs):
+    fields = dict(pairs)
+    if len(fields) != len(pairs):
+        raise ValueError("duplicate_field")
+    return fields
+
+
+def finite(text):
+    value = float(text)
+    if not math.isfinite(value):
+        raise ValueError("non-finite number")
+    return value
+
+
+def decode(data):
+    value = json.loads(
+        data.decode("utf-8"), object_pairs_hook=unique, parse_constant=finite, parse_float=finite
+    )
+    if b"\\u" in data:
+        # UTF-8 decoding already rejects raw surrogate bytes. Check escapes too.
+        json.dumps(value, ensure_ascii=False, allow_nan=False).encode("utf-8")
+    if isinstance(value, dict):
+        value.setdefault("v", 2)
+    return value
+
+
+class Session:
+    def __init__(self, engine):
+        self.engine = engine
+        self.output = sys.stdout
+        self.binary = getattr(self.output, "buffer", None)
+        self.measure = engine.ctx.measure_io
+        self.admission = {}
+        self.lines = queue.Queue(maxsize=16)
+        self.stop = threading.Event()
+
+    def emit(self, kind, identity, status, **fields):
+        frame = dict(v=2, seq=0, kind=kind, id=identity, status=status, terminal=True, **fields)
+        print(json.dumps(frame, separators=(",", ":")), file=self.output, flush=True)
+
+    def reader(self):
+        queued = set()
+        # Use an unbuffered fd duplicate so a pending Windows pipe read never
+        # locks the interpreter's buffered stdin during a client-initiated close.
+        try:
+            with os.fdopen(os.dup(0), "rb", buffering=0) as source:
+                data = bytearray()
+                while not self.stop.is_set():
+                    block = source.read(16384)
+                    if block:
+                        data.extend(block)
+                    while data and (b"\n" in data or not block):
+                        end = data.find(b"\n") + 1 or len(data)
+                        line = data[:end]
+                        del data[:end]
+                        if len(line) > LIMITS["frame"]:
+                            self.lines.put(ValueError("input_too_large"))
+                            return
+                        try:
+                            if self.measure:
+                                started = time.perf_counter_ns()
+                            frame = decode(line)
+                            if isinstance(frame, dict):
+                                key = frame.get("id")
+                                if (
+                                    isinstance(key, str)
+                                    and ID.fullmatch(key)
+                                    and key not in queued
+                                    and len(queued) < LIMITS["requests"]
+                                ):
+                                    queued.add(key)
+                                    if self.engine.active and type(frame["v"]) is int and frame["v"] == 2:
+                                        self.engine.interrupt(frame)
+                            if self.measure:
+                                self.admission[id(frame)] = started, time.perf_counter_ns()
+                            self.lines.put(frame)
+                        except (UnicodeError, ValueError, RecursionError):
+                            self.lines.put(ValueError("invalid_json"))
+                    if len(data) >= LIMITS["frame"]:
+                        self.lines.put(ValueError("input_too_large"))
+                        return
+                    if not block:
+                        break
+        finally:
+            self.lines.put(EOFError())
+
+    def run(self):
+        hello = self.engine.hello()
+        self.emit(
+            "ready",
+            None,
+            "ok",
+            languages=[2],
+            capabilities=hello["capabilities"],
+            catalogue=hello["catalogue"],
+            cwd=hello["cwd"],
+            directives=hello["directives"],
+        )
+        threading.Thread(target=self.reader, daemon=True).start()
+        try:
+            while True:
+                frame = self.lines.get()
+                if isinstance(frame, EOFError):
+                    break
+                if self.measure:
+                    timing = self.admission.pop(id(frame), None)
+                    if timing:
+                        start, ready = timing
+                        self.engine.ctx.queue_metrics = dict(
+                            decode_ms=(ready - start) / 1e6, queue_ms=(time.perf_counter_ns() - ready) / 1e6
+                        )
+                key = frame.get("id") if isinstance(frame, dict) else None
+                if not isinstance(key, str) or not ID.fullmatch(key):
+                    code = str(frame) if isinstance(frame, ValueError) else "invalid_id"
+                    self.emit("result", None, "failed", code=code, complete=True, steps=[])
+                elif type(frame["v"]) is not int or frame["v"] != 2:
+                    self.emit("result", key, "failed", code="version_mismatch", complete=True, steps=[])
+                elif not brick.dispatch_frame(self, self.engine, frame):
+                    break
+        finally:
+            self.stop.set()
+        return 0
+
+
+# MCP transport
+
 
 PROTOCOLS = ("2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05")
 READS = {
@@ -52,6 +180,7 @@ READS = {
         "search",
         "read changes to",
         "show changes since request",
+        "show change",
         "show differences for change",
     },
     "projects": {
@@ -91,8 +220,10 @@ READS = {
     },
 }
 SESSION = {"change tier", "return to previous tier", "remember as", "forget value", "refresh value"}
-JOURNAL = {"show differences for change", "verify change", "show affected definitions for change"}
+JOURNAL = {"show change", "show differences for change", "verify change", "show affected definitions for change"}
 WRITES = {
+    "convert",
+    "save text to",
     "create",
     "create tier",
     "copy",
@@ -112,23 +243,22 @@ WRITES = {
 REPLIES = ("auto", "compact", "brief", "full", "reuse")
 
 
-def tool(allow_writes, allow_tests=False, execution="off"):
-    scope = "Project files, Python and Windows inventory. Batch reads with also. See show MCP capabilities."
+def tool(allow_writes, allow_tests=False, execution="off", host_managed=False):
+    scope = ("Host-managed Brick. Windows account access outside the project." if host_managed
+             else "Project queries and Windows inventory.")
+    scope += " Batch reads with also. See show MCP capabilities."
     if execution != "off":
-        scope += f" Windows user rights ({execution}): launch TOOL with 'ARG' [behind]."
+        scope += f" Windows user rights ({execution}) - launch TOOL with 'ARG' [behind]."
     if allow_tests:
-        scope += " Run approved tests separately: run tests in DIR using unittest."
+        scope += " Tests - run tests in DIR using unittest."
     if allow_writes:
-        scope += (" One reversible edit per call. Try replace 'OLD' with 'NEW' in FILE.py at line N"
+        scope += (" Try replace 'OLD' with 'NEW' in FILE.py at line N"
                   ' checking syntax showing differences | undo change ID.')
     return {
         "name": "brick",
         "description": scope + (
-            " Python logic and callers via trace NAME in PATH. For text use search TERM in PATH,"
-            " optionally giving sites (Python) or giving counts by file."
-            " Try read FILE lines 1-5 | list files in DIR recursively matching *.py then summarize count"
-            " and total size and largest 2 | read FILE then where status is open then summarize by region"
-            " giving count and total price and count where price exceeds 30."
+            " Try trace NAME in PATH | search TERM in PATH giving counts by file | read FILE lines 1-5"
+            " | list files in DIR recursively matching *.py then summarize count and total size and largest 2."
         ),
         "inputSchema": {
             "type": "object",
@@ -140,6 +270,8 @@ def tool(allow_writes, allow_tests=False, execution="off"):
                     "minLength": 1,
                     "maxLength": 8192,
                 },
+                "input": {"type": "string", "maxLength": 131072,
+                          "description": "UTF-8 text (128 KiB) for save text to or replace lines from input."},
                 "reply": {"type": "string", "enum": REPLIES},
             },
         },
@@ -285,7 +417,7 @@ class Policy:
             return deny("invalid_format")
         host = server.ctx.host.windows.host
         try:
-            brick.seconds(args)
+            brick.seconds(args, maximum=brick.duration_limit(server.ctx, name, args))
             if name in CONTROLS:
                 host.prune()
                 if args.get("target") not in host.jobs:
@@ -297,6 +429,8 @@ class Policy:
                     server.ctx.prepared_launch = (step, resolved)
                 return dict(mcp="allowed", executable=resolved[0].name)
         except brick.Fault as exc:
+            if exc.code == "limit_exceeded":
+                return dict(mcp="denied", reason=exc.code, message=str(exc))
             return deny(exc.code)
         return dict(mcp="allowed")
 
@@ -309,10 +443,16 @@ class Policy:
 
         if not brick.available(server.ctx, spec):
             return deny("engine_unavailable")
-        if args.get("each"):
+        if not server.host_managed and args.get("each"):
             return deny("each_not_supported")
         if name in CONTROLS or name in DISCOVERY or name in ("launch windows", "read its log", "session operations"):
             return self.native(name, step, chain, reply)
+        if server.host_managed:
+            # Codex owns tool approval. Brick still validates arguments, providers,
+            # resource limits and transaction invariants on every submission.
+            if reply == "reuse" and spec.effect != "read":
+                return deny("reuse_read_only")
+            return dict(mcp="allowed")
         if name == "run":
             return deny("program_runner_unavailable")
         if spec.effect == "launch" and name == "run tests in":
@@ -349,11 +489,34 @@ class Policy:
                     allowed=states.count("allowed"), conditional=states.count("conditional"),
                     denied=states.count("denied"), writes=self.server.allow_writes, tests=self.server.allow_tests,
                     execution=self.server.execution, background=self.server.execution != "off", max_jobs=4,
+                    workspace="Windows account" if self.server.host_managed else self.server.ctx.display(self.server.ctx.workspace),
+                    runner="unittest" if self.server.allow_tests else "disabled",
+                    foreground_seconds=brick.LIMITS["seconds"],
+                    background_seconds=self.server.ctx.background_seconds,
                     query="list directives available through MCP")
 
 
+@contextlib.contextmanager
+def text_input(ctx, data):
+    """Feed one authorised MCP attachment through Brick's bounded upload protocol."""
+    if data is None:
+        yield {}
+        return
+    handle = brick.upload(ctx, "upload", dict(size=len(data), sha256=brick.digest(data)))["upload"]
+    try:
+        for index, start in enumerate(range(0, len(data), 8192)):
+            block = base64.b64encode(data[start:start + 8192]).decode("ascii")
+            brick.upload(ctx, "chunk", dict(upload=handle, index=index, base64=block))
+        brick.upload(ctx, "finish", dict(upload=handle))
+        yield {"upload": handle}
+    finally:
+        ctx.uploads.pop(handle, None)
+
+
 class Server:
-    def __init__(self, engine, reply="brief", *, allow_writes=False, allow_tests=False, execution="off"):
+    def __init__(self, engine, reply="brief", *, allow_writes=False, allow_tests=False, execution="off",
+                 host_managed=False):
+        self.host_managed = host_managed
         self.engine = engine
         self.reply = reply
         self.changes = set()
@@ -368,22 +531,49 @@ class Server:
         if execution not in MODES:
             raise brick.Fault("invalid_arguments")
         self.execution = execution
+        self.ctx.background_seconds = getattr(self.ctx.host.windows.host, "background_seconds", brick.LIMITS["seconds"])
         self.ctx.host.windows.host.resolver.mode = execution
         root = self.ctx.cwd
-        if root.parent == root or root == Path.home() or root.resolve(strict=True) != root:
-            raise brick.Fault("project_directory_required")
-        self.ctx.workspace = root
+        if not host_managed:
+            if root.parent == root or root == Path.home() or root.resolve(strict=True) != root:
+                raise brick.Fault("project_directory_required")
+            self.ctx.workspace = root
+        else:
+            self.ctx.test_root = root
         self.ctx.connector_policy = Policy(self)
 
+    def pending_call(self):
+        # Session state stays single-threaded. A queued call can take its turn
+        # while Windows keeps the foreground process and its streams alive.
+        return not getattr(self.ctx, "disconnected", False) and not self.requests.empty()
+
     def call(self, args):
-        if not isinstance(args, dict) or "directive" not in args or args.keys() - {"directive", "reply"}:
+        if not isinstance(args, dict) or "directive" not in args or args.keys() - {"directive", "reply", "input"}:
             raise ValueError("One directive is required")
         reply = args.get("reply", self.reply)
         if reply not in REPLIES:
             raise ValueError("Invalid reply mode")
         text = args["directive"]
-        if not isinstance(text, str) or not 0 < len(text) <= 8192 or "\0" in text:
-            raise ValueError("Invalid directive")
+        def reject(code, message):
+            return response(dict(code=code, message=message, executed=False), True, auto=reply in ("auto", "reuse"))
+
+        if not isinstance(text, str) or not text.strip() or "\0" in text:
+            return reject("invalid_directive", "Use a nonempty directive without NUL.")
+        if len(text) > 8192:
+            return reject("limit_exceeded", f"Requested - {len(text)} characters. Maximum - 8192. "
+                          "Use save text to FILE from input with a separate input field for long text.")
+        attachment = None
+        if "input" in args:
+            data = args["input"]
+            if not isinstance(data, str) or "\0" in data:
+                return reject("invalid_input", "Use UTF-8 text without NUL.")
+            try:
+                attachment = data.encode("utf-8")
+                size = len(attachment)
+            except UnicodeError:
+                return reject("invalid_input", "Use valid UTF-8 text.")
+            if size > 131072:
+                return reject("limit_exceeded", f"Requested - {size} bytes. Maximum - 131072 bytes.")
         try:
             start = time.perf_counter()
             self.ctx.prepared_launch = None
@@ -391,6 +581,10 @@ class Server:
             parse_ms = brick.elapsed(start)
             if not steps:
                 raise ValueError("Empty directive")
+            accepts = len(steps) == 1 and (steps[0].name in ("save text to", "replace lines")
+                      or self.host_managed and steps[0].name in ("append text to", "save recipe"))
+            if attachment is not None and not accepts:
+                return reject("invalid_input", "Use input only with one save text to or replace lines directive.")
             group = 1
             for i, step in enumerate(steps, 1):
                 group += step.link == "also"
@@ -411,6 +605,7 @@ class Server:
                         "standalone_test_required": "Run tests separately without reuse.",
                         "session_change_required": "Use a change ID from this connection.",
                     }.get(reason, "Check show MCP capabilities and show requirements for this directive.")
+                    message = decision.get("message", message)
                     denial = dict(code="not_allowed", directive=step.name, group=group, step=i,
                                   span=step.span, reason=reason, message=message, executed=False)
                     return response(denial, True, auto=reply in ("auto", "reuse"))
@@ -419,7 +614,11 @@ class Server:
                 except brick.Fault as exc:
                     exc.fields.update(group=group, step=i, directive=step.name)
                     raise
+            if accepts and attachment is None:
+                return reject("input_required", "Supply the text in the input field.")
             auto = reply in ("auto", "reuse")
+            self.ctx.yield_foreground = (self.pending_call if auto and len(steps) == 1
+                                         and steps[0].name in ("launch windows", "wait for", "follow log") else None)
             compact = auto or reply == "compact"
             plan = PagePlan(self.ctx, reply == "reuse") if auto else None
             self.ctx.page_plan = plan
@@ -433,8 +632,10 @@ class Server:
                     or s.args.get("signatures") or s.args.get("sites") or s.args.get("trace") for s in steps)):
                 self.ctx.source_pool = SourcePool(inspections.index, batch)
             try:
-                result = self.engine.run(text, _parsed=(steps, parse_ms), reply="full" if compact else reply,
-                                         page_rows=200 if auto else page_rows(steps, self.ctx) if compact else 50)
+                with text_input(self.ctx, attachment) as fields:
+                    result = self.engine.run(text, **fields, _parsed=(steps, parse_ms),
+                                             reply="full" if compact else reply,
+                                             page_rows=200 if auto else page_rows(steps, self.ctx) if compact else 50)
             finally:
                 self.ctx.prepared_launch = None
                 self.ctx.source_pool = None
@@ -523,7 +724,8 @@ class Server:
                 elif not self.ready:
                     packet["error"] = {"code": -32600, "message": "Initialize first"}
                 elif method == "tools/list":
-                    packet["result"] = {"tools": [tool(self.allow_writes, self.allow_tests, self.execution)]}
+                    packet["result"] = {"tools": [tool(self.allow_writes, self.allow_tests, self.execution,
+                                                       self.host_managed)]}
                 elif method == "tools/call" and params.get("name") == "brick":
                     # Clear before publishing the active ID so an early cancellation survives parsing.
                     self.ctx.cancel.clear()
@@ -540,5 +742,6 @@ class Server:
         return 0
 
 
-def serve(engine, reply="brief", *, allow_writes=False, allow_tests=False, execution="off"):
-    return Server(engine, reply, allow_writes=allow_writes, allow_tests=allow_tests, execution=execution).run()
+def serve(engine, reply="brief", *, allow_writes=False, allow_tests=False, execution="off", host_managed=False):
+    return Server(engine, reply, allow_writes=allow_writes, allow_tests=allow_tests,
+                  execution=execution, host_managed=host_managed).run()
