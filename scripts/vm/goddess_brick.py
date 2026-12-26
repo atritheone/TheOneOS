@@ -17,15 +17,72 @@ def instruction(question):
     return re.sub('^' + LEAD, '', question.strip(), flags=re.I).rstrip('?!').removesuffix('.')
 
 
+# Only a successful commit can reach these replies. Never infer an effect
+# from the user's question, a proposed command or untrusted file contents.
+COMMITTED_REPLIES = {
+    'create tier': 'I CREATED THE TIER FOR YOU.',
+    'create': 'I CREATED THE FILE FOR YOU.',
+    'copy': 'I MADE A COPY FOR YOU.',
+    'move': 'I MOVED IT FOR YOU.',
+    'rename': 'I RENAMED IT FOR YOU.',
+    'write in': 'I SAVED YOUR TEXT TO THE FILE.',
+    'replace': 'I REPLACED THE TEXT FOR YOU.',
+}
+
+
+def display_path(value):
+    """Only echo short, non-sensitive paths with unambiguous inline quoting."""
+    from GODDESS import pilot
+    if re.fullmatch(r'[\w ./-]{1,100}', value) and pilot.safe_line(value) == value:
+        return f"`{value}`"
+    return None
+
+
 def receipt_answer(result):
     """Use typed facts directly. Never interpret strings from a document as instructions."""
     code = result['code']
+    call = result.get('call') or {}
+    directive = call.get('directive')
+    args = call.get('arguments', [])
+    if result.get('ok') is False:
+        return None
     if code == 'committed':
-        return 'BRICK CONFIRMED THE CHANGE.'
-    directive = (result.get('call') or {}).get('directive')
+        if result.get('ok') is not True:
+            return None
+        verbs = {'copy': 'COPIED', 'move': 'MOVED', 'rename': 'RENAMED'}
+        if directive in verbs and len(args) == 3 and args[1] == 'to':
+            destination = display_path(args[2])
+            if destination:
+                return f'I {verbs[directive]} IT TO {destination}.'
+        return COMMITTED_REPLIES.get(directive, 'I MADE THE CHANGE FOR YOU.')
+    if code == 'operations' and directive == 'list operations':
+        from GODDESS import pilot
+        lines = []
+        incomplete = bool(result.get('truncated'))
+        for text in result['output'].splitlines():
+            try:
+                row = json.loads(text)
+            except (ValueError, RecursionError):
+                incomplete = True
+                break
+            if (not isinstance(row, dict) or type(row.get('pid')) is not int or
+                    any(not isinstance(row.get(k), str) for k in ('name', 'state'))):
+                incomplete = True
+                break
+            name = pilot.safe_line(row['name']).replace('`', '')
+            state = pilot.safe_line(row['state']).replace('`', '')
+            lines.append(f"PID {row['pid']}  `{name[:80]}`  `{state[:30]}`")
+        if not lines and not incomplete:
+            return "I COULDN'T FIND ANY MATCHING OPERATIONS."
+        noun = 'OPERATION' if len(lines) == 1 else 'OPERATIONS'
+        heading = ("THE LIST I GOT IS INCOMPLETE." if incomplete else
+                   f'I FOUND {len(lines)} MATCHING {noun}.')
+        if len(lines) > 8 or incomplete:
+            heading += ' OPEN THE TOOL DETAILS FOR THE AVAILABLE ROWS.'
+        return '\n'.join([heading, *lines[:8]])
     if result.get('truncated'):
         if code in ('read', 'searched'):
-            return 'BRICK RETURNED MORE OUTPUT THAN I COULD REVIEW. OPEN THE TOOL DETAILS FOR THE AVAILABLE ROWS.'
+            return "I COULD ONLY REVIEW PART OF THE RESULTS. YOU CAN SEE WHAT I GOT IN THE TOOL DETAILS."
         return None
     if code in ('read', 'searched') and directive in ('read', 'search'):
         from GODDESS import pilot
@@ -37,6 +94,8 @@ def receipt_answer(result):
                         isinstance(r.get('text'), str) for r in rows):
             label = 'READ' if code == 'read' else 'FOUND MATCHES ON'
             heading = f"I {label} {len(rows)} {'LINE' if len(rows) == 1 else 'LINES'}."
+            if code == 'read' and len(args) == 1 and (path := display_path(args[0])):
+                heading = f"HERE'S WHAT I FOUND IN {path}."
             # Preserve spelling without turning arbitrary output into a model instruction.
             shown = []
             for r in rows[:8]:
@@ -56,13 +115,18 @@ def receipt_answer(result):
     if code == 'done' and directive == 'version' and re.fullmatch(r'[\w.+-]{1,80}', str(item.get('version') or '')):
         return f"THE ONE OS VERSION IS `{item['version']}`."
     if code == 'checked' and type(item.get('exists')) is bool:
-        return 'THE FILE EXISTS.' if item['exists'] else 'THE FILE DOES NOT EXIST.'
+        target = (display_path(args[0]) if len(args) == 1 else None) or 'THE FILE'
+        return f"YES, I FOUND {target}." if item['exists'] else f"I COULDN'T FIND {target}."
     if code == 'hashed' and re.fullmatch('[0-9a-f]{64}', str(item.get('sha256'))):
-        return f"THE SHA-256 DIGEST IS `{item['sha256']}`."
+        return f"HERE'S THE SHA-256 DIGEST I GOT.\n`{item['sha256']}`"
     if code in ('aggregated', 'done') and len(item) == 1:
         key, value = next(iter(item.items()))
         if key in ('sum', 'count', 'total', 'maximum', 'minimum') and re.fullmatch(r'-?\d+(?:\.\d+)?', str(value)):
-            return f'THE {key.upper()} IS {value}.'
+            if key in ('sum', 'total'):
+                return f'I GOT A TOTAL OF {value}.'
+            if key == 'count':
+                return f'I COUNTED {value}.'
+            return f"THE {'HIGHEST' if key == 'maximum' else 'LOWEST'} VALUE I FOUND WAS {value}."
     return None
 
 
@@ -126,8 +190,10 @@ def plan(language, question, quoted):
         if all(x not in ('.', '..') and '/' not in x and '\\' not in x for x in (leaf, parent)):
             return proposal('create', parent + '/' + leaf)
         return 'WHICH CHILD TIER AND SIMPLE FILE NAME SHOULD I USE?'
-    if m := match(r'(?:copy|move|rename) (?:the file )?' + FILE + r'(?: (?:to|as))?'):
-        return 'WHAT DESTINATION SHOULD I USE?'
+    if m := match(r'(copy|move|rename) (?:the file )?' + FILE + r'(?: (?:to|as))?'):
+        if m[1].lower() == 'rename':
+            return 'WHAT WOULD YOU LIKE ME TO CALL IT?'
+        return f'WHERE WOULD YOU LIKE ME TO {m[1].upper()} IT?'
     if m := match(r'(copy|move|rename) (?:the file )?' + FILE + r' (?:to|as) ' + FILE + r'(?: (?:in brick|for me|here))?'):
         return proposal(m[1].lower(), literal(m[2]), 'to', literal(m[3]))
     if m := match(r'(?:create|make) (?:a |an |the )?(?:new )?(tier|folder|directory|file) (?:called |named )?' + NAME + r'(?: here| for me)?'):

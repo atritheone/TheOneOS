@@ -264,26 +264,19 @@ class Guide:
         lengths = {title: count_words(bodies.get(title, '')) for title in self.headings}
         outputs = [previous]
         for title in sorted(self.headings, key=lengths.get):
-            if lengths[title] >= per_section * .55 and sum(lengths.values()) >= words * .75:
+            if lengths[title] >= per_section * .72 and sum(lengths.values()) >= words * .75:
                 break
-            messages = [dict(turn) for turn in turns]
-            messages[0]['content'] = (
-                'WRITE ONE SECTION OF A GUIDE IN NATURAL, COMPLETE UPPERCASE SENTENCES. '
-                'THE ASSIGNMENT SETS THE TOPIC AND AUDIENCE. THE CURRENT SECTION REQUEST SETS THE LENGTH AND SCOPE. '
-                'RETURN ONLY THE BODY OF THAT SECTION, WITH NO HEADING, GREETING, INTRODUCTION, OR FINAL MARKER.'
-            )
-            messages[-1]['content'] = (
-                f"Full assignment for context:\n{turns[-1]['content']}\n\n"
-                f'Write only the body of {title}, about {per_section} words. Develop at least three paragraphs '
-                'covering different practical details. Include the requested examples, specific to this section.'
-            )
-            if self.headings == ('GETTING STARTED', 'PUTTING THE PLAN INTO PRACTICE', 'FOLLOWING UP'):
-                topic = re.split(r'(?<=[.!?])\s+', turns[-1]['content'])[0]
-                messages = [{'role': 'system', 'content': 'Write clear practical prose in plain text.'},
-                            {'role': 'user', 'content': f'Assignment: {topic}\nWrite only the section about {title.lower()}. '
-                             f'Write three paragraphs of about {per_section // 3} words each with concrete examples. '
-                             'No title, headings or closing notes.'}]
-            reply = generate(messages, per_section * 2 + 180)
+            # The shell assembles headings and the final marker. Give the model
+            # only this section's task so it cannot accidentally write the whole
+            # guide again while trying to repair a missing section.
+            assignment = turns[-1]['content'].split('\nHeadings in order:', 1)[0]
+            assignment = ENDING.sub('', HEADINGS.sub('', assignment))
+            assignment = re.sub(r'\b[\d,]+[- ]word(s)?\b', '', assignment, flags=re.I)
+            messages = [{'role': 'system', 'content': 'Write clear practical prose in plain text.'},
+                        {'role': 'user', 'content': f'Assignment: {assignment}\nWrite only the body of {title}. '
+                         f'Write three paragraphs of about {per_section // 3} words each. '
+                         'Include a concrete example relevant to this section. No title, headings or closing notes.'}]
+            reply = generate(messages, min(1950, per_section * 3 + 140))
             outputs.append(reply)
             lines = without_intro(reply['content'].strip()).splitlines()
             if lines and self.canonical(lines[0]) == title:
@@ -295,6 +288,22 @@ class Guide:
             if (reply.get('stop_type') not in TOKEN_STOPS and not any(self.canonical(line) for line in lines)
                     and revised_words > lengths[title]):
                 bodies[title], lengths[title] = revised, revised_words
+            if lengths[title] < per_section * .72:
+                # Rebuild a short section from independent, bounded paragraphs.
+                paragraphs = []
+                for focus in ('Explain the main point', 'Give a concrete worked example', 'Describe one practical pitfall and how to avoid it'):
+                    part = generate([{'role': 'system', 'content': 'Write one paragraph in plain prose, without a title.'},
+                                     {'role': 'user', 'content': f'{assignment}\nSection: {title}.\n{focus} '
+                                      f'in about {per_section // 3} words. Focus only on {title}.'}],
+                                    per_section + 90)
+                    outputs.append(part)
+                    paragraph = without_intro(part['content'].strip())
+                    if (part.get('stop_type') not in TOKEN_STOPS and paragraph and paragraph not in paragraphs
+                            and not any(self.canonical(line) for line in paragraph.splitlines())):
+                        paragraphs.append(paragraph)
+                revised = '\n\n'.join(paragraphs)
+                if count_words(revised) > lengths[title]:
+                    bodies[title], lengths[title] = revised, count_words(revised)
             if lengths[title] < per_section * .55:
                 return None
         sections = [part for title in self.headings for part in (title, bodies[title])]

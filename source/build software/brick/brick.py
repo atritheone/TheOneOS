@@ -11682,7 +11682,7 @@ class BrickSession:
             return True
         engine = brickengine()
         engine.ctx.stop = self.stopping
-        pilot = engine.ctx.host and os.environ.get('T1OS_VM_TEST') == '1'
+        pilot = engine.ctx.host and goddessavailable()
         if pilot:
             op = frame.get('op')
             if op == 'tool_events' and set(frame) == {'v', 'id', 'op', 'enabled'} and type(frame['enabled']) is bool:
@@ -11695,7 +11695,7 @@ class BrickSession:
                 return True
             text = frame.get('text')
             if ((op == 'submit' and set(frame) == {'v', 'id', 'op', 'text'}
-                    and isinstance(text, str) and goddessinput(text.strip())) or
+                    and isinstance(text, str) and goddessinput(text.strip(), engine.ctx.language)) or
                     (op == 'interrupt' and set(frame) == {'v', 'id', 'op'})):
                 return self.assistant(engine, identity, text)
         running = dispatch_frame(self, engine, frame)
@@ -11734,7 +11734,7 @@ class BrickSession:
         STYLES.clear()
         self.current = identity
         try:
-            submitgoddess(text.strip(), echo_line=text.strip())
+            submitgoddess(text.strip(), echo_line=text.strip(), routed=True)
             if previous is not None and previous is not GODDESSREQUEST and previous['cancel'].is_set():
                 bricksessionevent(previous, status='cancelled')
             if GODDESSAPPROVAL and GODDESSAPPROVAL.get('approved'):
@@ -11768,7 +11768,7 @@ def bricksessioncommand():
         signal.signal(signal_number, lambda *_: stopping.set())
     with contextlib.redirect_stdout(sys.stderr):
         capabilities = ['directive', 'cancel']
-        if os.environ.get('T1OS_VM_TEST') == '1':
+        if goddessavailable():
             capabilities.extend(('goddess', 'interrupt', 'tool_events'))
         session.emit('ready', None, 'ok', capabilities=capabilities, languages=[2])
         try:
@@ -14231,6 +14231,28 @@ def goddesslocation(path):
     return f"{drive.get('number', 1)}{driverelpath(path, drive)}"
 
 
+GODDESSCHANNEL = None
+
+
+def goddessavailable():
+    if os.environ.get('T1OS_VM_TEST') == '1':
+        return True
+    if sys.platform != 'linux' or not BRICKSERVICESREADY:
+        return False
+    from GODDESS import native
+    return native.active() is not None
+
+
+def retiregoddess():
+    global GODDESSCHANNEL
+    channel, GODDESSCHANNEL = GODDESSCHANNEL, None
+    if channel:
+        def release():
+            with channel.lock:
+                channel.close()
+        threading.Thread(target=release, daemon=True).start()
+
+
 def goddesssession():
     try:
         identity = os.stat('/the one/settings/session/identity.json', follow_symlinks=False)
@@ -14241,9 +14263,30 @@ def goddesssession():
     return None
 
 
-def goddessinput(text):
-    fields = text.split(maxsplit=1)
-    return text in ('/approve', '/cancel') or bool(fields and fields[0].casefold() == 'goddess')
+def goddessinput(text, language):
+    """Classify interactive input without executing any part of it."""
+    if not text or '\x00' in text:
+        return False
+    if text.split(maxsplit=1)[0].casefold() == 'goddess' or text.startswith('/'):
+        return True
+    try:
+        steps = language.parse(text)
+    except Fault:
+        # Keep malformed credential-bearing commands out of model context.
+        return not re.match(r'(?i)^(?:set\s+environment|change\s+master\s+password)\b', text)
+
+    # Some single-argument forms accept an entire sentence as an unquoted
+    # filename or help topic. Quoted paths and command chains remain literal.
+    if len(steps) != 1:
+        return False
+    step = steps[0]
+    if step.name == 'write' and step.args.get('editor'):
+        return bool(re.match(r'(?i)^write\s+(?:me\s+|(?:a|an|the|some|my)\s+\S)', text))
+    if step.name == 'create':
+        return bool(re.match(r'(?i)^create\s+(?:a|an|the)\s+(?:new\s+)?(?:tier|file|folder|directory)\b', text))
+    if step.name == 'read':
+        return bool(re.match(r'(?i)^read\s+(?:me\s+|(?:the|this)\s+(?:file|contents)\b)', text))
+    return step.name == 'help' and bool(re.match(r'(?i)^help\s+me\s+', text))
 
 
 def submitbrickline(lines, echo_line, *, before_directive=None):
@@ -14263,9 +14306,9 @@ def submitbrickline(lines, echo_line, *, before_directive=None):
     return 'directive', [gui(brickengine(), raw)]
 
 
-def submitgoddess(line, *, echo_line):
+def submitgoddess(line, *, echo_line, routed=False):
     global GODDESSHISTORY, GODDESSMEMORY, GODDESSSESSION, GODDESSAPPROVAL
-    if os.environ.get('T1OS_VM_TEST') != '1' or not goddessinput(line):
+    if not goddessavailable() or not (routed or goddessinput(line, brickengine().ctx.language)):
         return False
     fields = line.split(maxsplit=1)
     if line in ('/approve', '/cancel'):
@@ -14281,7 +14324,10 @@ def submitgoddess(line, *, echo_line):
     if GODDESSAPPROVAL:
         toolstate(GODDESSAPPROVAL['pending'], 'Superseded')
     GODDESSAPPROVAL = None
-    question = fields[1] if len(fields) > 1 else '/help'
+    # The old prefix is an optional override for asking about literal directives.
+    question = line
+    if fields[0].casefold() == 'goddess':
+        question = fields[1] if len(fields) > 1 else '/help'
     control = question.strip()
     if GODDESSREQUEST is not None and control not in ('', '/exit', '/new', '/help'):
         return True
@@ -14290,7 +14336,7 @@ def submitgoddess(line, *, echo_line):
         guiprint(f'{PROMPT} {goddesspilot.safe_line(echo_line)}', colour=TEXTCOLOUR)
     session = goddesssession()
     if session is None:
-        guiprint('SIGN IN TO THE TEST SESSION SO I CAN HELP YOU.')
+        guiprint('SIGN IN SO I CAN HELP YOU.')
         return True
     if session != GODDESSSESSION:
         GODDESSHISTORY = []
@@ -14298,13 +14344,14 @@ def submitgoddess(line, *, echo_line):
         GODDESSSESSION = session
     if control in ('/exit', '/new'):
         cancelgoddess()
+        retiregoddess()
         forgettools()
         GODDESSHISTORY = []
         GODDESSMEMORY = []
         return True
     if control == '/help':
-        guiprint('ASK WITH goddess <question>. USE goddess /new TO RESET. '
-                 'USE goddess /think OR goddess /read "PATH" QUESTION. '
+        guiprint('ASK ME A QUESTION DIRECTLY. BRICK RUNS DIRECTIVES AS USUAL. '
+                 'USE /new TO RESET, /think FOR MORE TIME OR /read "PATH" QUESTION. '
                  'CLICK [+] OR PRESS F6, THEN ENTER FOR TOOL DETAILS. ESC RETURNS TO THE PROMPT. '
                  'WHEN I PROPOSE A DIRECTIVE, USE /APPROVE TO RUN IT OR /CANCEL TO DECLINE.')
         return True
@@ -14335,6 +14382,10 @@ def submitgoddess(line, *, echo_line):
 
 
 def goddessrun():
+    if os.environ.get('T1OS_VM_TEST') != '1':
+        if not GODDESSCHANNEL or not GODDESSCHANNEL.live():
+            raise ValueError('No live authenticated worker')
+        return GODDESSCHANNEL.run
     marker = goddesspilot.read_message(os.path.join(goddesspilot.SHARE, 'pilot.json'), 1024)
     run = marker.get('run', '')
     if not isinstance(run, str) or not goddesspilot.IDENTIFIER.fullmatch(run):
@@ -14359,9 +14410,21 @@ def startgoddess(question, session, *, snapshot=None, document=None, thinking=Fa
         pending['client_id'] = BRICKSESSION.current
     history, previous_run = GODDESSHISTORY, GODDESSRUN
 
+    global GODDESSCHANNEL
+    channel = None
+    if os.environ.get('T1OS_VM_TEST') != '1':
+        from GODDESS import native
+        if GODDESSCHANNEL is None:
+            GODDESSCHANNEL = native.Channel()
+        channel = GODDESSCHANNEL
+
     def exchange():
+        if channel:
+            channel.lock.acquire()
         try:
-            run = goddessrun()
+            if pending['cancel'].is_set() or session != goddesssession():
+                raise ValueError('Expired request')
+            run = channel.start(pending['cancel']) if channel and not tool_run else goddessrun()
             if tool_run is not None and run != tool_run:
                 raise ValueError('Worker changed after the Brick directive')
             with open(__file__, 'rb') as source:
@@ -14384,13 +14447,25 @@ def startgoddess(question, session, *, snapshot=None, document=None, thinking=Fa
                     pending['result'].append({'status': 'unavailable',
                                               'answer': "I COULDN'T READ THAT FILE AS A SHORT UTF-8 DOCUMENT."})
                     return
-            reply = goddesspilot.request_reply(goddesspilot.SHARE, request, pending['cancel'])
+            if channel:
+                if session != goddesssession() or channel is not GODDESSCHANNEL or not channel.live():
+                    raise ValueError('Expired channel')
+                reply = channel.exchange(request, pending['cancel'])
+                if channel is not GODDESSCHANNEL or not channel.live():
+                    raise ValueError('Worker changed')
+            else:
+                reply = goddesspilot.request_reply(goddesspilot.SHARE, request, pending['cancel'])
             pending['result'].append(reply or {'status': 'timeout',
                                                 'answer': "I COULDN'T GET AN ANSWER IN TIME. YOU CAN ASK ME AGAIN."})
-        except (OSError, ValueError) as error:
+        except (OSError, ValueError, TypeError, KeyError, subprocess.SubprocessError) as error:
+            if channel:
+                channel.close()
             print(formatlog('brick', f'GODDESS transport {type(error).__name__}'), file=sys.stderr, flush=True)
             pending['result'].append({'status': 'unavailable',
                                       'answer': "I CAN'T REACH MY DESKTOP WORKER RIGHT NOW."})
+        finally:
+            if channel:
+                channel.lock.release()
 
     GODDESSREQUEST = pending
     setgoddessindicator(goddesspilot.thinking_text(0))
@@ -14432,6 +14507,8 @@ def goddessreceipt(request, **fields):
         return
     if tool := request.get('activity'):
         fields.update(turn_id=tool.turn, call_id=tool.id, call_state=tool.state, call_seq=tool.seq)
+    if os.environ.get('T1OS_VM_TEST') != '1':
+        return
     path = os.path.join(goddesspilot.SHARE, f'receipt-{identity}.json')
     try:
         goddesspilot.publish(path, dict(fields, version=goddesspilot.VERSION, request_id=identity),
@@ -14623,7 +14700,9 @@ def pollgoddess():
         polltool()
         return
     pending = GODDESSREQUEST
-    if GODDESSSESSION is not None and GODDESSSESSION != goddesssession():
+    if GODDESSSESSION is not None and (GODDESSSESSION != goddesssession() or
+            GODDESSCHANNEL and GODDESSCHANNEL.run and not GODDESSCHANNEL.live()):
+        retiregoddess()
         forgettools()
         cancelgoddess()
         if pending is not None:
@@ -22993,6 +23072,7 @@ def main(startupfile=None, initialdirective=None):
             goddess_thread = GODDESSREQUEST['thread']
             cancelgoddess()
             goddess_thread.join(timeout=0.25)
+        retiregoddess()
 
         if GODDESSTASK:
             cancelgoddess()

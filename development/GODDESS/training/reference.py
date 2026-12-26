@@ -128,7 +128,7 @@ def excerpt_rows(path, body):
             yield (path, offset + 1, offset + len(selected), "", text)
 
 
-def build(database, revision, brick_overlay=None, *, overlays=None):
+def build(database, revision, brick_overlay=None, *, overlays=None, packaged=False):
     database.parent.mkdir(parents=True, exist_ok=True)
     temporary = database.with_suffix(".building.sqlite")
     if temporary.exists():
@@ -148,7 +148,10 @@ def build(database, revision, brick_overlay=None, *, overlays=None):
             "CREATE VIRTUAL TABLE excerpts USING fts5("
             "path, first_line UNINDEXED, last_line UNINDEXED, name, body)"
         )
-        for path, body in release_sources(revision, overlays):
+        # Runtime packages carry an explicit public reference set. Never pull
+        # additional tracked source into a redistributable index.
+        sources = ((path, data.decode('utf-8-sig')) for path, data in overlays.items()) if packaged else release_sources(revision, overlays)
+        for path, body in sources:
             file_count += 1
             rows = list(excerpt_rows(path, brick if path == DIRECTIVES else body))
             conn.executemany("INSERT INTO excerpts VALUES (?, ?, ?, ?, ?)", rows)

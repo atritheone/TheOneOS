@@ -30,6 +30,13 @@ def fact(root, answer, *anchors):
 
 
 def brick_fact(root, text):
+    if (re.search(r'\b(?:ct|change tier)\s+back\b', text)
+            and re.search(r'\b(?:what|how|why|where)\b', text)
+            and not re.search(r'\b(?:here|current tier|right now)\b', text)):
+        return fact(root, '`ct back` LOOKS FOR A LITERAL CHILD TIER NAMED `back`. IF IT IS MISSING, '
+                    'BRICK REPORTS `not_found` AND LEAVES THE CURRENT TIER UNCHANGED. '
+                    'USE `return to previous tier` FOR HISTORY.',
+                    (BRICK, 'literal child lookup'), (BRICK, 'return to previous tier'))
     if ('matches neither' in text or re.search(r'\b(?:unknown|unrecognized|unrecognised)\s+(?:input|command|directive)\b',text)) and 'directive' in text:
         return fact(root, 'BRICK HANDLES UNKNOWN DIRECTIVES ITSELF. PREFIX A QUESTION WITH `goddess` TO ASK ME.',
                     (BRICK, 'def goddessinput('))

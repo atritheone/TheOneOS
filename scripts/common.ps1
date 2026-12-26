@@ -15,12 +15,21 @@ function Get-T1OSCurrentVersion {
             Move-Item -LiteralPath $legacyVersionFile -Destination $versionFile
         }
 
+        # Match the release shipped with Brick's Windows host. An old local
+        # marker must not silently downgrade a new checkout or a VM template.
+        $release = Join-Path $ProjectRoot 'software\lintel\native.json'
+        $defaultVersion = [string](Get-Content -LiteralPath $release -Raw | ConvertFrom-Json).version
+        if ($defaultVersion -notmatch '^([0-9]+\.[0-9]+)(?:\.[0-9]+)*[a-z]*$') {
+            throw "Invalid release version in $release"
+        }
+        $minimumSeries = [version]$Matches[1]
+        $Version = $defaultVersion
         if (Test-Path -LiteralPath $versionFile -PathType Leaf) {
-            $Version = Get-Content -LiteralPath $versionFile -Raw
-        } else {
-            # Use the checked-in OS release when there is no local override.
-            $release = Join-Path $ProjectRoot 'software\lintel\runtime.json'
-            $Version = (Get-Content -LiteralPath $release -Raw | ConvertFrom-Json).one_os
+            $localVersion = [System.IO.File]::ReadAllText($versionFile).Trim()
+            if ($localVersion -and ($localVersion -notmatch '^([0-9]+\.[0-9]+)(?:\.|[a-z]|$)' -or
+                [version]$Matches[1] -ge $minimumSeries)) {
+                $Version = $localVersion
+            }
         }
     }
 

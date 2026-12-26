@@ -207,8 +207,18 @@ class GgufBackend:
         if draft:
             command += ['--spec-type', 'draft-mtp', '--spec-draft-model', draft, '--spec-draft-n-max', str(draft_tokens)]
         try:
-            self.process = subprocess.Popen(command, stdout=self.log, stderr=subprocess.STDOUT,
-                                            creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0))
+            if os.name == 'posix' and hasattr(os, 'memfd_create'):
+                # Keep the bearer secret out of the Linux process listing.
+                with os.fdopen(os.memfd_create('inference'), 'wb') as key_file:
+                    key_file.write((self.key + '\n').encode('ascii'))
+                    key_file.seek(0)
+                    pos = command.index('--api-key')
+                    command[pos:pos+2] = ['--api-key-file', f'/proc/self/fd/{key_file.fileno()}']
+                    self.process = subprocess.Popen(command, stdout=self.log, stderr=subprocess.STDOUT,
+                                                    pass_fds=(key_file.fileno(),))
+            else:
+                self.process = subprocess.Popen(command, stdout=self.log, stderr=subprocess.STDOUT,
+                                                creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0))
             while time.monotonic() - self.start < 50:
                 if self.process.poll() is not None:
                     raise RuntimeError(f'llama-server exited with {self.process.returncode}')

@@ -7,13 +7,18 @@ param(
     [string]$FromVersion = '0.32',
 
     [ValidatePattern('^[0-9]+(?:\.[0-9]+)*(?:[a-z]+)?$')]
-    [string]$ToVersion = '0.32a',
+    [string]$ToVersion,
 
     [string]$OutputPath
 )
 
 $ErrorActionPreference = 'Stop'
 $projectRoot = (Resolve-Path -LiteralPath (Join-Path $PSScriptRoot '..')).Path
+. (Join-Path $PSScriptRoot 'common.ps1')
+$ToVersion = Get-T1OSCurrentVersion -ProjectRoot $projectRoot -Version $ToVersion
+if ($ToVersion -notmatch '^[0-9]+(?:\.[0-9]+)*(?:[a-z]+)?$') {
+    throw "Invalid update target version '$ToVersion'."
+}
 $hardwareRoot = Join-Path $projectRoot 'environment\hardware'
 $storageImage = Join-Path $projectRoot 'environment\software\storage.img'
 $payloadBuilder = Join-Path $projectRoot 'scripts\build\build hardware usb update payload.py'
