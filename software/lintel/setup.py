@@ -343,6 +343,8 @@ def setup_options(parser):
                         help="leave Codex alone, connect the tool only, or also install the Lintel skill")
     parser.add_argument("--access", choices=("host", "project"),
                         help="use Codex permissions or limit the tool to project operations")
+    parser.add_argument("--prefer-lintel", action=argparse.BooleanOptionalAction, default=None,
+                        help="add or remove the Lintel shell preference in AGENTS.md with --codex both")
     parser.add_argument("--log", type=Path, help=argparse.SUPPRESS)
 
 
@@ -384,6 +386,8 @@ def previous_choices(args):
     if args.codex is None:
         managed_skill = (args.config / "skills/lintel/.lintel.sha256").is_file()
         args.codex = ("both" if managed_skill else "tool") if args.registered else "skip"
+    if args.prefer_lintel is not None and args.codex != "both":
+        raise ValueError("Choose --codex both to manage the Lintel skill and shell preference.")
     if args.access and args.codex == "skip":
         raise ValueError("Choose --codex tool or --codex both when specifying Codex access.")
 
@@ -470,6 +474,23 @@ def questions(args, source):
         args.access = ask("What should Codex be able to do?", choices, args.access or (None if args.registered else "host"))
 
 
+    if args.codex == "both":
+        choices = [
+            (None, "Leave AGENTS.md unchanged",
+             "Keep your existing instructions. You can still ask Codex to use Lintel."),
+            (True, "Prefer Lintel for shell operations",
+             "Ask Codex to use the Lintel skill and Brick MCP across projects. Use Git directly. "
+             "Use PowerShell only when Lintel cannot do the work and report why. "
+             "Setup adds one section to your global AGENTS.md and keeps your other instructions."),
+        ]
+        if args.updating or (args.config / "AGENTS.md").exists() or args.prefer_lintel is False:
+            choices.append((False, "Remove the Lintel preference",
+                            "Remove only the unchanged section added by Lintel. Keep the tool and skill."))
+        args.prefer_lintel = ask("How should Codex run shell operations?", choices, args.prefer_lintel)
+    else:
+        args.prefer_lintel = None
+
+
 def review(args, source):
     def line(title, value):
         print(f"  {title:<20}{value}")
@@ -484,6 +505,13 @@ def review(args, source):
         access = {"host": "Codex controls approval", "project": "Project access, programs and tests off"}
         line("Access", access.get(args.access, args.prior_access if args.registered else access["host"]))
         line("Codex directives", "Shortest aliases" if codex_aliases(args) else "Full directives")
+        if args.codex == "both":
+            line("Codex shell", {None: "Leave AGENTS.md unchanged", True: "Prefer Lintel",
+                                 False: "Remove the Lintel preference"}[args.prefer_lintel])
+            if args.prefer_lintel is not None:
+                line("Instructions", args.config / "AGENTS.md")
+                if args.prefer_lintel and (args.config / "AGENTS.override.md").is_file():
+                    print("  A non-empty AGENTS.override.md takes priority over AGENTS.md.")
     if source:
         line("Packages", "Offline cache only" if args.offline else "Cache first, PyPI if needed")
     if getattr(args, "import_data", None):
@@ -531,6 +559,7 @@ def guide(args, version, source):
                 raise Cancelled
             print("  Enter Y, E, V or Q.")
 
+
 def codex_plan(stage, args):
     """Check the bundled connector and prepare all owned changes before replacing Lintel."""
     if args.codex == "skip":
@@ -551,6 +580,7 @@ def codex_plan(stage, args):
     changes = [(config, old, new)] if old != new else []
     if args.codex == "both":
         changes.extend(api.skill_changes(args.config, False, False))
+        changes.extend(api.shell_changes(args.config, args.prefer_lintel))
     with contextlib.redirect_stdout(args.details):
         api.probe(stage / "bin/lintel.exe", "--host-managed" in flags, "--aliases" in flags)
 
@@ -604,6 +634,8 @@ def run_setup(args, version, prepare=None):
                     print("You can also choose The One OS in Windows Terminal.")
                 if args.codex != "skip":
                     print("Reconnect the Lintel MCP in Codex to load the selected settings.")
+                if args.prefer_lintel is not None:
+                    print("Start a new Codex session to load your instructions.")
                 print("Try " + ("ot" if args.aliases else "open tier") + " to list the current folder.")
             print("Checks passed.", file=log)
             return 0

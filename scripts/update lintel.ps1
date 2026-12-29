@@ -6,6 +6,8 @@ Install or update Lintel for this Windows account from a local checkout.
 Run from any directory. Setup locates 64-bit CPython 3.13 or 3.14 and uses
 the checked-out files, including local edits. No Git, pip or Lintel command
 is required. Choose the Terminal profile, Brick directives and Codex options.
+When adding the Brick tool and skill, you can ask Codex to prefer Lintel
+for shell operations. Setup leaves AGENTS.md unchanged by default.
 .PARAMETER CheckOnly
 Build and test in a disposable folder without installing or registering.
 .PARAMETER Offline

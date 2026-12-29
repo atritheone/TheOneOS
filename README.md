@@ -109,7 +109,9 @@ search TODO in . giving locations
 
 ### Use Brick directly in Codex
 
-Choose the Brick tool and optional [Lintel skill](software/lintel/skills/lintel/SKILL.md) during setup or connect them later.
+Choose **Connect Brick and add its guide** during setup to install the tool and [Lintel skill](software/lintel/skills/lintel/SKILL.md). You can then choose **Prefer Lintel for shell operations**. This adds a section to your global `AGENTS.md` asking Codex to use Lintel first, run Git directly and explain any necessary PowerShell fallback. The default leaves your instructions unchanged.
+
+To connect the tool and skill later, run the following command.
 
 ```powershell
 lintel --codex
@@ -155,11 +157,12 @@ Run `lintel --codex` to refresh the integration separately, then reconnect. It m
 
 - `lintel --codex --check` checks the server, registration and installed skill without changing settings.
 - `lintel --codex --aliases` prefers the shortest Brick alias in Codex. Use `--no-aliases` to restore full directives. For one terminal session, use `lintel --aliases` or `lintel --no-aliases`. Both spellings still work.
-- `lintel --codex --mcp-only` registers Brick without touching skills.
+- `lintel --codex --prefer-lintel` adds the shell preference. Use `--no-prefer-lintel` to remove only the unchanged Lintel section. Start a new Codex session to load the instructions.
+- `lintel --codex --mcp-only` registers Brick without touching skills or instructions.
 - `lintel --codex --host-managed` migrates an older restricted registration to Codex-controlled approval. Ordinary upgrades preserve the existing mode.
 - For a project-bound registration use `lintel --codex --exec=off`. Use `--allow-tests` or `--deny-tests` to choose isolated test access in restricted mode.
-- `lintel --codex --remove-skill` removes only the managed skill.
-- `lintel --codex --remove` removes both. Disconnect before uninstalling Lintel.
+- `lintel --codex --remove-skill` removes the managed skill and its unchanged shell preference.
+- `lintel --codex --remove` also disconnects the tool. Run this before uninstalling Lintel.
 - `codex mcp get lintel` checks discovery. If the skill doesn't appear, restart Codex.
 
 Direct clients use `lintel --local --mcp --auto` over stdio. Add `--aliases` for short directives or `--allow-writes` for edits and send former `change` calls to `brick`. Brick file access stays within the project. Drive roots and home directories are excluded. MCP runs with your Windows permissions, independently of the shell sandbox. Clients must enforce approvals.

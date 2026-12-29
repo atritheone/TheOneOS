@@ -1,4 +1,4 @@
-"""Register Brick and the optional per-user Lintel skill for Codex."""
+"""Register Brick, its optional skill and the shell preference for Codex."""
 
 import argparse
 import ctypes
@@ -266,8 +266,58 @@ def skill_changes(codex, removing, check):
     return []
 
 
+SHELL_RULE = (
+    "Always use the Lintel skill and Brick MCP tool for shell operations. "
+    "Use Git directly for version control. Only fall back to PowerShell when Lintel cannot "
+    "perform the requested operation, and report the limitation."
+)
+SHELL_BEGIN = "<!-- BEGIN Lintel shell preference -->"
+SHELL_END = "<!-- END Lintel shell preference -->"
+
+
+def shell_changes(codex, prefer):
+    """Append one owned section. Never rewrite or adopt user instructions."""
+    if prefer is None:
+        return []
+    path = codex / "AGENTS.md"
+    old = contents(path)
+    data = old or b""
+    try:
+        text = data.decode("utf-8-sig")
+    except UnicodeDecodeError:
+        if prefer:
+            raise RuntimeError(f"Existing instructions preserved. Save {path} as UTF-8 to add the preference.")
+        return []
+    if "\0" in text:
+        if prefer:
+            raise RuntimeError(f"Unexpected encoding in {path}. Existing instructions preserved.")
+        return []
+    newline = "\r\n" if "\r\n" in text else "\n"
+    section = newline.join((SHELL_BEGIN, "# Shell operations", "", SHELL_RULE, SHELL_END, "")).encode()
+    if SHELL_BEGIN in text or SHELL_END in text:
+        # A leading line break belongs to us only when we appended to an existing file.
+        offset = data.find(section)
+        if (text.count(SHELL_BEGIN) != 1 or text.count(SHELL_END) != 1 or offset < 0
+                or (offset and not data[:offset].endswith(newline.encode()))):
+            if prefer:
+                raise RuntimeError(f"Edited or incomplete Lintel section preserved. Review {path}.")
+            print(f"Preserved an edited Lintel section in {path}.")
+            return []
+        if prefer:
+            return []
+        start = offset - len(newline) if offset else 0
+        suffix = data[offset + len(section):]
+        if suffix and start and not data[:start].endswith(b"\n"):
+            start = offset  # Keep later instructions on a separate line.
+        remaining = data[:start] + suffix
+        return [(path, old, remaining if remaining or offset else None)]
+    if not prefer or SHELL_RULE in text:
+        return []
+    return [(path, old, data + (newline.encode() if old is not None else b"") + section)]
+
+
 def apply_changes(changes):
-    """Apply owned settings and skill files together, with optimistic concurrency checks."""
+    """Apply managed changes together, with optimistic concurrency checks."""
     applied = []
     try:
         for path, old, new in changes:
@@ -293,7 +343,7 @@ def configure(exe, args):
         if not args.remove:
             active = tomllib.loads(new.decode("utf-8-sig"))["mcp_servers"]["lintel"]["args"]
             probe(exe, "--host-managed" in active, "--aliases" in active)
-            print("Directive names -", "shortest aliases" if "--aliases" in active else "full")
+            print("Codex directives -", "shortest aliases" if "--aliases" in active else "full directives")
             mode = ("native" if "--host-managed" in active else
                     next((flag.split("=")[1] for flag in active if flag.startswith("--exec=")), "off"))
             if "--host-managed" in active:
@@ -306,6 +356,7 @@ def configure(exe, args):
     removing = args.remove or args.remove_skill
     skills = [] if args.mcp_only else skill_changes(codex, removing, args.check)
     changes.extend(skills)
+    changes.extend(shell_changes(codex, False if removing else args.prefer_lintel))
     if args.check:
         if changes:
             raise RuntimeError("Codex integration missing or outdated. Run lintel --codex.")
@@ -339,7 +390,9 @@ def main(argv=None, default_exe=None):
     mode.add_argument("--deny-tests", action="store_false", dest="allow_tests", default=None,
                       help="disable project test execution via Brick")
     parser.add_argument("--aliases", action=argparse.BooleanOptionalAction, default=None,
-                        help="prefer the shortest Brick aliases in Codex, or restore full names")
+                        help="prefer the shortest Brick aliases in Codex, or restore full directives")
+    parser.add_argument("--prefer-lintel", action=argparse.BooleanOptionalAction, default=None,
+                        help="add or remove the Lintel shell preference in the global AGENTS.md")
     parser.add_argument("--background-seconds", type=int, help="MCP background launch maximum (600 to 86400)")
     parser.add_argument("--max-jobs", type=int, help="Maximum concurrent MCP jobs (1 to 64)")
     parser.add_argument("--exec", dest="execution", choices=("off", "granted", "native"),
@@ -348,6 +401,8 @@ def main(argv=None, default_exe=None):
         "--exe", type=Path, default=default_exe or Path(os.environ["LOCALAPPDATA"]) / "Programs/Lintel" / "bin/lintel.exe"
     )
     args = parser.parse_args(argv)
+    if args.prefer_lintel is not None and (args.mcp_only or args.remove or args.remove_skill):
+        parser.error("Manage the shell preference with the Brick tool and Lintel skill together.")
     if args.host_managed and args.execution:
         parser.error("Use --host-managed without an execution override.")
     if args.background_seconds is not None and not 600 <= args.background_seconds <= 86400:
