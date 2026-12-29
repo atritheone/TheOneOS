@@ -7,7 +7,7 @@ from itertools import groupby
 
 import windows_brick as brick
 
-LOCATION = {"tier", "change tier", "return to previous tier"}
+LOCATION = {"tier", "change tier", "return to previous tier", "push tier", "pop tier"}
 LISTINGS = {"list files", "list tiers", "open tier", "open tiers", "expose tier", "expose tiers",
             "search names", "search files", "search tiers"}
 PROJECTS = {"show outline of", "show dependencies of", "find definition", "find references to"}
@@ -22,6 +22,111 @@ STEP = {
     "id", "step", "directive", "status", "code", "span", "link", "schema", "rows",
     "input_rows", "elapsed_ms", "first_item_ms", "streamed",
 }
+
+
+class DirectiveAliases:
+    """Shorten only generated directive names. The parser, policy and saved receipts stay canonical."""
+    def __init__(self, language):
+        self.language = language
+        # Keep catalogue order for equally short synonyms.
+        self.preferred = {s.name: min(s.aliases, key=len) for s in language.specs.values() if s.aliases}
+
+    def name(self, name):
+        spec = self.language.by_name.get(name.casefold())
+        return self.preferred.get(spec.name, spec.name) if spec else name
+
+    def alternatives(self, spec):
+        first = self.name(spec.name)
+        return [s for s in (spec.name, *spec.aliases) if s != first]
+
+    def sentence(self, text):
+        """Change directive heads only, and check for ambiguity before suggesting a replay."""
+        try:
+            steps = self.language.parse(text, fragment=True)
+            proposed = text
+            limit = len(text)
+            for step in reversed(steps):
+                start = step.span[0]
+                end = start + len(step.spelling)
+                if (not step.spelling or end > limit or text[start:end] != step.spelling
+                        or self.language.by_name.get(" ".join(step.spelling.casefold().split())) is not step.spec):
+                    continue
+                proposed = proposed[:start] + self.name(step.name) + proposed[end:]
+                limit = start
+            if proposed != text:
+                check = self.language.parse(proposed, fragment=True)
+                if [s.typed() for s in steps] == [s.typed() for s in check]:
+                    return proposed
+        except brick.Fault:
+            pass
+        return text
+
+    def completion(self, text):
+        # Suggestions may be incomplete. Never rewrite the suffix, including literal paths.
+        for prefix in ("help ", "show requirements for "):
+            if text.startswith(prefix):
+                return prefix + self.name(text[len(prefix):])
+        if text.startswith("from "):
+            words = text.split(" ", 2)
+            if len(words) == 3:
+                return " ".join([*words[:2], self.name(words[2])])
+        return self.name(text)
+
+    def schema(self, row):
+        spec = self.language.by_id.get(row.get("id"))
+        if not spec:
+            if row.get("name") in ("agents", "record queries") and "examples" in row:
+                return dict(row, examples=[self.sentence(s) for s in row["examples"]])
+            return row
+        if row.get("name") != spec.name:
+            return row
+        short = self.name(spec.name)
+        item = dict(row, name=short)
+        if "aliases" in row:
+            item["aliases"] = self.alternatives(spec)
+        if "usages" in row:
+            item["usages"] = [short + s[len(spec.name):] if s == spec.name or s.startswith(spec.name + " ")
+                              else s for s in row["usages"]]
+        if "examples" in row:
+            item["examples"] = [self.sentence(s) for s in row["examples"]]
+        return item
+
+    def present(self, reply):
+        """Only language provider rows are schemas. Ordinary rows may have identical keys."""
+        if reply.get("code") == "completions":
+            return dict(reply, items=list(dict.fromkeys(map(self.completion, reply["items"]))))
+        steps = reply.get("steps", ())
+        if not steps:
+            return reply
+        items = reply["items"]
+        groups = reply.get("groups", (dict(last_step=len(steps), rows=len(items), offset=0),))
+        offset = reply.get("offset", 0) if "groups" in reply else 0
+        changed = None
+        for group in groups:
+            step = steps[group["last_step"] - 1]
+            spec = self.language.by_id.get(step.get("id"))
+            if (not spec or spec.name not in ("help", "show requirements for", "list directives", "check directive", "explain")
+                    or step["code"] not in ("help", "catalogue", "valid")):
+                continue
+            a = group["offset"] - offset
+            for index in range(max(0, a), min(len(items), a + group["rows"])):
+                if changed is None:
+                    changed = list(items)
+                changed[index] = self.schema(items[index])
+        return dict(reply, items=changed) if changed is not None else reply
+
+    def labels(self, reply):
+        # Never walk into application data, log rows or nested historical receipts.
+        if not isinstance(reply, dict):
+            return reply
+        if isinstance(reply.get("directive"), str):
+            reply = dict(reply, directive=self.name(reply["directive"]))
+        for key in ("steps", "skipped_steps", "issues"):
+            if key in reply:
+                reply = {**reply, key: [self.labels(row) for row in reply[key]]}
+        if reply.get("suggestions") and all(isinstance(s, str) for s in reply["suggestions"]):
+            reply = dict(reply, suggestions=[self.name(s) for s in reply["suggestions"]])
+        return reply
 
 
 def page_rows(steps, ctx):
@@ -130,7 +235,31 @@ def native_output(result, auto):
         return None
     if result["schema"] == "operation.v1" and result["steps"][0]["directive"] == "session operations":
         return None
+    steps = [s for s in result["steps"] if s["code"] not in ("fallback_unused", "dependency_failed")]
+    if not steps or any(s["status"] != "ok" and not s.get("handled") for s in steps[:-1]):
+        return None
+    if steps[-1].get("operation", row["id"]) != row["id"]:
+        return None
     view = dict(id=row["id"], state=row["state"])
+    # A pipe consumes earlier stdout. Independent commands and fallbacks
+    # must still show where the earlier result went, including a handled failure.
+    prior = [dict(id=s["operation"], exit=s.get("exit"), code=s["code"])
+             for s, following in zip(steps, steps[1:])
+             if following["directive"] == "launch windows" and s.get("operation", "").startswith("WIN")]
+    if prior:
+        view["previous"] = prior
+    for key in ("pid", "terminal", "unsent_bytes"):
+        if key in row:
+            view[key] = row[key]
+    if row.get("input") and result["schema"] == "operation.v1":
+        view["input"] = row["input"]
+    for key in ("save_error", "saved"):
+        if key in steps[-1]:
+            view[key] = steps[-1][key]
+    earlier = [dict(id=s["operation"], bytes=s["stderr_bytes"]) for s in steps[:-1]
+               if s.get("stderr_bytes") and s.get("operation", "").startswith("WIN")]
+    if earlier:
+        view["earlier_stderr"] = earlier
     if row["exit"] is not None:
         view["exit"] = row["exit"]
     if row["truncated"]:
@@ -248,14 +377,14 @@ def project(result, undo=None):
         # Only collapse a terminal failure following uneventful read steps.
         if (result["items"] or result["next"] or result["status"] not in ("failed", "denied")
                 or last["status"] != result["status"] or last["code"] != result["code"]
-                or last.keys() - STEP - {"message", "path", "field", "available", "column", "hint"}
+                or last.keys() - STEP - {"message", "path", "field", "available", "line", "column", "hint"}
                 or any(s["status"] != "ok" or s["directive"] in LOCATION
                        or details(s).keys() - {"exhausted"} for s in steps[:-1])):
             return result
         error = {"status": result["status"], "error": result["code"], "id": result["id"]}
         if len(steps) > 1:
             error["step"] = last["step"]
-        for key in ("message", "path", "field", "available", "column", "hint"):
+        for key in ("message", "path", "field", "available", "line", "column", "hint"):
             if key in last and (key != "message" or last[key] != result["code"].replace("_", " ")):
                 error[key] = last[key]
         return error
@@ -266,7 +395,10 @@ def project(result, undo=None):
     if last["code"] == "unchanged":
         out = {"id": result["id"], "code": "unchanged", **details(last), "items": result["items"]}
     elif last.get("change"):
-        if len(steps) != 1 or last["code"] != "committed":
+        if last["code"] != "committed" or len(steps) != 1 and (
+                last["directive"] not in ("save as", "append to")
+                or any(details(s) or s["directive"] in LOCATION or s.get("operation") or s.get("job")
+                       for s in steps[:-1])):
             return result
         out = {"id": result["id"], **details(last)}
         if undo:
@@ -294,7 +426,7 @@ def dependencies(steps):
 def search_warning(step, cwd):
     if (step["directive"] != "search" or step["status"] != "partial" or step["code"] != "searched"
             or step.keys() - STEP - {"scanned", "lines", "matches", "skipped", "exhausted", "limited",
-                                    "usable_matches", "totals_complete", "usable_counts", "omitted_counts", "hint"}
+                                    "usable_matches", "totals_complete", "usable_counts", "omitted_counts", "hint", "verified_subset"}
             or not step.get("skipped")):
         return None
     skipped = step["skipped"]
@@ -321,7 +453,8 @@ def partial(result):
         return None
     step = result["steps"][0]
     tail = result["steps"][1:]
-    if tail and (result["items"] or any(s["code"] != "dependency_failed" or s.keys() - STEP for s in tail)):
+    reduced = step.get("verified_subset") and tail and all(s["status"] == "ok" for s in tail)
+    if tail and not reduced and (result["items"] or any(s["code"] != "dependency_failed" or s.keys() - STEP for s in tail)):
         return None
     if (step["status"], step["code"]) != (result["status"], result["code"]):
         return None
@@ -346,8 +479,8 @@ def partial(result):
     elif rows and all(set(r) == {"path", "line", "text"} for r in rows):
         payload = by_path(rows, result["cwd"], ["line", "text"], "files")
     else:
-        payload = data(result, step)
-    if tail:
+        payload = data(result, tail[-1] if reduced else step)
+    if tail and not reduced:
         warning["skipped_steps"] = dependencies(tail)
     out = dict(status=result["status"], code=result["code"], id=result["id"],
                pages_complete=result["complete"], **warning, data=payload)
@@ -390,8 +523,9 @@ def collection(result, parts=None):
         else:
             # Report every affected group on every page, even before its rows arrive.
             tail = steps[1:]
+            reduced = steps and steps[0].get("verified_subset") and tail and all(s["status"] == "ok" for s in tail)
             if (not steps or (steps[0]["status"], steps[0]["code"]) != (group["status"], group["code"])
-                    or tail and (group["rows"] or any(s["code"] != "dependency_failed" or s.keys() - STEP for s in tail))):
+                    or tail and not reduced and (group["rows"] or any(s["code"] != "dependency_failed" or s.keys() - STEP for s in tail))):
                 return None
             failed = steps[0]
             warning = search_warning(failed, result["cwd"])
@@ -399,6 +533,8 @@ def collection(result, parts=None):
                 # Coverage and verified counts already appear in issues.
                 # Project only the rows here, without repeating absolute paths.
                 steps = [dict({k: v for k, v in failed.items() if k in STEP}, status="ok")]
+                if reduced:
+                    steps.extend(tail)
             elif (group["status"] in ("failed", "denied") and not group["rows"]
                   and group["code"] in ("not_found", "not_a_tier", "not_a_file", "definition_not_found", "permission_denied",
                                         "python_source_required", "stale_revision")
@@ -408,7 +544,7 @@ def collection(result, parts=None):
                     warning["path"] = relative(warning["path"], result["cwd"])
             else:
                 return None
-            if tail:
+            if tail and not reduced:
                 warning["skipped_steps"] = dependencies(tail)
             issues.append(dict(group=number, step=failed["step"], directive=failed["directive"],
                                status=failed["status"], code=failed["code"], **warning))
@@ -518,7 +654,7 @@ def fields(values):
 
 def capabilities(row):
     if set(row) != {"total", "engine", "allowed", "conditional", "denied", "writes", "tests",
-                    "execution", "background", "max_jobs", "workspace", "runner",
+                    "execution", "background", "max_jobs", "workspace", "runner", "aliases",
                     "foreground_seconds", "background_seconds", "query"}:
         return None
     return (
@@ -526,7 +662,7 @@ def capabilities(row):
         "MCP - {allowed} allowed, {conditional} conditional, {denied} denied\n"
         "Workspace - {workspace}\nWrites {writes}, tests {tests} - {runner}\n"
         "Seconds - foreground {foreground_seconds}, background {background_seconds}\n"
-        "Execution {execution}, background {background}, max jobs {max_jobs}\n"
+        "Execution {execution}, background {background}, max jobs {max_jobs}, aliases {aliases}\n"
         "{query}"
     ).format_map({k: ("on" if v else "off") if type(v) is bool else v for k, v in row.items()})
 
@@ -685,6 +821,33 @@ def test_summary(view):
         return text.encode()
 
 
+# Remove terminal display controls only in the human view. Full receipts and
+# byte reads still carry the exact ConPTY stream, including titles and colours.
+VT = re.compile(r"\x1b(?:\[[0-?]*[ -/]*[@-~]|\][^\x07\x1b]*(?:\x07|\x1b\\)|[=>78])")
+
+
+# ConPTY repaints the visible rows after a resize. Recognise only the
+# cursor-hide, home, cleared rows, cursor-position sequence. Leave ordinary
+# repeated log lines and blank lines alone.
+REPAINT = re.compile(r"\x1b\[\??25l\x1b\[H((?:[^\x1b]*\x1b\[K\r?\n){2,})\x1b\[K\x1b\[\d+;\d+H")
+
+
+def terminal_text(raw):
+    parts = []
+    end = 0
+    for paint in REPAINT.finditer(raw):
+        before = VT.sub("", raw[end:paint.start()])
+        parts.append(before)
+        redraw = VT.sub("", paint[1]).rstrip("\r\n")
+        prior = before.rstrip("\r\n")
+        if redraw and prior != redraw and not prior.endswith("\n" + redraw):
+            parts.append(redraw + "\n")
+        end = paint.end()
+    parts.append(VT.sub("", raw[end:]))
+    text = "".join(parts)
+    return UNSAFE.sub(lambda m: m[0] if m[0] in "\r\n\t" else ascii(m[0])[1:-1], text)
+
+
 def execution(view, result):
     if isinstance(view, str):
         # Check only the original stdout. The adapter may have added a real @page header.
@@ -697,13 +860,34 @@ def execution(view, result):
         return view.encode()
     if view.keys() - {"id", "state", "exit", "next", "error", "elapsed_ms", "sizes", "stdout", "stderr",
                       "stdout_binary_bytes", "stderr_binary_bytes", "stdout_encoding", "stderr_encoding",
-                      "hint", "truncated"}:
+                      "hint", "truncated", "pid", "input", "unsent_bytes", "terminal", "saved",
+                      "save_error", "earlier_stderr", "previous"}:
         return None
     lines = [f"{view['id']} - {view['state']}"]
-    if "exit" in view:
+    if view.get("exit") is not None:
         lines[0] += f" - exit {view['exit']}"
     if view.get("error") and view["error"] != view["state"]:
         lines[0] += " - " + view["error"]
+    if "pid" in view:
+        lines[0] += f" - PID {view['pid']}"
+    if view.get("terminal"):
+        lines.append("Terminal - merged output")
+    if view.get("input"):
+        lines.append("Input - " + view["input"])
+    if "unsent_bytes" in view:
+        lines.append(f"Unsent - {view['unsent_bytes']} bytes")
+    if "saved" in view:
+        saved = view["saved"]
+        lines.append(f"Saved - {saved['changed']} files")
+        if saved.get("reversible"):
+            lines.append("Undo - " + saved["change"])
+    if "save_error" in view:
+        lines.append("Save failed - " + view["save_error"])
+    for entry in view.get("previous", []):
+        status = entry["code"] if entry["exit"] is None else f"exit {entry['exit']}"
+        lines.append(f"Previous - {status} - read log {entry['id']}")
+    for entry in view.get("earlier_stderr", []):
+        lines.append(f"Earlier stderr - {entry['bytes']} bytes - read log {entry['id']}")
     if "elapsed_ms" in view:
         lines.append(f"Elapsed - {view['elapsed_ms']} ms")
     if view.get("truncated"):
@@ -712,7 +896,7 @@ def execution(view, result):
         lines.append("Bytes - " + arguments(view["sizes"]))
     for key in ("stdout", "stderr"):
         if key in view:
-            raw = view[key]
+            raw = terminal_text(view[key]) if view.get("terminal") else view[key]
             if UNSAFE.search(raw.translate({9: None, 10: None, 13: None})):
                 return None
             encoding = view.get(key + "_encoding")
@@ -802,7 +986,7 @@ def format_issue(info):
         if not safe(info["message"]):
             return None
         lines.append(info["message"])
-    for key in ("column", "field", "symbol"):
+    for key in ("line", "column", "field", "symbol"):
         if key in info:
             value = cell(info[key])
             if value is None:
@@ -813,6 +997,8 @@ def format_issue(info):
         if not all(safe(k) and "," not in k for k in available):
             return None
         lines.append("Available - " + ", ".join(available))
+    if info.get("omitted") and "id" in info:
+        lines.append("show skipped files for " + info["id"])
     if info.get("limited"):
         lines.append("Search limited")
     if "scanned" in info:
@@ -854,7 +1040,7 @@ def format_failure(result, view):
     if view is result:
         if result["steps"] or result["items"] or result.get("next") or result.keys() - ENVELOPE - {"message"}:
             return None
-    elif view.keys() - {"status", "error", "code", "id", "step", "path", "message", "column", "field",
+    elif view.keys() - {"status", "error", "code", "id", "step", "path", "message", "line", "column", "field",
                         "available", "hint", "exhausted", "skipped_steps"}:
         return None
     if "path" in view:
@@ -1439,12 +1625,26 @@ def listing_metadata(rows, cwd):
 
 
 def operations(rows):
-    if any(set(row) != {"id", "state", "exit", "sizes", "elapsed_ms", "truncated"}
+    if any("dropped" in row for row in rows):
+        # Runner jobs retain their J identifiers and separate stream counts.
+        # Show both job types together without borrowing one job's timing.
+        items = []
+        for row in rows:
+            counts = row.get("sizes", {})
+            items.append(dict(id=row["id"], pid=row["pid"], state=row["state"], exit=row["exit"],
+                              input=row.get("input", "closed"), stdout_bytes=counts.get("stdout", row.get("stdout_bytes")),
+                              stderr_bytes=counts.get("stderr", row.get("stderr_bytes")),
+                              truncated=row.get("truncated", any(row.get("dropped", {}).values())),
+                              unsent=row.get("unsent_bytes", 0), name=row.get("name", "")))
+        return table(items)
+    required = {"id", "state", "exit", "sizes", "elapsed_ms", "truncated"}
+    optional = [k for k in ("pid", "input", "terminal", "unsent_bytes") if any(k in row for row in rows)]
+    if any(not required <= row.keys() or row.keys() - required - set(optional)
            or set(row["sizes"]) != {"stdout", "stderr"} for row in rows):
         return None
     return table([dict(id=r["id"], state=r["state"], exit=r["exit"], ms=r["elapsed_ms"],
                        stdout_bytes=r["sizes"]["stdout"], stderr_bytes=r["sizes"]["stderr"],
-                       truncated=r["truncated"]) for r in rows])
+                       truncated=r["truncated"], **{k: r.get(k) for k in optional}) for r in rows])
 
 
 def body(result, view):
@@ -1498,8 +1698,20 @@ def body(result, view):
             return help_text(rows, last["code"])
     if name in ("check directive", "explain") and rows and result["schema"] == "step.v1":
         return validation(rows, name == "explain")
+    if name == "show skipped files for":
+        if not rows:
+            return "No skipped files"
+        return table([dict(r, path=relative(r["path"], cwd)) for r in rows])
     if name == "session operations" and rows:
         return operations(rows)
+    if last["code"] == "log" and name in ("read log", "read its log", "follow log"):
+        if not rows:
+            return "No new output" if name == "follow log" else "No output"
+        if last.get("terminal") and all(set(r) == {"stream", "text"} for r in rows):
+            return "Terminal\n" + literal_lines(terminal_text("\n".join(r["text"] for r in rows)))
+    if (last["code"] == "detached" and len(rows) == 1 and set(rows[0]) == {"name", "state", "pid"}
+            and safe(rows[0]["name"])):
+        return f"Detached - {rows[0]['name']} - PID {rows[0]['pid']}"
     if name == "hash" and "items" in view:
         return table(view["items"])
     if name == "summarize" and len(rows) == 1 and len(rows[0]) > 1:
@@ -1529,7 +1741,7 @@ def body(result, view):
     if name == "check syntax" and last.get("failures") == 0 and not rows:
         return 'Syntax valid (1 file)' if last["checked"] == 1 else f'Syntax valid ({last["checked"]} files)'
     if not rows:
-        if name == "search":
+        if name == "search" or steps[0]["directive"] == "search" and name == "summarize by":
             return "No matches"
         if name in SOURCE and result["schema"] == "line.v1":
             return "No lines"
@@ -1591,7 +1803,7 @@ def filter_hint(view):
     return view
 
 
-def error_view(result, view):
+def error_view(result, view, aliases=None):
     """Keep actionable error fields and identify every dependent step that did not run."""
     if view is result and result["status"] == "failed":
         steps = result["steps"]
@@ -1604,6 +1816,8 @@ def error_view(result, view):
             if view is failure:
                 return None
             view = dict(view, step=steps[end - 1]["step"], skipped_steps=dependencies(steps[end:]))
+    if aliases and view is not result:
+        view = aliases.labels(view)
     if diagnostics_text := format_failure(result, view if view is result else filter_hint(view)):
         return diagnostics_text
     if view is result or "error" not in view:
@@ -1630,12 +1844,14 @@ def paths(result, view):
     return None
 
 
-def batch(result, reuse):
+def batch(result, reuse, aliases=None):
     parts = []
     answers = collection(result, parts)
     if answers is None:
         return None
     if isinstance(answers, dict) and "issues" in answers:
+        if aliases:
+            answers = aliases.labels(answers)
         return problem_batch(result, answers, parts) or brick.encode(filter_hint(answers))
     plain = brick.encode(answers)
     if result["status"] != "ok":
@@ -1822,9 +2038,59 @@ def reused(result, inspections, current, previous, cache):
     return preferred(text, alternative) if alternative else text
 
 
-def render(result, view, reuse=None):
+def runner_text(result):
+    """Render actual Runner receipts only. Structured log rows stay data."""
+    if not result["steps"] or result["next"] or result.get("offset") or result.keys() - ENVELOPE:
+        return None
+    steps, rows = result["steps"], result["items"]
+    last = steps[-1]
+    if any(s["status"] != "ok" or s.get("change") or s.get("saved") or s.get("limited") or s.get("skipped")
+           for s in steps[:-1]):
+        return None
+    if (result["schema"] == "operation.v1" and len(rows) == 1 and "dropped" in rows[0]
+            and last["directive"] in ("run", "operation details", "send input to", "close input of",
+                                      "interrupt operation", "wait for", "stop operation")):
+        row = rows[0]
+        view = dict(id=row["id"], pid=row["pid"], state=row["state"], exit=row["exit"],
+                    sizes=dict(stdout=row["stdout_bytes"], stderr=row["stderr_bytes"]))
+        for key in ("input", "unsent_bytes"):
+            if key in row:
+                view[key] = row[key]
+        if any(row["dropped"].values()):
+            view["truncated"] = True
+        if result["status"] != "ok":
+            view["error"] = result["code"]
+        return execution(view, result)
+    if last["directive"] not in ("run", "read its log", "read log", "follow log") or not last.get("job"):
+        return None
+    if last.get("format") or any(set(r) != {"stream", "text"} or r["stream"] not in ("stdout", "stderr") for r in rows):
+        return None
+    if result["schema"] not in ("log.v1", "operation.v1") or last["code"] not in (
+            "log", "exited", "nonzero_exit", "timed_out", "output_limit", "input_incomplete", "save_output_failed"):
+        return None
+    view = dict(id=last["job"], state=last["code"])
+    for key in ("exit", "unsent_bytes", "save_error", "saved"):
+        if last.get(key) is not None:
+            view[key] = last[key]
+    for row in rows:
+        key = row["stream"]
+        view[key] = view.get(key, "") + row["text"]
+    if any(last.get("dropped", {}).values()):
+        view["truncated"] = True
+    if result["status"] != "ok":
+        view["error"] = result["code"]
+    if (view.get("stdout") and not view.keys() - {"id", "state", "exit", "stdout"}
+            and not CONTROL.search(view["stdout"])
+            and not UNSAFE.search(view["stdout"].translate({9: None, 10: None, 13: None}))):
+        return view["stdout"].encode("utf8")
+    return execution(view, result)
+
+
+def render(result, view, reuse=None, aliases=None):
     if "groups" in result:
-        return batch(result, reuse)
+        return batch(result, reuse, aliases)
+    if summary := runner_text(result):
+        return summary
     if (view is not result and view.get("code") in ("tests_passed", "tests_failed", "tests_skipped")
             and view.keys() == {"id", "status", "code", "items"}):
         return test_summary(view)
@@ -1833,8 +2099,10 @@ def render(result, view, reuse=None):
             return problem
         warning = partial(result)
         if warning:
+            if aliases:
+                warning = aliases.labels(warning)
             return partial_text(result, warning) or brick.encode(warning)
-        return error_view(result, view)
+        return error_view(result, view, aliases)
     if view is result:
         return None
     if "code" in view:
@@ -1845,13 +2113,24 @@ def render(result, view, reuse=None):
             return ("Unchanged - " + view["id"] + "".join(
                 "\n" + relative(row["path"], result["cwd"]) for row in view["items"])).encode()
         if "pages_complete" in view:
-            return partial_text(result, view)
+            return partial_text(result, aliases.labels(view) if aliases else view)
         return None
     if "change" in view:
         if result.get("offset") or result.get("next") or not result["complete"]:
             return None
-        return format_edit(view, result["cwd"], result["steps"][0]["directive"])
+        return format_edit(view, result["cwd"], result["steps"][-1]["directive"])
     extra = view.get("details", ())
+    if (all(d.keys() == {"step", "snapshot"} for d in extra) and result["schema"] == "text.v1"
+            and result["steps"][-1]["directive"] in
+            ("format as", "emit", "parse input as", "parse as", "show time", "read")):
+        # A requested serialisation is already the representation. Never
+        # interpret page/control markers supplied by the data itself.
+        text = "".join(r["text"] for r in result["items"])
+        if text and not CONTROL.search(text) and not UNSAFE.search(text.translate({9: None, 10: None, 13: None})):
+            prefix = f'@page {result["next"]} {result["total_rows"]}\n' if result["next"] else ""
+            if extra:
+                prefix += "@details " + detail_text(extra) + "\n"
+            return (prefix + text).encode("utf8")
     if (result["code"] in ("trace", "sites") and not result["items"] and len(extra) == 1
             and extra[0].keys() == {"step", "suggestions"}):
         hints = sites(extra[0]["suggestions"], result["cwd"], False)

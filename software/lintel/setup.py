@@ -11,7 +11,11 @@ import os
 import shutil
 import subprocess
 import sys
+import sysconfig
 import tempfile
+import textwrap
+import tomllib
+import traceback
 import winreg
 import zipfile
 from pathlib import Path
@@ -48,10 +52,15 @@ def digest(data):
     return hashlib.sha256(data).hexdigest()
 
 
+def check_python():
+    if (sys.version_info[:2] not in ((3, 13), (3, 14)) or sys.implementation.name != "cpython"
+            or sysconfig.get_platform() != "win-amd64" or sysconfig.get_config_var("Py_GIL_DISABLED")):
+        raise RuntimeError("Choose 64-bit CPython 3.13 or 3.14 for Windows x64. Current interpreter - " + sys.executable)
+
+
 def assemble(archive, folder):
+    check_python()
     version = sys.version_info
-    if version[:2] not in ((3, 13), (3, 14)) or sys.maxsize <= 2**32 or sys.implementation.name != "cpython":
-        raise RuntimeError("Choose Windows x64 CPython 3.13 or 3.14.")
     stub = archive.read("launcher.bin")
     with io.BytesIO() as buf:
         with zipfile.ZipFile(buf, "w") as exe:
@@ -146,7 +155,7 @@ def uninstall():
     if info.get("runtime") != "windows-native" or HOME.resolve() != HOME:
         raise ValueError("No managed native installation.")
     for key, path in (("fragment_sha", FRAGMENT), ("command_sha", COMMAND)):
-        if path.is_file() and digest(path.read_bytes()) == info[key]:
+        if path.is_file() and digest(path.read_bytes()) == info.get(key):
             path.unlink()
     if info.get("added_path"):
         path_entry(True)
@@ -187,7 +196,7 @@ def installation_stage():
         print(f"Update installed. Windows still holds files under {retired}. Reconnect existing sessions.")
 
 
-def install(archive, lab):
+def install(archive, lab, options):
     if lab:
         folder = lab.resolve()
         if not folder.name.startswith("Lintel-Lab-"):
@@ -196,14 +205,22 @@ def install(archive, lab):
         assemble(archive, folder)
         print(folder / "bin/lintel.exe")
         return
-    HOME.parent.mkdir(parents=True, exist_ok=True)
-    with installation_stage() as scratch:
+    progress(options, "Checking package contents and starting a temporary copy")
+    if not options.check_only:
+        HOME.parent.mkdir(parents=True, exist_ok=True)
+    staging = tempfile.TemporaryDirectory(prefix="Lintel-check-") if options.check_only else installation_stage()
+    with staging as scratch:
         stage = Path(scratch) / "package"
         meta = assemble(archive, stage)
+        meta.update(aliases=options.aliases, terminal=options.terminal)
+        replace(stage / "app/lintel_windows/release.json", json.dumps(meta).encode())
         binary = stage / "bin/lintel.exe"
         env = {k: v for k, v in os.environ.items() if not k.startswith("LINTEL_")}
         env["LINTEL_NO_BROKER"] = "1"
-        if options.import_data:
+        if options.check_only:
+            env["LOCALAPPDATA"] = scratch
+            env["CODEX_HOME"] = str(Path(scratch) / "codex")
+        if getattr(options, "import_data", None) and not options.check_only:
             if not options.sha256:
                 raise ValueError("Supply the SHA-256 of the trusted export.")
             sys.path.insert(0, str(stage / "app"))
@@ -257,28 +274,50 @@ def install(archive, lab):
             unexpected = [f for f in HOME.rglob("*") if f.is_file() and not managed(f)]
             if unexpected:
                 raise ValueError("Unexpected files in install directory. Preserve them before updating.")
+        fragment = saved[FRAGMENT]
+        managed_profile = fragment is not None and digest(fragment) == previous.get("fragment_sha")
+        if options.terminal and fragment is not None and not managed_profile:
+            raise ValueError("A custom Terminal profile was preserved. Choose command line only or review " + str(FRAGMENT))
+        if options.codex != "skip":
+            progress(options, "Checking Codex settings and testing the Brick tool")
+        apply_codex = codex_plan(stage, options)
+        if options.check_only:
+            return
+        progress(options, "Installing the verified files and applying your choices")
+        added = False
+        if HOME.exists():
             if previous.get("runtime") == "windows-native" and Path(previous.get("python_exe", "")).is_file():
                 subprocess.run([HOME / "bin/lintel.exe", "--shutdown"], timeout=10, check=True)
             HOME.rename(old)
         try:
             stage.rename(HOME)
-            fonts()
+            if options.terminal:
+                fonts()
             command = HOME / "bin/lintel.exe"
             info = dict(meta, runtime="windows-native", command=str(COMMAND), python_exe=sys.executable)
             info["installed"] = {
                 p.relative_to(HOME).as_posix(): digest(p.read_bytes()) for p in HOME.rglob("*") if p.is_file()
             }
-            info.update(fragment_sha=digest(profile(archive)), command_sha=digest(command.read_bytes()))
+            info.update(fragment_sha=digest(profile(archive)) if options.terminal else None,
+                        command_sha=digest(command.read_bytes()))
             replace(HOME / "install.json", json.dumps(info).encode())
-            replace(FRAGMENT, profile(archive))
+            if options.terminal:
+                replace(FRAGMENT, profile(archive))
+            elif managed_profile:
+                FRAGMENT.unlink()
             # The stable entry needs its own absolute install root when copied to PATH.
             replace(COMMAND, command.read_bytes())
             subprocess.run(
                 [COMMAND, "--local", "execute", "tier"], env=env, check=True, capture_output=True, timeout=30
             )
-            info["added_path"] = previous.get("added_path", False) or path_entry()
+            added = not previous.get("added_path", False) and path_entry()
+            info["added_path"] = previous.get("added_path", False) or added
             replace(HOME / "install.json", json.dumps(info).encode())
+            if apply_codex:
+                apply_codex()
         except BaseException:
+            if added:
+                path_entry(True)
             if HOME.exists():
                 HOME.rename(stage)
             if old.exists():
@@ -289,25 +328,351 @@ def install(archive, lab):
                 else:
                     replace(path, value)
             raise
-        print("The One OS is available in Windows Terminal.")
 
 
-if __name__ == "__main__":
-    parser = argparse.ArgumentParser()
-    parser.add_argument("--lab", type=Path)
-    parser.add_argument("--import-data", type=Path)
-    parser.add_argument("--sha256")
-    parser.add_argument("--uninstall", action="store_true")
-    options = parser.parse_args()
+def setup_options(parser):
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--interactive", action="store_true", help="walk through the choices before making changes")
+    mode.add_argument("--yes", action="store_true", help="use specified or saved choices without prompts")
+    mode.add_argument("--check-only", action="store_true", help="verify in a temporary folder without installing")
+    parser.add_argument("--terminal", action=argparse.BooleanOptionalAction, default=None,
+                        help="add the Windows Terminal profile and bundled font")
+    parser.add_argument("--aliases", action=argparse.BooleanOptionalAction, default=None,
+                        help="use the shortest Brick aliases or show full directives")
+    parser.add_argument("--codex", choices=("skip", "tool", "both"),
+                        help="leave Codex alone, connect the tool only, or also install the Lintel skill")
+    parser.add_argument("--access", choices=("host", "project"),
+                        help="use Codex permissions or limit the tool to project operations")
+    parser.add_argument("--log", type=Path, help=argparse.SUPPRESS)
+
+
+def previous_choices(args):
+    previous = {}
+    if HOME.exists():
+        if HOME.resolve() != HOME or not (HOME / "install.json").is_file():
+            raise ValueError(f"Unrecognised installation. Check the contents of {HOME} before continuing.")
+        previous = json.loads((HOME / "install.json").read_bytes())
+    args.updating = bool(previous)
+    args.installed = previous.get("version", "earlier release")
+    if args.terminal is None:
+        args.terminal = previous.get("terminal", True)
+    args.config = Path(os.environ.get("CODEX_HOME") or Path.home() / ".codex")
+    args.custom = False
+    current = None
+    path = args.config / "config.toml"
+    if path.exists() and args.codex != "skip":
+        try:
+            raw = path.read_text("utf-8-sig")
+            current = tomllib.loads(raw).get("mcp_servers", {}).get("lintel")
+            args.custom = bool(current is not None and "# BEGIN Lintel managed MCP" not in raw)
+        except (OSError, ValueError, AttributeError):
+            args.custom = True
+    saved = current.get("args", []) if isinstance(current, dict) else []
+    if not isinstance(saved, list):
+        args.custom, saved = True, []
+    args.registered = current is not None and not args.custom
+    args.prior_access = ("Codex controls approval" if "--host-managed" in saved else
+                         "Windows programs enabled" if "--exec=native" in saved else
+                         "Selected Windows programs enabled" if "--exec=granted" in saved else
+                         "Project access, programs off")
+    if "--host-managed" not in saved:
+        args.prior_access += ", tests " + ("on" if "--allow-tests" in saved else "off")
+    args.tool_aliases = "--aliases" in saved if args.registered else False
+    args.change_aliases = args.aliases is not None
+    if args.aliases is None:
+        args.aliases = previous.get("aliases", False)
+    if args.codex is None:
+        managed_skill = (args.config / "skills/lintel/.lintel.sha256").is_file()
+        args.codex = ("both" if managed_skill else "tool") if args.registered else "skip"
+    if args.access and args.codex == "skip":
+        raise ValueError("Choose --codex tool or --codex both when specifying Codex access.")
+
+
+class Cancelled(Exception):
+    pass
+
+
+class CheckOnly(Exception):
+    pass
+
+
+def setup_error(message):
+    """Reserve red for errors on terminals that support ANSI output."""
+    text = f"Setup stopped - {message}"
+    if "NO_COLOR" not in os.environ and sys.stderr.isatty():
+        mode = ctypes.c_ulong()
+        handle = ctypes.c_void_p(ctypes.windll.kernel32.GetStdHandle(-12))
+        if ctypes.windll.kernel32.GetConsoleMode(handle, ctypes.byref(mode)) and mode.value & 4:
+            text = f"\033[31m{text}\033[0m"
+    print(text, file=sys.stderr, flush=True)
+
+
+def ask(question, choices, default):
+    print("\n" + question)
+    keys = {}
+    for index, (key, title, detail) in enumerate(choices, 1):
+        keys[str(index)] = key
+        marker = "  [default]" if key == default else ""
+        print(f"  {index}   {title}{marker}")
+        print(textwrap.fill(detail, width=74, initial_indent="      ", subsequent_indent="      "))
+    while True:
+        answer = input("  Choose a number or press Enter > ").strip().lower()
+        if not answer:
+            return default
+        if answer in ("q", "quit", "cancel"):
+            raise Cancelled
+        if answer in ("v", "verify"):
+            raise CheckOnly
+        if answer in keys:
+            return keys[answer]
+        print(f"  Choose 1 to {len(keys)}, Enter for the default, V to verify or Q to quit.")
+
+
+def questions(args, source):
+    print("\nPress Enter for the marked choice. V verifies only. Q cancels setup.")
+    if source and not args.offline_only:
+        args.offline = ask("Where should setup get the required packages?", [
+            (False, "Use the cache and download missing packages",
+             "Use local copies first. Download missing files from PyPI and check their fingerprints."),
+            (True, "Work offline", "Use only cached packages. Setup stops if a file is missing."),
+        ], args.offline)
+    args.terminal = ask("How would you like to open Lintel?", [
+        (True, "Windows Terminal and the command line",
+         "Add The One OS to the Terminal menu and install Fira Code for your account."),
+        (False, "Command line only",
+         "Type lintel in a terminal. Omit the managed Terminal profile. Existing fonts stay installed."),
+    ], args.terminal)
+    args.aliases = ask("How should Lintel display Brick directives?", [
+        (False, "Full directives", "Show open tier and search. This makes Brick easier to learn."),
+        (True, "Shortest aliases", "Show ot for open tier and s for search. Both forms still work."),
+    ], args.aliases)
+    args.change_aliases = True
+    if args.custom:
+        print("\nYour Codex settings need individual review. Setup will leave them alone.")
+        args.codex = "skip"
+        return
+    args.codex = ask("Would you like to use Lintel in Codex?", [
+        ("skip", "Leave Codex alone", "Use Lintel independently. Existing Codex settings and skills stay as they are."),
+        ("both", "Connect Brick and add its guide",
+         "Add the Brick tool through MCP and the Lintel skill that teaches Codex how to use it."),
+        ("tool", "Connect just the Brick tool",
+         "Add the MCP connection without installing or changing the optional skill."),
+    ], args.codex)
+    if args.codex != "skip":
+        choices = [
+            ("host", "Let Codex control approval",
+             "Brick can run programs and tests and use files outside the project with your Windows account rights."),
+            ("project", "Project access",
+             "Allow project queries, reversible edits and Windows inventory. Disable program and test launches."),
+        ]
+        if args.registered:
+            choices.insert(0, (None, "Keep current access", args.prior_access + "."))
+        args.access = ask("What should Codex be able to do?", choices, args.access or (None if args.registered else "host"))
+
+
+def review(args, source):
+    def line(title, value):
+        print(f"  {title:<20}{value}")
+    print("\nYour choices")
+    print("-" * 68)
+    line("Install folder", HOME)
+    line("Command", "lintel for this Windows user")
+    line("Terminal menu", "The One OS and Fira Code" if args.terminal else "Command line only")
+    line("Brick directives", "Shortest aliases" if args.aliases else "Full directives")
+    line("Codex", {"both": "Brick tool and Lintel skill", "tool": "Brick tool only", "skip": "Leave unchanged"}[args.codex])
+    if args.codex != "skip":
+        access = {"host": "Codex controls approval", "project": "Project access, programs and tests off"}
+        line("Access", access.get(args.access, args.prior_access if args.registered else access["host"]))
+        line("Codex directives", "Shortest aliases" if codex_aliases(args) else "Full directives")
+    if source:
+        line("Packages", "Offline cache only" if args.offline else "Cache first, PyPI if needed")
+    if getattr(args, "import_data", None):
+        line("Import data", args.import_data)
+    print("-" * 68)
+
+
+def codex_aliases(args):
+    return args.aliases if args.change_aliases or not args.registered else args.tool_aliases
+
+
+def guide(args, version, source):
+    action = "Update" if args.updating else "Install"
+    print(f"\n{action} Lintel {version} for Windows")
+    print("=" * 68)
+    print(f"Python {sys.version.split()[0]} detected.")
+    if args.updating:
+        print(f"Installed version - {args.installed}. Your saved data stays in place.")
+    else:
+        print("Lintel brings the Brick command language to Windows.")
+    print("Type lintel from any folder. Setup updates your user PATH if needed.")
+    if source:
+        print("The build uses this local checkout, including any uncommitted changes.")
+    if args.check_only:
+        return
+    edit = not args.updating
+    while True:
+        if edit and not args.yes:
+            questions(args, source)
+        review(args, source)
+        if args.yes:
+            return
+        print("Close other Lintel sessions and disconnect its MCP before continuing.")
+        print(f"\n  Y  {action} now     E  Edit choices     V  Verify only     Q  Quit")
+        while True:
+            answer = input("  Confirm [Q] > ").strip().casefold()
+            if answer in ("y", "yes"):
+                return
+            if answer in ("v", "verify"):
+                raise CheckOnly
+            if answer in ("e", "edit"):
+                edit = True
+                break
+            if answer in ("", "q", "quit", "n", "no", "cancel"):
+                raise Cancelled
+            print("  Enter Y, E, V or Q.")
+
+def codex_plan(stage, args):
+    """Check the bundled connector and prepare all owned changes before replacing Lintel."""
+    if args.codex == "skip":
+        return None
+    path = stage / "app/lintel_windows/codex.py"
+    spec = importlib.util.spec_from_file_location("lintel_registration", path)
+    api = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(api)
+    config = args.config / "config.toml"
+    old = api.contents(config)
+    settings = {"aliases": codex_aliases(args)}
+    if args.access == "project":
+        settings.update(allow_tests=False, execution="off")
+    elif args.access == "host":
+        settings["host_managed"] = True
+    new = api.registration((HOME / "bin/lintel.exe").resolve(), old, False, **settings)
+    flags = tomllib.loads(new.decode("utf-8-sig"))["mcp_servers"]["lintel"]["args"]
+    changes = [(config, old, new)] if old != new else []
+    if args.codex == "both":
+        changes.extend(api.skill_changes(args.config, False, False))
+    with contextlib.redirect_stdout(args.details):
+        api.probe(stage / "bin/lintel.exe", "--host-managed" in flags, "--aliases" in flags)
+
+    def apply():
+        if api.contents(config) != old:
+            raise RuntimeError("Codex settings changed during setup. Please run setup again.")
+        api.apply_changes(changes)
+
+    return apply
+
+
+def progress(args, message):
+    args.step += 1
+    print(f"  [{args.step}/{args.total}]  {message}", flush=True)
+    print(message, file=args.details, flush=True)
+
+
+def run_setup(args, version, prepare=None):
+    """Shared interface for the source updater, .pyz and Windows executable."""
+    source = prepare is not None
+    if args.log:
+        log = args.log.open("a", encoding="utf-8")
+    else:
+        log = tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", prefix="Lintel-setup-", suffix=".log", delete=False)
+    with log:
+        args.details = log
+        print(f"Lintel {version} / Python {sys.version.split()[0]}", file=log)
+        try:
+            check_python()
+            previous_choices(args)
+            args.offline_only = source and args.offline
+            try:
+                guide(args, version, source)
+            except CheckOnly:
+                args.check_only = True
+            except (Cancelled, EOFError, KeyboardInterrupt):
+                print("\nSetup cancelled. Lintel and Codex settings were left alone.")
+                return 0
+            args.step = 0
+            args.total = 1 + 2 * source + (args.codex != "skip") + (not args.check_only)
+            print("\nVerifying only. No installation or Codex changes." if args.check_only else "\nPreparing Lintel")
+            if source:
+                prepare(args)
+            with zipfile.ZipFile(args.output) as archive:
+                install(archive, None, args)
+            if args.check_only:
+                print("\nChecks passed. Lintel and Codex settings were left alone.")
+            else:
+                print("\nLintel is ready. Open a new terminal and type lintel.")
+                if args.terminal:
+                    print("You can also choose The One OS in Windows Terminal.")
+                if args.codex != "skip":
+                    print("Reconnect the Lintel MCP in Codex to load the selected settings.")
+                print("Try " + ("ot" if args.aliases else "open tier") + " to list the current folder.")
+            print("Checks passed.", file=log)
+            return 0
+        except (Exception, KeyboardInterrupt) as exc:
+            traceback.print_exc(file=log)
+            if isinstance(exc, subprocess.CalledProcessError) and exc.stderr:
+                print(exc.stderr.decode("utf-8", "replace") if isinstance(exc.stderr, bytes) else exc.stderr, file=log)
+            if isinstance(exc, KeyboardInterrupt):
+                message = "Setup interrupted."
+            elif isinstance(exc, (PermissionError, subprocess.TimeoutExpired)) or getattr(exc, "winerror", None) in (5, 32):
+                message = ("Close Lintel and disconnect its MCP. If access is still denied, "
+                           "the PowerShell updater can check the installation folder permissions.")
+            elif isinstance(exc, subprocess.CalledProcessError):
+                message = "A Lintel verification command failed. Close open Lintel sessions and check the log."
+            elif isinstance(exc, OSError) and getattr(exc, "reason", None):
+                message = "Could not download a required package. Check the network connection or use the offline cache."
+            else:
+                message = str(exc) or "A verification step failed. Open the log for details."
+            setup_error(message)
+            return 1
+        finally:
+            print("Log - " + str(log.name), flush=True)
+
+
+def main():
     if os.getenv("LINTEL_PYTHON") and Path(os.environ["LINTEL_PYTHON"]) != Path(sys.executable):
         python = Path(os.environ["LINTEL_PYTHON"])
         if not python.is_absolute() or python.name.lower() != "python.exe":
             raise ValueError("Choose an absolute python.exe path.")
         env = os.environ.copy()
         del env["LINTEL_PYTHON"]
-        raise SystemExit(subprocess.call([python, "-I", *sys.argv], env=env))
-    if options.uninstall:
+        return subprocess.call([python, "-I", "-B", *sys.argv], env=env)
+    if Path(sys.argv[0]).suffix.lower() == ".py":
+        # Invoked from the checkout, where there is no embedded package yet.
+        return subprocess.call([sys.executable, "-I", "-B", Path(__file__).with_name("build.py"), "update", *sys.argv[1:]])
+    parser = argparse.ArgumentParser(description="Install or update Lintel for this Windows account.")
+    parser.color = False  # argparse colours help by default on Python 3.14.
+    setup_options(parser)
+    parser.add_argument("--lab", type=Path, help="extract an isolated package for verification")
+    parser.add_argument("--import-data", type=Path, help="restore a trusted Lintel data export during setup")
+    parser.add_argument("--sha256", help="expected SHA-256 of the data export")
+    parser.add_argument("--uninstall", action="store_true", help="remove managed Lintel files and keep personal data")
+    args = parser.parse_args()
+    if args.uninstall:
+        if args.lab or args.import_data or args.check_only:
+            parser.error("Use --uninstall separately.")
         uninstall()
-        raise SystemExit(0)
-    with zipfile.ZipFile(sys.argv[0]) as archive:
-        install(archive, options.lab)
+        return 0
+    if bool(args.import_data) != bool(args.sha256):
+        parser.error("Use --import-data and --sha256 together.")
+    args.output = Path(sys.argv[0])
+    with zipfile.ZipFile(args.output) as archive:
+        if args.lab:
+            install(archive, args.lab, args)
+            return 0
+        version = json.loads(archive.read("app/lintel_windows/release.json"))["version"]
+    return run_setup(args, version)
+
+
+if __name__ == "__main__":
+    for stream in (sys.stdout, sys.stderr):
+        if stream and hasattr(stream, "reconfigure"):
+            stream.reconfigure(encoding="utf-8", errors="backslashreplace")
+    try:
+        status = main()
+    except (OSError, ValueError, RuntimeError, zipfile.BadZipFile) as exc:
+        setup_error(exc)
+        status = 1
+    if Path(sys.argv[0]).suffix.lower() in (".exe", ".py") and sys.stdin.isatty() and len(sys.argv) == 1:
+        with contextlib.suppress(EOFError, KeyboardInterrupt):
+            input("\nPress Enter to close.")
+    raise SystemExit(status)

@@ -2,6 +2,7 @@
 
 import argparse
 import ast
+import contextlib
 import errno
 import hashlib
 import io
@@ -37,14 +38,19 @@ def digest(data):
     return hashlib.sha256(data).hexdigest()
 
 
-def build(cache, target, offline):
+def build(cache, target, offline, report=None):
     target.parent.mkdir(parents=True, exist_ok=True)
     cache.mkdir(parents=True, exist_ok=True)
     lock = json.loads((HERE / "native.json").read_bytes())
     files = {}
     for name, expected in lock["wheels"].items():
         wheel = cache / name
-        if not wheel.exists() and not offline:
+        data = wheel.read_bytes() if wheel.is_file() else None
+        if data is None or digest(data) != expected:
+            if offline:
+                raise ValueError(f"Missing or damaged cached package - {name}. Retry with downloads enabled.")
+            if report:
+                report("Fetching " + name.split("-")[0] + " from PyPI")
             project, version = name.split("-")[:2]
             with urllib.request.urlopen(
                 f"https://pypi.org/pypi/{project}/{version}/json", timeout=30
@@ -53,11 +59,14 @@ def build(cache, target, offline):
             with urllib.request.urlopen(url, timeout=90) as source:
                 data = source.read()
             if digest(data) != expected:
-                raise ValueError(name)
-            wheel.write_bytes(data)
-        data = wheel.read_bytes()
-        if digest(data) != expected:
-            raise ValueError("Incorrect wheel digest " + name)
+                raise ValueError("The downloaded package did not match its fingerprint - " + name)
+            with tempfile.NamedTemporaryFile(dir=cache, delete=False) as pending:
+                temporary = Path(pending.name)
+                pending.write(data)
+            try:
+                temporary.replace(wheel)
+            finally:
+                temporary.unlink(missing_ok=True)
         files["wheels/" + name] = data
         if name.startswith("pip-"):
             with zipfile.ZipFile(io.BytesIO(data)) as archive:
@@ -65,7 +74,7 @@ def build(cache, target, offline):
     for p in sorted((HERE / "assets").iterdir()):
         files["assets/" + p.name] = p.read_bytes()
     for p in sorted((HERE / "windows/lintel_windows").glob("*.py")):
-        files["app/lintel_windows/" + p.name] = p.read_bytes()
+        files["app/lintel_windows/" + p.name] = p.read_bytes().replace(b"\r\n", b"\n")
     for key, src in SOURCES.items():
         files[key] = src.read_bytes().replace(b"\r\n", b"\n")
     files["app/version.txt"] = lock["version"].encode() + b"\n"
@@ -143,7 +152,7 @@ def inspect(path):
         if {Path(key).name for key in manifest if key.startswith("app/lintel_windows/") and key.endswith(".py")} != expected:
             raise ValueError("Rebuild after adding or removing runtime modules")
         for p in runtime:
-            if z.read("app/lintel_windows/" + p.name) != p.read_bytes():
+            if z.read("app/lintel_windows/" + p.name) != p.read_bytes().replace(b"\r\n", b"\n"):
                 raise ValueError("Rebuild after changing " + p.name)
         for p in (HERE / "assets").iterdir():
             if z.read("assets/" + p.name) != p.read_bytes():
@@ -192,7 +201,10 @@ def check_installation(program, lab):
 
     status = json.loads(call("--status"))
     assert status["runtime"] == "windows-native"
-    assert status["directives"] == 274 and status["headless"] == 254
+    language = shipped(windows=True)
+    assert status["catalogue"] == language.digest and status["directives"] == len(language.specs)
+    assert set(status["unavailable"]) <= language.specs.keys()
+    assert status["headless"] == len(language.specs) - len(set(status["unavailable"]))
     assert status["drives"][0]["source"] == "local"
     target = cwd / "orders.csv"
     target.write_bytes(b"price,units\n2,3\n10,4\n")
@@ -251,7 +263,7 @@ def verify(installer):
     inspect(installer)
     with tempfile.TemporaryDirectory(prefix="Lintel-Lab-") as tmp:
         lab = Path(tmp)
-        subprocess.run([sys.executable, "-I", installer, "--lab", lab], check=True)
+        subprocess.run([sys.executable, "-I", installer, "--lab", lab], check=True, stdout=subprocess.DEVNULL)
         check_installation(lab / "bin/lintel.exe", lab)
 
 
@@ -383,13 +395,41 @@ def recovery(exe):
                 check_recovery(exe, op, stage)
 
 
+def update(args):
+    """Use the same guided setup as the packaged Windows installer."""
+    import setup
+
+    def prepare(selected):
+        setup.progress(selected, "Building Lintel from this checkout")
+        screen = sys.stdout
+        with contextlib.redirect_stdout(selected.details):
+            build(selected.cache, selected.output, selected.offline,
+                  report=lambda message: print("         " + message, file=screen, flush=True))
+        setup.progress(selected, "Verifying a disposable installation")
+        with contextlib.redirect_stdout(selected.details):
+            verify(selected.output)
+
+    version = json.loads((HERE / "native.json").read_bytes())["version"]
+    return setup.run_setup(args, version, prepare)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.color = False  # Also applies to the setup subcommands on Python 3.14.
+    argv = sys.argv[1:]
+    if not argv or (argv[0].startswith("-") and argv[0] not in ("-h", "--help")):
+        argv.insert(0, "build")
     commands = parser.add_subparsers(dest="command", required=True)
-    build_cmd = commands.add_parser("build", help="Build the installer (default)")
-    build_cmd.add_argument("--cache", type=Path, default=ROOT / "environment/software/lintel/native-wheels")
-    build_cmd.add_argument("--output", type=Path, default=INSTALLER)
-    build_cmd.add_argument("--offline", action="store_true")
+    for name, help_text in (("build", "Build the installer (default)"),
+                            ("update", "Install or update Lintel with a guided setup for this Windows user")):
+        command = commands.add_parser(name, help=help_text, aliases=["install"] if name == "update" else [])
+        command.add_argument("--cache", type=Path, default=ROOT / "environment/software/lintel/native-wheels")
+        command.add_argument("--output", type=Path, default=INSTALLER)
+        command.add_argument("--offline", action="store_true")
+        if name == "update" and argv[0] in ("update", "install"):
+            sys.path.insert(0, str(HERE))
+            import setup
+            setup.setup_options(command)
     for name, help_text in (("release", "Inspect the installer"), ("verify", "Check an isolated installation")):
         command = commands.add_parser(name, help=help_text)
         command.add_argument("--output", type=Path, default=INSTALLER, help="Installer archive to check")
@@ -398,15 +438,16 @@ def main():
     target.add_argument("--exe", type=Path, help="Isolated Lintel executable")
     target.add_argument("--child", nargs=3, help=argparse.SUPPRESS)
 
-    # Preserve the original build.py invocation, including --offline and --cache.
-    argv = sys.argv[1:]
-    if not argv or (argv[0].startswith("-") and argv[0] not in ("-h", "--help")):
-        argv.insert(0, "build")
     args = parser.parse_args(argv)
-    if args.command in ("verify", "check-recovery") and not __debug__:
+    if args.command in ("verify", "check-recovery", "update", "install") and not __debug__:
         parser.error("Checks require assertions")
     if args.command == "build":
         build(args.cache, args.output, args.offline)
+    elif args.command in ("update", "install"):
+        try:
+            raise SystemExit(update(args))
+        except (OSError, RuntimeError, ValueError, subprocess.SubprocessError) as exc:
+            parser.exit(1, f"Update stopped - {exc}\n")
     elif args.command == "release":
         inspect(args.output)
     elif args.command == "verify":
@@ -418,4 +459,7 @@ def main():
 
 
 if __name__ == "__main__":
+    for stream in (sys.stdout, sys.stderr):
+        if stream and hasattr(stream, "reconfigure"):
+            stream.reconfigure(encoding="utf-8", errors="backslashreplace")
     main()

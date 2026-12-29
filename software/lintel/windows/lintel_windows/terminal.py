@@ -139,6 +139,7 @@ class Console:
         self.engine = engine
         self.ctx = engine.ctx
         self.host = self.ctx.host
+        self.aliases = getattr(self.ctx, "aliases", None)
         self.terminal = sys.stdout.isatty()
         self.path = Path(self.host.HISTFILE)
         self.history = history(self.path) if self.ctx.gui else []
@@ -147,8 +148,14 @@ class Console:
         self.batching = False
 
     def remember(self, text):
-        if not text or text.startswith(" ") or text in ("clear history", "exit", "log out"):
+        if (not text or text.startswith(" ") or text in ("clear history", "exit", "log out")
+                or "\n" in text or "\r" in text or len(text) > 8192
+                or re.search(r"\b(?:set|with)\s+environment\b", text, re.I)):
             return
+        if self.aliases:
+            text = self.aliases.sentence(text)
+            if text == self.aliases.name("clear history"):
+                return
         with (self.path.parent / "history.lock").open("ab") as guard:
             exclusive(guard)
             values = history(self.path)
@@ -244,6 +251,8 @@ class Console:
         if proposal:
             return proposal[len(text) :]
         names = self.ctx.language.by_name
+        if self.aliases:
+            names = dict.fromkeys(map(self.aliases.name, names))
         return next((n[len(text) :] for n in names if n.startswith(text.casefold())), "")
 
     def complete(self, left, right):
@@ -256,8 +265,13 @@ class Console:
         prefix = left[start:].lstrip()
         proposals = language.complete(left)
         choices = [n for n in proposals if n.startswith(prefix.casefold())]
+        if self.aliases:
+            choices = list(dict.fromkeys(map(self.aliases.completion, choices)))
+            proposals = list(dict.fromkeys(map(self.aliases.completion, proposals)))
         if choices:
             common = os.path.commonprefix(choices)
+            if self.aliases and len(choices) > 1 and not common.startswith(prefix.casefold()):
+                return left, choices
             if len(common) > len(prefix) or len(choices) == 1:
                 gap = " " if len(choices) == 1 and not right else ""
                 return left[: len(left) - len(prefix)] + common + gap, []
@@ -271,7 +285,7 @@ class Console:
         if len(words) <= count or (right and not right[0].isspace() and right[0] != ";"):
             return left, []
         token = words[-1]
-        base, slash, name = token.text.rpartition("/")
+        base, slash, name = token.text.replace("\\", "/").rpartition("/")
         folder = self.ctx.resolve(base + slash if slash else ".")
         paths = []
         with os.scandir(folder) as entries:
@@ -293,7 +307,7 @@ class Console:
                 len(common) > len(token.text)
                 and not token.quoted
                 and common.casefold() not in language.links
-                and all(c.isalnum() or c in "._-/" for c in common)
+                and all(c.isalnum() or c in "._-/:" for c in common)
             ):
                 return left[: token.start] + common, []
         return left, sorted(paths, key=str.casefold)
@@ -375,7 +389,7 @@ class Console:
                 if key == "endpaste":
                     pasting = False
                 elif pasting:
-                    if len(text) < 8192 and len(key) == 1 and (key.isprintable() or key.isspace()):
+                    if len(text) < brick.LIMITS["text_characters"] and len(key) == 1 and (key.isprintable() or key.isspace()):
                         text = text[:pos] + (" " if key.isspace() else key) + text[pos:]
                         pos += 1
                     continue
@@ -415,7 +429,7 @@ class Console:
                     if index == len(self.history):
                         draft = text
                     index = min(len(self.history), max(0, index + (-1 if key in ("up", "\x10") else 1)))
-                    text = safe(self.history[index])[:8192] if index < len(self.history) else draft
+                    text = safe(self.history[index])[:brick.LIMITS["text_characters"]] if index < len(self.history) else draft
                     pos = len(text)
                 elif key in ("\x7f", "\b") and pos:
                     text, pos = text[: pos - 1] + text[pos:], pos - 1
@@ -433,9 +447,9 @@ class Console:
                         left, choices = self.complete(text[:pos], text[pos:])
                         if choices:
                             self.output(ERASE + safe("   ".join(choices[:60])) + "\r\n")
-                        if len(left) + len(text) - pos <= 8192:
+                        if len(left) + len(text) - pos <= brick.LIMITS["text_characters"]:
                             text, pos = left + text[pos:], len(left)
-                elif len(key) == 1 and key.isprintable() and len(text) < 8192:
+                elif len(key) == 1 and key.isprintable() and len(text) < brick.LIMITS["text_characters"]:
                     text = text[:pos] + key + text[pos:]
                     pos += 1
                 self.draw(text, pos)
@@ -472,8 +486,8 @@ class Console:
         with raw():
             yield lambda: read_input(0) in ("\x13", "\x03")
 
-    def submit(self, text):
-        reply = self.engine.run(text)
+    def submit(self, text, *, upload=None):
+        reply = self.engine.run(text, **({"upload": upload} if upload else {}))
         if self.host.exit:
             return 0
         if reply.get("schema") == "native.v1" and not self.ctx.gui:
@@ -498,6 +512,13 @@ class Console:
                     print("lintel:", reply["code"], file=sys.stderr)
                     return 1
         reply = brick.human_reply(self.engine, reply)
+        if (not self.ctx.gui and not sys.stdout.isatty() and reply.get("schema") == "text.v1"
+                and reply["status"] == "ok" and not reply.get("pending_changes")
+                and reply["steps"][-1]["directive"] in ("format as", "emit", "parse as", "parse input as", "show time")):
+            for row in reply["items"]:
+                sys.stdout.buffer.write(row["text"].encode("utf-8"))
+            sys.stdout.buffer.flush()
+            return 0
         # Plain foreground programs keep their two byte streams and exit
         # code when a Windows process calls Lintel. JSON always uses receipts.
         steps = reply["steps"]
@@ -518,7 +539,7 @@ class Console:
                     target.buffer.flush()
             return steps[0].get("exit") or 0
         with self.batch():
-            self.render(reply)
+            self.render(self.aliases.present(reply) if self.aliases else reply)
         if reply["status"] == "ok":
             return 0
         if not reply["steps"] and reply["status"] == "failed":

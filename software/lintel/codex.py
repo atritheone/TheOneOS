@@ -15,7 +15,7 @@ HOST_ARGS = ["--local", "--mcp", "--auto", "--host-managed"]
 SKILL = Path(__file__).resolve().parent / "skills/lintel/SKILL.md"
 
 
-def probe(exe, hosted=False):
+def probe(exe, hosted=False, aliases=False):
     with tempfile.TemporaryDirectory(prefix="Lintel-Codex-") as folder:
         work = Path(folder) / "project"
         work.mkdir()
@@ -24,7 +24,7 @@ def probe(exe, hosted=False):
         env = {k: v for k, v in os.environ.items() if not k.upper().startswith("LINTEL_")}
         env["LOCALAPPDATA"] = folder
         proc = subprocess.Popen(
-            [exe, *(HOST_ARGS if hosted else SERVER_ARGS)], cwd=work, env=env,
+            [exe, *(HOST_ARGS if hosted else SERVER_ARGS), *(["--aliases"] if aliases else [])], cwd=work, env=env,
             stdin=subprocess.PIPE, stdout=subprocess.PIPE
         )
         try:
@@ -65,6 +65,10 @@ def probe(exe, hosted=False):
             tools = send("tools/list", {}, 2)["tools"]
             if len(tools) != 1 or tools[0]["name"] != "brick" or tools[0]["annotations"]["readOnlyHint"]:
                 raise RuntimeError("Expected one write-capable Brick tool. Update Lintel first.")
+            if aliases:
+                names = json.loads(call("check directive 'open tier'", 16, reply="full"))["items"]
+                if names[0]["name"] != "ot":
+                    raise RuntimeError("The installed server did not select the shortest Brick alias.")
             call("read example.txt", 3)
             if hosted:
                 info = json.loads(call("show MCP capabilities", 4, reply="full"))["items"][0]
@@ -129,10 +133,13 @@ def replace(path, old, new):
         tmp.unlink(missing_ok=True)
 
 
-def registration(exe, old, remove, allow_tests=None, execution=None, background_seconds=None, host_managed=False):
+def registration(exe, old, remove, allow_tests=None, execution=None, background_seconds=None, host_managed=False,
+                 max_jobs=None, aliases=None):
     body = (old or b"").decode("utf-8-sig")
     before = tomllib.loads(body)
     current = before.get("mcp_servers", {}).get("lintel")
+    if current is not None and not isinstance(current, dict):
+        raise RuntimeError("Invalid Lintel registration. Review config.toml manually.")
     header = "# BEGIN Lintel managed MCP\n"
     end = "# END Lintel managed MCP\n"
 
@@ -141,7 +148,10 @@ def registration(exe, old, remove, allow_tests=None, execution=None, background_
             header + "[mcp_servers.lintel]\ncommand = " + json.dumps(str(exe), ensure_ascii=False)
             + "\nargs = " + json.dumps(args)
             + (f'\ndefault_tools_approval_mode = "writes"\ntools.{tool}.approval_mode = "prompt"\n'
-               if tool else "\n") + end
+               if tool else "\n")
+            # Some Codex versions append their explicit default to our block.
+            + ("enabled = true\n" if current and current.get("enabled") is True else "")
+            + end
         )
 
     def options(tests, mode):
@@ -149,6 +159,8 @@ def registration(exe, old, remove, allow_tests=None, execution=None, background_
                 *([f"--exec={mode}"] if mode != "off" else [])]
 
     prior = current.get("args", []) if current else []
+    if not isinstance(prior, list) or any(not isinstance(arg, str) for arg in prior):
+        raise RuntimeError("Invalid Lintel arguments. Review config.toml manually.")
     # New connections delegate approval to the host. Preserve a previous
     # restricted registration unless the user explicitly selects host management.
     hosted = host_managed or ((current is None or "--host-managed" in prior)
@@ -164,17 +176,28 @@ def registration(exe, old, remove, allow_tests=None, execution=None, background_
         if (not seconds.isascii() or not seconds.isdecimal() or len(seconds) > 5
                 or not 600 <= int(seconds) <= 86400):
             raise ValueError("Invalid managed Lintel background limit")
-    default = 7200 if hosted else 600
+    jobs_flag = "--max-jobs="
+    prior_jobs = next((x for x in prior if isinstance(x, str) and x.startswith(jobs_flag)), "")
+    if prior_jobs:
+        count = prior_jobs.removeprefix(jobs_flag)
+        if not count.isascii() or not count.isdecimal() or len(count) > 2 or not 1 <= int(count) <= 64:
+            raise ValueError("Invalid managed Lintel job limit")
+    default = 86400 if hosted else 600
     limit = prior_limit if background_seconds is None else (
         f"--background-seconds={background_seconds}" if background_seconds != default else "")
     args = HOST_ARGS if hosted else options(allow_tests, execution)
-    block = managed(args + ([limit] if limit else []), None if hosted else "brick")
+    jobs = prior_jobs if max_jobs is None else (
+        f"--max-jobs={max_jobs}" if max_jobs != (32 if hosted else 4) else "")
+    prior_aliases = "--aliases" in prior
+    alias_flag = "--aliases" if (prior_aliases if aliases is None else aliases) else ""
+    block = managed(args + [opt for opt in (limit, jobs, alias_flag) if opt], None if hosted else "brick")
     settings = tomllib.loads(block)["mcp_servers"]["lintel"]
     legacy = [managed(["--local", "--mcp", *options], "change") for options in ([], ["--compact"], ["--auto"])]
     previous = None
-    known = [managed(options(tests, mode) + ([prior_limit] if prior_limit else []), "brick")
+    prior_limits = [opt for opt in (prior_limit, prior_jobs, "--aliases" if prior_aliases else "") if opt]
+    known = [managed(options(tests, mode) + prior_limits, "brick")
              for tests in (False, True) for mode in ("off", "granted", "native")]
-    known.append(managed(HOST_ARGS + ([prior_limit] if prior_limit else []), None))
+    known.append(managed(HOST_ARGS + prior_limits, None))
     for candidate in [*known, *legacy]:
         if current == tomllib.loads(candidate)["mcp_servers"]["lintel"]:
             for form in (candidate, candidate.replace("\n", "\r\n")):
@@ -243,6 +266,22 @@ def skill_changes(codex, removing, check):
     return []
 
 
+def apply_changes(changes):
+    """Apply owned settings and skill files together, with optimistic concurrency checks."""
+    applied = []
+    try:
+        for path, old, new in changes:
+            replace(path, old, new)
+            applied.append((path, old, new))
+        if any(contents(path) != new for path, _, new in applied):
+            raise RuntimeError("Codex settings changed during verification.")
+    except BaseException:
+        for path, old, new in reversed(applied):
+            if contents(path) == new:
+                replace(path, new, old)
+        raise
+
+
 def configure(exe, args):
     codex = Path(os.environ.get("CODEX_HOME") or Path.home() / ".codex")
     conf = codex / "config.toml"
@@ -250,10 +289,11 @@ def configure(exe, args):
     if not args.remove_skill:
         old = contents(conf)
         new = registration(exe, old, args.remove, args.allow_tests, args.execution,
-                           args.background_seconds, args.host_managed)
+                           args.background_seconds, args.host_managed, args.max_jobs, args.aliases)
         if not args.remove:
             active = tomllib.loads(new.decode("utf-8-sig"))["mcp_servers"]["lintel"]["args"]
-            probe(exe, "--host-managed" in active)
+            probe(exe, "--host-managed" in active, "--aliases" in active)
+            print("Directive names -", "shortest aliases" if "--aliases" in active else "full")
             mode = ("native" if "--host-managed" in active else
                     next((flag.split("=")[1] for flag in active if flag.startswith("--exec=")), "off"))
             if "--host-managed" in active:
@@ -271,15 +311,7 @@ def configure(exe, args):
             raise RuntimeError("Codex integration missing or outdated. Run lintel --codex.")
         print("Brick registration is current.")
         return
-    applied = []
-    try:
-        for path, old, new in changes:
-            replace(path, old, new)
-            applied.append((path, old, new))
-    except BaseException:
-        for path, old, new in reversed(applied):
-            replace(path, new, old)
-        raise
+    apply_changes(changes)
     if removing and skills:
         try:
             (codex / "skills/lintel").rmdir()
@@ -306,7 +338,10 @@ def main(argv=None, default_exe=None):
                       help="opt in to approved project unittest runs via Brick")
     mode.add_argument("--deny-tests", action="store_false", dest="allow_tests", default=None,
                       help="disable project test execution via Brick")
+    parser.add_argument("--aliases", action=argparse.BooleanOptionalAction, default=None,
+                        help="prefer the shortest Brick aliases in Codex, or restore full names")
     parser.add_argument("--background-seconds", type=int, help="MCP background launch maximum (600 to 86400)")
+    parser.add_argument("--max-jobs", type=int, help="Maximum concurrent MCP jobs (1 to 64)")
     parser.add_argument("--exec", dest="execution", choices=("off", "granted", "native"),
                         help="enable user-level executable access, or disable it with off")
     parser.add_argument(
@@ -317,7 +352,9 @@ def main(argv=None, default_exe=None):
         parser.error("Use --host-managed without an execution override.")
     if args.background_seconds is not None and not 600 <= args.background_seconds <= 86400:
         parser.error("Choose a background limit from 600 to 86400 seconds.")
-    if (args.execution or args.background_seconds) and (args.remove or args.remove_skill):
+    if args.max_jobs is not None and not 1 <= args.max_jobs <= 64:
+        parser.error("Choose a job limit from 1 to 64.")
+    if (args.execution or args.background_seconds or args.max_jobs or args.aliases is not None) and (args.remove or args.remove_skill):
         parser.error("Cannot configure execution while removing the registration or skill.")
     exe = args.exe.resolve()
     try:

@@ -15,8 +15,9 @@ from pathlib import Path
 
 import windows_brick as brick
 from . import files
-from .execution import CONTROLS, Budget, ConsoleJob, Job, Resolver, result, verified
-from .files import pinned, translate
+from .execution import (CONTROLS, INPUT_CONTROLS, LAUNCH, Budget, ConsoleJob, Job, Resolver,
+                        detached, environment_block, identity, private_utf8, restore_console, result, verified)
+from .files import pinned
 from .storage import SYSTEM, k
 
 CLASSES = {
@@ -27,6 +28,19 @@ CLASSES = {
         "Win32_OperatingSystem",
         "TotalVisibleMemorySize FreePhysicalMemory TotalVirtualMemorySize FreeVirtualMemory",
     ),
+    "graphics": ("Win32_VideoController", "Name AdapterRAM DriverVersion CurrentHorizontalResolution CurrentVerticalResolution"),
+    "startup": ("Win32_StartupCommand", "Name Location User"),
+    "tasks": ("MSFT_ScheduledTask", "TaskName TaskPath State"),
+    "users": ("Win32_UserAccount", "Name Domain SID Disabled Lockout"),
+    "routes": ("MSFT_NetRoute", "InterfaceIndex DestinationPrefix NextHop RouteMetric AddressFamily"),
+    "neighbors": ("MSFT_NetNeighbor", "InterfaceIndex IPAddress LinkLayerAddress State"),
+    "profiles": ("MSFT_NetConnectionProfile", "Name InterfaceAlias InterfaceIndex NetworkCategory IPv4Connectivity IPv6Connectivity"),
+    "firewall": ("MSFT_NetFirewallProfile", "Name Enabled DefaultInboundAction DefaultOutboundAction"),
+    "volumes": ("MSFT_Volume", "DriveLetter FileSystem FileSystemLabel Size SizeRemaining HealthStatus"),
+    "partitions": ("MSFT_Partition", "DiskNumber PartitionNumber DriveLetter Size Offset IsBoot IsSystem"),
+    "adapters": ("MSFT_NetAdapter", "Name InterfaceDescription InterfaceIndex InterfaceOperationalStatus ReceiveLinkSpeed TransmitLinkSpeed"),
+    "addresses": ("MSFT_NetIPAddress", "InterfaceIndex InterfaceAlias IPAddress AddressFamily PrefixLength"),
+    "udp": ("MSFT_NetUDPEndpoint", "LocalAddress LocalPort OwningProcess"),
     "connections": (
         "MSFT_NetTCPConnection",
         "LocalAddress LocalPort RemoteAddress RemotePort State OwningProcess",
@@ -35,10 +49,95 @@ CLASSES = {
 PTR = c.c_void_p
 
 
-def cim(kind):
-    """Use IWbemServices directly. No user-provided WQL, remoting or method calls."""
-    if kind not in CLASSES:
-        raise brick.Fault("invalid_class")
+NAMESPACES = {
+    "tasks": r"ROOT\Microsoft\Windows\TaskScheduler",
+    "partitions": r"ROOT\Microsoft\Windows\Storage",
+    "volumes": r"ROOT\Microsoft\Windows\Storage",
+    **dict.fromkeys(("adapters", "addresses", "connections", "udp", "routes", "neighbors", "profiles", "firewall"),
+                    r"ROOT\StandardCimv2"),
+}
+
+
+def cim_value(auto, value, dtype):
+    """Copy a scalar or one-dimensional SAFEARRAY before VariantClear."""
+    vt = c.c_ushort.from_buffer(value).value
+    if vt in (0, 1):
+        return None
+    tag = vt & ~0x2000
+    scalar = {2: c.c_short, 3: c.c_long, 4: c.c_float, 5: c.c_double, 8: PTR, 11: c.c_short,
+              16: c.c_byte, 17: c.c_ubyte, 18: c.c_ushort, 19: c.c_ulong, 20: c.c_longlong, 21: c.c_ulonglong}
+    item = scalar.get(tag)
+    if item is None:
+        raise brick.Fault("unsupported_cim_type", "Select scalar properties or arrays of scalar values.")
+
+    def convert(raw):
+        if tag == 8:
+            if not raw:
+                return ""
+            raw = c.wstring_at(raw)
+            if dtype & 0xfff in (20, 21):
+                return int(raw)
+        if tag == 11:
+            return bool(raw)
+        if dtype & 0xfff == 19:
+            return raw & 0xffffffff
+        return raw
+
+    if not vt & 0x2000:
+        return convert(item.from_buffer(value, 8).value)
+    array = PTR.from_buffer(value, 8)
+    if not array:
+        return []
+    if auto.SafeArrayGetDim(array) != 1 or auto.SafeArrayGetElemsize(array) != c.sizeof(item):
+        raise brick.Fault("unsupported_cim_type")
+    low, high = c.c_long(), c.c_long()
+    if auto.SafeArrayGetLBound(array, 1, c.byref(low)) or auto.SafeArrayGetUBound(array, 1, c.byref(high)):
+        raise brick.Fault("cim_failed")
+    length = high.value - low.value + 1
+    if not 0 <= length <= 65536:
+        raise brick.Fault("limit_exceeded")
+    data = c.POINTER(item)()
+    if auto.SafeArrayAccessData(array, c.byref(data)):
+        raise brick.Fault("cim_failed")
+    try:
+        return [convert(data[i]) for i in range(length)]
+    finally:
+        auto.SafeArrayUnaccessData(array)
+
+
+def cim(kind, fields=None, namespace=None):
+    """Read local WMI properties. Accept identifiers, never WQL text, methods or remote hosts."""
+    local_users = fields is None and kind.casefold() == "users"
+    if fields is None:
+        kind = kind.casefold()
+        if kind not in CLASSES:
+            raise brick.Fault("invalid_class", "Use help 'read windows system' for available views.")
+        name, columns = CLASSES[kind]
+        namespace = NAMESPACES.get(kind, r"ROOT\CIMV2")
+        fields = columns.split()
+    else:
+        name = kind
+        namespace = (namespace or r"ROOT\CIMV2").replace("/", "\\")
+        fields = [key for f in fields for key in re.split(r"[\s,]+", f.strip()) if key]
+        if (not re.fullmatch(r"[A-Za-z][A-Za-z_0-9]{0,127}", name)
+                or not re.fullmatch(r"(?i)root(?:\\[a-z0-9_]{1,64}){1,8}", namespace)):
+            raise brick.Fault("invalid_class", "Use a local class name and a namespace such as ROOT/CIMV2.")
+        # Enumerating this provider can start MSI repair operations.
+        if name.casefold() == "win32_product":
+            raise brick.Fault("unsupported_class", "Use the uninstall registry keys to list installed products.")
+        if (not 1 <= len(fields) <= 64 or len({key.casefold() for key in fields}) != len(fields)
+                or any(not re.fullmatch(r"[A-Za-z][A-Za-z_0-9]{0,127}", key) for key in fields)):
+            raise brick.Fault("invalid_field", "Select up to 64 distinct CIM property names.")
+    try:
+        yield from cim_rows(name, fields, namespace, local_users=local_users)
+    except OSError as exc:
+        code = (getattr(exc, "winerror", 0) or 0) & 0xffffffff
+        reason = {0x80041010: "invalid_class", 0x8004100e: "invalid_namespace", 0x80041017: "invalid_field",
+                  0x80041002: "invalid_field", 0x80041003: "access_denied", 0x80070005: "access_denied"}
+        raise brick.Fault(reason.get(code, "cim_failed"), f"{name} in {namespace} - 0x{code:08X}") from None
+
+
+def cim_rows(name, fields, namespace, *, local_users=False):
     ole, auto = c.OleDLL("ole32"), c.WinDLL("oleaut32")
     auto.SysAllocString.restype = PTR
 
@@ -72,14 +171,14 @@ def cim(kind):
             c.byref(locator),
         )
         stack.callback(release, locator)
-        namespace = r"ROOT\StandardCimv2" if kind == "connections" else r"ROOT\CIMV2"
         method(locator, 3, PTR, PTR, PTR, PTR, c.c_long, PTR, PTR, PTR)(
             locator, string(namespace), None, None, None, 128, None, None, c.byref(services)
         )
         stack.callback(release, services)
         ole.CoSetProxyBlanket(services, 10, 0, None, 3, 3, None, 0)
-        name, fields = CLASSES[kind]
-        query = "SELECT " + fields.replace(" ", ",") + " FROM " + name
+        query = "SELECT " + ",".join(fields) + " FROM " + name
+        if local_users:
+            query += " WHERE LocalAccount = TRUE"
         method(services, 20, PTR, PTR, c.c_long, PTR, PTR)(
             services, string("WQL"), string(query), 0x30, None, c.byref(rows)
         )
@@ -90,33 +189,20 @@ def cim(kind):
             code = advance(rows, 3000, 1, c.byref(obj), c.byref(count))
             if code == 1 and not count.value:
                 return
-            if code != 0 or count.value != 1:
-                raise brick.Fault("timed_out" if code == 0x40004 else "cim_failed")
+            if code == 0x40004:
+                raise brick.Fault("timed_out", status="timed_out")
+            if code < 0:
+                raise c.WinError(code)
+            if code or count.value != 1:
+                raise brick.Fault("cim_failed", f"{name} - 0x{code:08X}")
             record = {}
             try:
                 get = method(obj, 4, c.c_wchar_p, c.c_long, PTR, PTR, PTR)
-                for field in fields.split():
+                for field in fields:
                     value, dtype = c.create_string_buffer(24), c.c_long()
                     get(obj, field, 0, value, c.byref(dtype), None)
                     try:
-                        vt = c.c_ushort.from_buffer(value).value
-                        if vt in (0, 1):
-                            v = None
-                        elif vt == 8:
-                            v = c.wstring_at(PTR.from_buffer(value, 8))
-                            if dtype.value in (20, 21):
-                                v = int(v)
-                        elif vt in (2, 3, 17, 18, 19):
-                            v = (
-                                {2: c.c_short, 3: c.c_long, 17: c.c_ubyte, 18: c.c_ushort, 19: c.c_ulong}[vt]
-                                .from_buffer(value, 8)
-                                .value
-                            )
-                            if dtype.value == 19:
-                                v &= 0xFFFFFFFF
-                        else:
-                            raise brick.Fault("unsupported_cim_type")
-                        record[field] = v
+                        record[field] = cim_value(auto, value, dtype.value)
                     finally:
                         auto.VariantClear(value)
             finally:
@@ -214,8 +300,78 @@ def apply(host, name, args):
 # Windows information and actions
 
 
+def permissions(ctx, value, entries):
+    """Read security from the pinned object. Do not resolve SIDs over a network."""
+    adv = c.WinDLL("advapi32", use_last_error=True)
+    path = ctx.resolve(value)
+    owner, group, acl, descriptor = (PTR() for _ in range(4))
+
+    def converted(fn, *args, length=False):
+        text = c.c_wchar_p()
+        if not fn(*args, c.byref(text), *([None] if length else [])):
+            raise c.WinError(c.get_last_error())
+        try:
+            return text.value
+        finally:
+            k.LocalFree(c.cast(text, PTR))
+
+    def sid(pointer):
+        return converted(adv.ConvertSidToStringSidW, pointer) if pointer else None
+
+    with ExitStack() as stack:
+        stack.enter_context(pinned(path))
+        handle = files.handle(path, 0x20000 | 0x80)  # READ_CONTROL | FILE_READ_ATTRIBUTES
+        stack.callback(k.CloseHandle, handle)
+        files.check_handle(handle)
+        code = adv.GetSecurityInfo(PTR(handle), 1, 7, c.byref(owner), c.byref(group), c.byref(acl), None,
+                                   c.byref(descriptor))
+        if code:
+            raise c.WinError(code)
+        stack.callback(k.LocalFree, descriptor)
+        info = (c.c_ulong * 3)()
+        if acl and not adv.GetAclInformation(acl, info, c.sizeof(info), 2):
+            raise c.WinError(c.get_last_error())
+        if not entries:
+            yield dict(path=ctx.display(path), owner=sid(owner), group=sid(group),
+                       entries=info[0] if acl else None,
+                       sddl=converted(adv.ConvertSecurityDescriptorToStringSecurityDescriptorW, descriptor, 1, 7, length=True))
+            return
+        if not acl:
+            raise brick.Fault("null_acl", "This object has a null DACL. Read the security descriptor instead.")
+        for index in range(info[0]):
+            ace = PTR()
+            if not adv.GetAce(acl, index, c.byref(ace)):
+                raise c.WinError(c.get_last_error())
+            kind, flags = c.string_at(ace, 2)
+            size = c.c_ushort.from_address(ace.value + 2).value
+            principal = None
+            # Simple allow/deny entries store the trustee at byte 8. Object
+            # and conditional entries have different layouts. Keep their type
+            # and raw bytes so they cannot be mistaken for simple grants.
+            if kind in (0, 1) and size >= 16 and 16 + 4 * c.c_ubyte.from_address(ace.value + 9).value <= size:
+                principal = sid(PTR(ace.value + 8))
+            yield dict(index=index, type={0: "allow", 1: "deny"}.get(kind, str(kind)),
+                       inherited=bool(flags & 0x10), flags=flags, sid=principal,
+                       mask=c.c_ulong.from_address(ace.value + 4).value if size >= 8 else None,
+                       **({} if principal else {"raw": c.string_at(ace, size).hex()}))
+
+
+PRIVATE_FIELD = re.compile("pass|secret|token|credential|private|key|auth|cookie|connection.?string|signature", re.I)
+
+
 def inventory(name, a):
-    if name == "list windows processes":
+    if name == "read windows cim":
+        yield from cim(a["kind"], a["fields"], a.get("namespace"))
+    elif name == "list windows processes" and a.get("details"):
+        fields = ("ProcessId ParentProcessId Name ThreadCount HandleCount WorkingSetSize PrivatePageCount "
+                  "KernelModeTime UserModeTime ExecutablePath CreationDate").split()
+        for row in cim("Win32_Process", fields):
+            cpu = (row["UserModeTime"], row["KernelModeTime"])
+            yield dict(pid=row["ProcessId"], parent=row["ParentProcessId"], name=row["Name"],
+                       threads=row["ThreadCount"], handles=row["HandleCount"], working_bytes=row["WorkingSetSize"],
+                       private_bytes=row["PrivatePageCount"], cpu_seconds=sum(cpu) / 10_000_000 if None not in cpu else None,
+                       path=row["ExecutablePath"], created=row["CreationDate"])
+    elif name == "list windows processes":
         class Entry(c.Structure):
             _fields_ = [
                 ("size", c.c_uint),
@@ -309,20 +465,32 @@ def inventory(name, a):
             if k.GetDriveTypeW(root) == 3:
                 total, used, free = shutil.disk_usage(root)
                 yield dict(drive=root[:2], total=total, used=used, free=free)
-    elif name == "read windows registry":
+    elif name in ("read windows registry", "list windows registry keys in"):
         hive, _, key = a["key"].replace("\\", "/").partition("/")
+        hive = hive.upper()
         if hive not in ("HKCU", "HKLM") or not key:
             raise brick.Fault("invalid_key")
         with winreg.OpenKey(
             winreg.HKEY_CURRENT_USER if hive == "HKCU" else winreg.HKEY_LOCAL_MACHINE,
             key.replace("/", "\\"),
         ) as h:
-            count = winreg.QueryInfoKey(h)[1]
+            if name == "list windows registry keys in":
+                count = winreg.QueryInfoKey(h)[0]
+                if count > 8192:
+                    raise brick.Fault("limit_exceeded")
+                for i in range(count):
+                    yield dict(name=winreg.EnumKey(h, i))
+                return
+            count = 1 if "value" in a else winreg.QueryInfoKey(h)[1]
             if count > 2048:
                 raise brick.Fault("limit_exceeded")
             for i in range(count):
-                field, value, kind = winreg.EnumValue(h, i)
-                if re.search("pass|secret|token|credential|private|key|auth|cookie", field, re.I):
+                if "value" in a:
+                    field = a["value"]
+                    value, kind = winreg.QueryValueEx(h, field)
+                else:
+                    field, value, kind = winreg.EnumValue(h, i)
+                if PRIVATE_FIELD.search(field):
                     value = "[redacted]"
                 if isinstance(value, bytes):
                     value = f"[{len(value)} bytes]"
@@ -331,33 +499,48 @@ def inventory(name, a):
         import xml.etree.ElementTree as xml
 
         count = a.get("last", 20)
-        if not 1 <= count <= 100 or a["channel"] not in (
-            "System",
-            "Application",
-            "Setup",
-        ):
+        if (not 1 <= count <= 1000 or a.get("event", 0) > 65535
+                or not re.fullmatch(r"[a-zA-Z0-9_][a-zA-Z0-9_. +\-]*(?:/[a-zA-Z0-9_. +\-]+)?", a["channel"])
+                or len(a["channel"]) > 255):
             raise brick.Fault("invalid_arguments")
+        filters = []
+        if "event" in a:
+            filters.append(f"EventID={a['event']}")
+        if "provider" in a:
+            if not re.fullmatch(r"[A-Za-z0-9_ .+()/:\-]{1,255}", a["provider"]):
+                raise brick.Fault("invalid_provider")
+            filters.append(f"Provider[@Name='{a['provider']}']")
         data = subprocess.check_output(
             [
                 SYSTEM / "wevtutil.exe",
                 "qe",
                 a["channel"],
                 "/rd:true",
-                "/f:xml",
+                "/uni:true",
+                *(["/q:*[System[" + " and ".join(filters) + "]]"] if filters else []),
+                "/f:RenderedXml" if a.get("details") else "/f:xml",
                 "/e:Events",
                 f"/c:{count}",
             ],
             stdin=subprocess.DEVNULL,
             stderr=subprocess.PIPE,
             timeout=15,
+            creationflags=subprocess.CREATE_NO_WINDOW,
         )
         for event in xml.fromstring(data):
             row = event.find("{*}System")
+            details = {}
+            if a.get("details"):
+                details = dict(record=row.findtext("{*}EventRecordID"), computer=row.findtext("{*}Computer"),
+                               message=event.findtext("{*}RenderingInfo/{*}Message"),
+                               data=[dict(name=item.get("Name"), value=item.text)
+                                     for item in event.findall("{*}EventData/{*}Data")])
             yield dict(
                 id=int(row.findtext("{*}EventID")),
                 level=row.findtext("{*}Level"),
                 provider=row.find("{*}Provider").get("Name"),
                 time=row.find("{*}TimeCreated").get("SystemTime"),
+                **details,
             )
     else:
         raise brick.Fault("provider_unavailable")
@@ -370,6 +553,9 @@ class Host:
         self.console = False
         self.resolver = Resolver()
         self.budget = Budget()
+        self.max_jobs = 32
+        self.background_seconds = 86400
+        self.console_page = None
         self.jobs = {}
 
     def prune(self, reserve=False):
@@ -392,6 +578,8 @@ class Host:
             job.stop()
             if job.done.wait(3) and hasattr(job, "close"):
                 job.close()
+        restore_console(self.console_page)
+        self.console_page = None
 
     def invoke(self, name, a):
         if name in ("stop windows process", "set windows registry"):
@@ -401,32 +589,41 @@ class Host:
                 raise brick.Fault("execution_disabled", status="denied")
             return result([dict(name=tool, path=str(path)) for tool, path in self.resolver.grants.items()],
                           mode=self.resolver.mode)
-        if name == "launch windows":
-            exe, expected = a["_resolved"]
-            _, _, path = translate(self.volumes, a["path"])
+        if name in LAUNCH:
+            plan = a["_resolved"]
+            path = plan.cwd
             self.prune(reserve=True)
-            if sum(not j.done.is_set() for j in self.jobs.values()) >= 4:
-                raise brick.Fault("job_limit")
+            if not a.get("detached") and sum(not j.done.is_set() for j in self.jobs.values()) >= self.max_jobs:
+                raise brick.Fault("job_limit", f"All {self.max_jobs} job slots are occupied. Wait for an operation.")
             front = a.get("front", False)
             if front and (not self.console or a.get("behind")):
                 raise brick.Fault("interactive_console_required")
-            with pinned(path), verified(exe, expected):
-                if not path.is_dir():
-                    raise brick.Fault("not_a_tier")
-                if front:
-                    job = ConsoleJob(exe, a.get("arguments", []), path, brick.seconds(a, 60), a["size"])
-                    self.jobs[job.id] = job
-                    return job.report()
+            with ExitStack() as pins:
+                pins.enter_context(pinned(path))
+                for target, expected in plan.pins:
+                    pins.enter_context(verified(target, expected))
+                if not path.is_dir() or identity(path)[:2] != plan.cwd_key:
+                    raise brick.Fault("invalid_working_directory", "The working directory changed. Resolve it again.")
                 try:
-                    duration = brick.seconds(a, 60, maximum=brick.duration_limit(self, name, a))
-                    job = Job(exe, a.get("arguments", []), path, duration,
-                              self.resolver.env, self.budget)
+                    if a.get("detached"):
+                        return detached(plan)
+                    if front:
+                        job = ConsoleJob(plan.exe, plan.argv, path, brick.seconds(a, 60), a["size"],
+                                         environment=environment_block(plan.env), line=plan.line)
+                        self.jobs[job.id] = job
+                        return job.report()
+                    if self.console_page is None:
+                        self.console_page = private_utf8()
+                    maximum = brick.duration_limit(self, name, a)
+                    duration = brick.seconds(a, maximum if a.get("behind") else 60, maximum=maximum)
+                    job = Job(plan, duration, self.budget, data=a.get("_input", b""),
+                              open_input=a.get("open_input", False), interactive=a.get("interactive", False),
+                              encoding=a.get("encoding", "auto"), private_console=bool(self.console_page))
                 except OSError as exc:
                     code = {740: "elevation_required", 5: "access_denied", 193: "unsupported_executable_type"}
                     raise brick.Fault(code.get(exc.winerror, "launch_failed"), str(exc)) from exc
             self.jobs[job.id] = job
-            # Even an immediately completed background launch must return its operation ID.
-            return job.report(not a.get("behind"), details=bool(a.get("behind")))
+            return job.report(details=True)
         if name == "stop operation":
             self.jobs[a["target"]].stop()
             return result()
@@ -521,10 +718,13 @@ class Native:
         if limit:
             limit = Path(limit).resolve(strict=True)
         if limit:
-            paths = [args[f] for f in ("path", "target", "scratch") if f in args]
+            # The poll and terminal targets are operation IDs, not paths.
+            fields = () if op in ("poll_job", "console_io") else ("path", "target", "scratch")
+            paths = [args[f] for f in fields if f in args]
             paths.extend(args.get("records", {}))
-            if op == "windows" and args.get("name") == "launch windows":
-                paths.append(args["args"]["path"])
+            if op == "windows" and args.get("name") in LAUNCH:
+                if not args["args"]["_resolved"].cwd.is_relative_to(limit):
+                    raise PermissionError()
             for name in paths:
                 if not files.translate(volumes, name)[2].is_relative_to(limit):
                     raise PermissionError()
@@ -583,6 +783,12 @@ class Native:
         elif op == "verify":
             value = files.verify(volumes, args["records"])
         elif op == "windows":
+            if args["name"] in LAUNCH:
+                # Re-authorise the mount, project and location. The optimised
+                # file reader's fixed NTFS volumes do not include tier 1.
+                request = args["args"]
+                if self.ctx.resolve(request["path"]) != request["_resolved"].cwd:
+                    raise brick.Fault("invalid_working_directory")
             value = host.invoke(args["name"], args["args"])
         else:
             raise ValueError("unsupported operation")
@@ -634,13 +840,16 @@ class Native:
         job = self.host.jobs.get(target)
         if not job or not hasattr(job, "finished"):
             raise brick.Fault("unknown_operation")
+        if name in INPUT_CONTROLS:
+            data = brick.input_bytes(ctx, args.get("base64")) if name == "send input to" else b""
+            return job.control(name, args, data)
         if name == "stop operation":
             job.stop()
         if name in ("wait for", "follow log", "stop operation"):
             end = time.monotonic() + brick.seconds(args)
             while not job.done.is_set() and time.monotonic() < end:
                 ctx.tick()
-                if name == "follow log" and job.length != job.offset:
+                if name == "follow log" and job.has_output():
                     break
                 if (name != "stop operation" and getattr(ctx, "yield_foreground", None)
                         and ctx.yield_foreground()):
@@ -650,58 +859,121 @@ class Native:
             return job.logs(ctx, args, follow=name == "follow log")
         return brick.Result(**job.report(details=name == "operation details"))
 
+    def stdout(self, key):
+        if not key.startswith("WIN"):
+            return brick.job_output(self.ctx, brick.lookup_job(self.ctx, key))
+        self.host.prune()
+        job = self.host.jobs.get(key)
+        if not job:
+            raise brick.Fault("unknown_operation")
+        if not job.done.is_set() or job.truncated or job.feed and job.feed.incomplete:
+            raise brick.Fault("incomplete_output", "Wait for complete stdout before piping.")
+        return job.read("stdout", 0, job.length["stdout"])
+
+    def launch(self, ctx, step, args, incoming):
+        if getattr(ctx, "one_shot", False) and args.get("behind"):
+            raise brick.Fault("session_required", "Keep a session open for background jobs or use detached.")
+        if hasattr(ctx, "connector_policy"):
+            # Every program in a chain must have been authorised before the first
+            # process starts. Never reuse a prepared launch for a different step.
+            prepared = getattr(ctx, "prepared_launches", {}).pop(id(step), None)
+            if not prepared or prepared[0] is not step or getattr(ctx, "disconnected", False):
+                raise brick.Fault("launch_not_authorised", status="denied")
+            plan = prepared[1]
+        else:
+            plan = self.host.resolver.prepare(ctx, args)
+        request = dict(args, _resolved=plan, path=ctx.display(plan.cwd))
+        if args.get("front"):
+            if not ctx.gui:
+                raise brick.Fault("interactive_console_required", "Use interactive for a managed terminal.")
+            return self.console_job(ctx, request)
+        if step.name == "pipe to":
+            if ctx.incoming_job:
+                request["_input"] = self.stdout(ctx.incoming_job)
+            else:
+                request["_input"] = brick.pipe_records(ctx, incoming, brick.LIMITS["output"])
+        elif "source_job" in args:
+            request["_input"] = self.stdout(args["source_job"])
+        elif "input" in args:
+            request["_input"] = ctx.read(ctx.resolve(args["input"]), brick.LIMITS["file"])
+        elif args.get("attached"):
+            data = brick.input_bytes(ctx, args.get("base64"))
+            if args.get("interactive") and not args.get("base64"):
+                data = data.replace(b"\r\n", b"\r").replace(b"\n", b"\r")
+            request["_input"] = data
+        targets = brick.job_targets(ctx, args)
+        ctx.verify()
+        launched = self.call("windows", name=step.name, args=request)
+        if args.get("behind") or args.get("detached"):
+            return brick.Result(**launched)
+        target = launched["items"][0]["id"]
+        try:
+            while True:
+                ctx.tick()
+                job = self.call("poll_job", target=target)
+                if job is not None:
+                    break
+                if not targets and getattr(ctx, "yield_foreground", None) and ctx.yield_foreground():
+                    return brick.Result(**self.host.jobs[target].report(details=True))
+        except brick.Fault:
+            self.host.jobs[target].stop("cancelled")
+            raise
+        result = brick.Result(**job)
+        if targets and not result.data.get("truncated"):
+            obj = self.host.jobs[target]
+            brick.save_job_output(ctx, result, targets, lambda s: obj.read(s, 0, obj.length[s]), "launch windows")
+        return result
+
     def provide(self, ctx, step, args, incoming):
         name = step.name
         ctx.native_page = self.host.page
+        if name == "read windows permissions for":
+            return brick.result(permissions(ctx, args["path"], args.get("entries")))
+        if name == "list windows environment names":
+            return brick.result(dict(name=key, inherited=key in self.host.resolver.env) for key in sorted(os.environ))
+        if name == "read windows environment":
+            key = args["variable"].upper()
+            if not key or "=" in key or len(key) > 32767:
+                raise brick.Fault("invalid_environment")
+            value = os.environ.get(key)
+            return brick.result([dict(name=key, defined=value is not None, inherited=key in self.host.resolver.env,
+                                      value="[redacted]" if value and PRIVATE_FIELD.search(key) else value)])
         if name == "find windows tool":
-            exe, _, _ = self.host.resolver.prepare(ctx, args)
-            return brick.result([dict(name=exe.stem, path=str(exe))], "resolved")
-        if step.spec.family == "windows":
-            request = dict(args)
-            if name == "launch windows":
-                if hasattr(ctx, "connector_policy"):
-                    prepared = getattr(ctx, "prepared_launch", None)
-                    if not prepared or prepared[0] is not step or getattr(ctx, "disconnected", False):
-                        raise brick.Fault("launch_not_authorised", status="denied")
-                    exe, cwd, expected = prepared[1]
-                    ctx.prepared_launch = None
-                else:
-                    exe, cwd, expected = self.host.resolver.prepare(ctx, args)
-                request["_resolved"] = (exe, expected)
-                if args.get("front") and (not ctx.gui or args.get("behind")):
-                    raise brick.Fault("interactive_console_required")
-                request["path"] = ctx.display(cwd)
-                if args.get("front"):
-                    return self.console_job(ctx, request)
-                if not args.get("behind"):
-                    launched = self.call("windows", name=name, args={**request, "behind": True})
-                    target = launched["items"][0]["id"]
-                    try:
-                        while True:
-                            ctx.tick()
-                            job = self.call("poll_job", target=target)
-                            if job is not None:
-                                return brick.Result(**job)
-                            if getattr(ctx, "yield_foreground", None) and ctx.yield_foreground():
-                                return brick.Result(**self.host.jobs[target].report(details=True))
-                    except brick.Fault:
-                        self.host.jobs[target].stop("cancelled")
-                        raise
-            return brick.Result(**self.call("windows", name=name, args=request))
+            plan = self.host.resolver.prepare(ctx, args)
+            row = dict(name=plan.tool.stem, path=str(plan.tool))
+            if plan.exe != plan.tool:
+                row["host"] = str(plan.exe)
+            return brick.result([row], "resolved")
+        if (name in LAUNCH or name == "run") and not args.get("detached") and hasattr(ctx, "connector_policy"):
+            # A session's job limit includes both Windows and isolated jobs.
+            active = sum(not j.done.is_set() for j in self.host.jobs.values())
+            if ctx.jobs:
+                active += sum(r["state"] == "running" for r in ctx.host.operations.records())
+            if active >= self.host.max_jobs:
+                raise brick.Fault("job_limit", f"All {self.host.max_jobs} job slots are occupied. Wait for an operation.")
+        if name in LAUNCH:
+            return self.launch(ctx, step, args, incoming)
+        if step.spec.family == "windows" and name not in CONTROLS:
+            if step.spec.effect == "read" and name not in ("list windows tools", "find windows tool"):
+                # Pull only as many records as the query consumes. This also
+                # allows cancellation while enumerating large CIM classes.
+                return brick.result(inventory(name, args))
+            return brick.Result(**self.call("windows", name=name, args=dict(args)))
         if name == "session operations" and (hasattr(ctx, "connector_policy") or self.host.jobs):
             self.host.prune()
             rows = [j.report(details=True)["items"][0] for j in self.host.jobs.values() if hasattr(j, "finished")]
-            if not hasattr(ctx, "connector_policy"):
+            if not hasattr(ctx, "connector_policy") or ctx.jobs:
                 rows.extend(brick.job_request(ctx, "list")["jobs"])
             return brick.result(rows, "operations")
         if name in CONTROLS or name == "read its log":
             target = args.get("target")
             if name == "read its log" or args.get("it"):
-                if len(incoming) == 1:
-                    target = incoming[0].get("id")
-            if str(target).startswith("WIN") or hasattr(ctx, "connector_policy"):
+                target = ctx.incoming_job or (incoming[0].get("id") if len(incoming) == 1 else None)
+            if str(target).startswith("WIN"):
                 return self.operation(ctx, name, target, args)
-        if "complete_lines" in args:
+            if hasattr(ctx, "connector_policy") and target not in ctx.jobs:
+                raise brick.Fault("unknown_operation")
+        if "complete_lines" in args or name == "search" and getattr(ctx, "subset_search", False):
             return NotImplemented
         if (
             not getattr(ctx, "read_to_value", False)

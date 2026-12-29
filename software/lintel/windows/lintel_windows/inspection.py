@@ -7,6 +7,7 @@ import copy
 import difflib
 import json
 import re
+import threading
 import time
 from collections import Counter, OrderedDict, defaultdict, deque
 from fnmatch import fnmatchcase
@@ -41,12 +42,13 @@ def expressions(node):
 
 
 class SourcePool:
-    """Request-local bytes. Independent MCP branches run serially."""
+    """Bounded request-local bytes shared by independent read branches."""
     limit = 8 * 1024 * 1024
 
     def __init__(self, index, batch=False):
         self.index = index
         self.entries = OrderedDict()
+        self.lock = threading.Lock()
         self.size = 0
         self.batch = batch
         self.last_scan = None
@@ -54,8 +56,9 @@ class SourcePool:
     def scan(self, ctx, name, args, provider):
         """Share one exhausted, verified scan between adjacent projections."""
         key = name, brick.encode(sorted((k, v) for k, v in args.items() if k not in brick.SEARCH_PROJECTIONS))
-        if self.last_scan and self.last_scan[0] == key:
-            _, rows, code, schema, data, versions = self.last_scan
+        cached = self.last_scan
+        if cached and cached[0] == key:
+            _, rows, code, schema, data, versions = cached
             ctx.tick()
             ctx.recheck(versions)
             for path, stamp in versions.items():
@@ -87,21 +90,23 @@ class SourcePool:
     def put(self, ctx, path, raw):
         if len(raw) > self.limit:
             return
-        if path in self.entries:
-            self.size -= len(self.entries.pop(path)[1])
-        while self.entries and (self.size + len(raw) > self.limit or len(self.entries) >= 256):
-            self.size -= len(self.entries.popitem(last=False)[1][1])
-        self.entries[path] = ctx.versions[path], raw
-        self.size += len(raw)
+        with self.lock:
+            if path in self.entries:
+                self.size -= len(self.entries.pop(path)[1])
+            while self.entries and (self.size + len(raw) > self.limit or len(self.entries) >= 256):
+                self.size -= len(self.entries.popitem(last=False)[1][1])
+            self.entries[path] = ctx.versions[path], raw
+            self.size += len(raw)
 
     def get(self, ctx, path):
-        if path not in self.entries:
-            return None
+        with self.lock:
+            if path not in self.entries:
+                return None
+            stamp, raw = self.entries[path]
+            self.entries.move_to_end(path)
         ctx.tick()
-        stamp, raw = self.entries[path]
         ctx.record(path, stamp)
         ctx.recheck({path: stamp})
-        self.entries.move_to_end(path)
         return raw
 
 

@@ -623,16 +623,21 @@ HELP = """Lintel    The One OS on Windows
   lintel session --jsonl                    Keep a Brick session open over stdin/stdout
   lintel --status                          Show the system, mounted drives and providers
   lintel 'list windows tools'              Show explicitly granted Windows programs
-  lintel --exec=native launch git with status   Run a Windows executable with user rights
+  lintel --exec=native launch python with '--version'   Run a Windows program
+  lintel --exec=native launch node with '-' with input from script.js
   lintel --version                         Show versions of The One OS and Python
   lintel --shutdown                        Stop only Lintel workers
 
 Use --local first to ignore media containing The One OS, or --usb [D:] to require it.
 Use --here for the caller's current directory. --json is an alias for execute.
   lintel --codex                           Register Brick and the Lintel skill (--help for options)
-  lintel --local --mcp [--auto|--compact] [--host-managed|--allow-writes] [--allow-tests] [--exec=off|granted|native] [--background-seconds=N]
+  lintel --local --mcp [--auto|--compact] [--host-managed|--allow-writes] [--allow-tests] [--exec=off|granted|native] [--background-seconds=N] [--max-jobs=N] [--aliases]
+  lintel --aliases help search            Prefer the shortest Brick aliases (normally off)
+  lintel --no-aliases                     Use full names for this session
+  lintel --codex --aliases                Save aliases for Codex. Use --no-aliases to switch back.
   --exec=MODE precedes standalone directives. Default granted for local use, off for MCP.
 
+Use with input to read piped stdin as data for one launch. Use from input for a file edit.
 With piped stdin and no directive, each line is a Brick directive.
 Inside Brick, enter help, list drives or help run. Press Ctrl+D to leave."""
 
@@ -683,6 +688,7 @@ def status(engine):
         "shell": "Brick",
         "windows": host.windows.features if host.windows else None,
         "execution": host.windows.host.resolver.mode,
+        "aliases": bool(getattr(ctx, "aliases", None)),
         "one_os": host.OSVERSION,
         "python": release["python"],
         "runtime": "windows-native",
@@ -706,7 +712,22 @@ def run(drives, current, args, channel, language=None):
     if args == ["--version"]:
         print(f"Lintel · The One OS {release['version']} · Brick · Python {release['python']}")
         return 0
+    # Only parse options in Lintel's own prefix. A program can take --aliases as a literal argument.
+    selected = []
+    prefix = []
+    args = list(args)
+    while args and (args[0] in ("--aliases", "--no-aliases") or args[0].startswith("--exec=")):
+        flag = args.pop(0)
+        (prefix if flag.startswith("--exec=") else selected).append(flag)
     mcp = args[:1] == ["--mcp"]
+    if mcp:
+        selected += [s for s in args if s in ("--aliases", "--no-aliases")]
+        args = ["--mcp", *prefix, *(s for s in args[1:] if s not in ("--aliases", "--no-aliases"))]
+    else:
+        args = prefix + args
+    if len(selected) > 1 or len(prefix) > 1:
+        raise Fault("invalid_arguments", "Choose each option once.")
+    aliases = selected == ["--aliases"] if selected else not mcp and release.get("aliases", False)
     execution = "off" if mcp else "granted"
     flags = [x for x in (args[1:] if mcp else args[:1]) if x.startswith("--exec=")]
     if flags:
@@ -722,7 +743,9 @@ def run(drives, current, args, channel, language=None):
             if flags or "--allow-tests" in args or "--allow-writes" in args:
                 raise Fault("invalid_arguments", "Use --host-managed without separate permission flags.")
             channel.host.resolver.mode = execution = "native"
-            channel.host.background_seconds = 7200
+        else:
+            channel.host.background_seconds = 600
+            channel.host.max_jobs = 4
         limits = [x for x in args[1:] if x.startswith("--background-seconds=")]
         if limits:
             value = limits[0].partition("=")[2]
@@ -731,12 +754,19 @@ def run(drives, current, args, channel, language=None):
                 raise Fault("invalid_arguments", "Use --background-seconds=600 to 86400.")
             channel.host.background_seconds = int(value)
             args = [x for x in args if x not in limits]
+        jobs = [x for x in args[1:] if x.startswith("--max-jobs=")]
+        if jobs:
+            value = jobs[0].partition("=")[2]
+            if len(jobs) != 1 or not re.fullmatch(r"[0-9]{1,2}", value) or not 1 <= int(value) <= 64:
+                raise Fault("invalid_arguments", "Use --max-jobs=1 to 64.")
+            channel.host.max_jobs = int(value)
+            args.remove(jobs[0])
         allow_writes = host_managed or "--allow-writes" in args
         allow_tests = host_managed or "--allow-tests" in args
         options = [x for x in args[1:] if x not in ("--allow-writes", "--allow-tests", "--host-managed")]
         if len(set(args)) != len(args) or options not in ([], ["--compact"], ["--auto"]):
             raise Fault("invalid_arguments", "Use --mcp [--auto|--compact] [--allow-writes] [--allow-tests] "
-                        "[--exec=MODE] [--background-seconds=N]")
+                        "[--exec=MODE] [--background-seconds=N] [--max-jobs=N] [--aliases]")
         mode, start, words = "mcp", translate(drives, current), []
     else:
         mode, start, words = ("status", "1/", []) if args == ["--status"] else configure(args, current, drives)
@@ -746,7 +776,14 @@ def run(drives, current, args, channel, language=None):
     if lang.digest != release["catalogue"]:
         raise Fault("catalogue_mismatch")
     ctx = LintelContext(host=host, language=lang, gui=mode == "interactive")
+    if aliases:
+        from .output import DirectiveAliases
+        ctx.aliases = DirectiveAliases(lang)
     channel.ctx = ctx
+    ctx.background_seconds = channel.host.background_seconds
+    ctx.one_shot = bool(words)
+    ctx.job_stdout = channel.stdout
+    ctx.job_input_limit = brick.LIMITS["input"]
     cwd = ctx.resolve(start)
     if not cwd.is_dir():
         raise Fault("not_a_tier", "Starting tier unavailable. Choose --cd 1/ or --here.")
@@ -767,24 +804,36 @@ def run(drives, current, args, channel, language=None):
             from .mcp import Session
 
             return Session(engine).run()
-        if mode == "json":
-            return brick.execute(
-                engine, sentence(words), setup_ms=round(1000 * (time.monotonic() - started), 3)
-            )
-        from .terminal import Console
+        if mode != "json":
+            from .terminal import Console
 
-        host.console = Console(engine)
-        host.guiprint = host.console.write
-        if mode == "interactive":
-            return host.console.interact()
+            host.console = Console(engine)
+            host.guiprint = host.console.write
         if words:
             text = sentence(words)
-            # A lone foreground run may borrow all three handles. Pipelines,
-            # background work and JSON requests go through the job broker.
+            parsed = []
             with contextlib.suppress(Fault):
                 parsed = lang.parse(text)
+            # Only a standalone command can consume the input pipe. A session
+            # uses its explicit attachment protocol and never borrows stdin.
+            consumers = [s for s in parsed if s.args.get("attached") or s.name in (
+                "save text to", "append text to", "save bytes to", "append bytes to", "replace lines", "save recipe")]
+            if len(consumers) > 1:
+                raise Fault("invalid_input", "Use a single input consumer per command.")
+            data = None
+            if consumers and not sys.stdin.isatty():
+                data = sys.stdin.buffer.read(brick.LIMITS["input"] + 1)
+                if len(data) > brick.LIMITS["input"]:
+                    raise Fault("input_too_large", "Supply larger program input with input from FILE.")
+            from .mcp import text_input
+
+            with text_input(ctx, data) as fields:
+                if mode == "json":
+                    return brick.execute(engine, text, setup_ms=round(1000 * (time.monotonic() - started), 3), **fields)
                 host.foreground = len(parsed) == 1 and parsed[0].name == "run"
-            return host.console.submit(text)
+                return host.console.submit(text, **fields)
+        if mode == "interactive":
+            return host.console.interact()
         code = 0
         for line in sys.stdin:
             if line.strip():

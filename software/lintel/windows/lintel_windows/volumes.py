@@ -9,14 +9,17 @@ from pathlib import Path, PureWindowsPath
 
 from windows_brick import Context, Fault, LIMITS, inside
 
-from .files import hold_parents, pinned
+from .files import FILE_CODECS, hold_parents, pinned
 from . import storage
 from .inspection import Inspections
 from .storage import APP, DATA, INTERNAL, MOUNTED, PROTECTED, checked_stat, guid
 
 
 def translate(drives, name):
-    """Accept a Windows absolute directory on the launcher boundary only."""
+    """Map local Windows paths to the session mounts before normal Brick checks."""
+    name = name.replace("\\", "/")
+    if name.startswith("//"):
+        raise Fault("drive_unavailable", "Use a local drive or a numbered tier.")
     if re.match(r"^[A-Za-z]:[\\/]", name):
         path = PureWindowsPath(name)
         letter = path.drive[0].upper()
@@ -24,12 +27,12 @@ def translate(drives, name):
             if volume["letter"] == letter:
                 return f"{number}/" + "/".join(path.parts[1:])
         raise Fault("drive_unavailable", f"{letter}: is not mounted in this session")
-    if name.startswith("\\\\"):
-        raise Fault("drive_unavailable", "Use a local drive or a numbered tier")
     return name
 
 
 class LintelContext(Context):
+    file_codecs = FILE_CODECS
+
     # The Windows mounts and the private rubbish tier use different filesystems.
     # Both the destination copy and source removal go in one change journal.
     cross_drive_moves = True
@@ -101,6 +104,8 @@ class LintelContext(Context):
         return False
 
     def lexical_path(self, name):
+        if isinstance(name, str) and ("\\" in name or ":" in name or name.startswith("//")):
+            name = translate(self.host.DRIVES, name)
         if self.physical_system(self.cwd) and not re.match(r"^\d+/", name):
             name = self.display() + "/" + name if not name.startswith("/") else "1" + name
         path = super().lexical_path(name)
@@ -168,6 +173,11 @@ class LintelContext(Context):
             pass
         if actual.resolve(strict=False) != actual:
             raise Fault("link_target_required", status="denied")
+
+    def version_identity(self, key):
+        # The native verification marker selects a backend. It is not part
+        # of the stat key used by the shared reader of the same file.
+        return key[1:] if key and key[0] == "win" else key
 
     def recheck(self, versions, code="stale_revision"):
         native = {self.display(p): key[1:] for p, key in versions.items() if key and key[0] == "win"}
@@ -317,9 +327,10 @@ class LintelContext(Context):
             # Reopen even on a hit to enforce current access and descriptor identity.
             with self.open(path, observed=observed):
                 raw = pool.get(self, path)
-                if len(raw) > maximum:
-                    raise Fault("file_too_large", path=self.display(path))
-                return raw
+                if raw is not None:  # Another scan can evict this entry while we reopen it.
+                    if len(raw) > maximum:
+                        raise Fault("file_too_large", path=self.display(path))
+                    return raw
         raw = super().read(path, maximum, observed=observed)
         pool.put(self, path, raw)
         return raw
@@ -391,6 +402,7 @@ class LintelContext(Context):
         return data
 
     def copy_files(self, tx, source, destination, wildcard):
+        source = source.replace("\\", "/")
         folder, sep, pattern = source.rpartition("/")
         channel = getattr(self.host, "windows", None)
         if (

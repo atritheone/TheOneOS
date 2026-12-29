@@ -21,7 +21,6 @@ import windows_brick as brick
 from windows_brick import (
     ENVIRONMENT,
     Fault,
-    MAX_INPUT,
     MAX_JOBS,
     MAX_LIVE,
     MAX_LOG,
@@ -29,7 +28,7 @@ from windows_brick import (
     ident,
     persist,
 )
-from .execution import H, ConsoleJob, Process, Startup, checked
+from .execution import H, ConsoleJob, InputPipe, Process, Startup, checked
 from .files import check_handle, handle, language, pinned
 from .storage import APP, DATA, checked_stat, discover, exclusive, k, mount
 
@@ -138,11 +137,12 @@ def signature(path):
 
 
 class Child:
-    def __init__(self, args, cwd, env, pipes, *, suite=None):
+    def __init__(self, args, cwd, env, pipes, *, suite=None, input_handle=None):
         self.stack = stack = contextlib.ExitStack()
         self.proc = H()
         self.job = H()
         self.pipes = pipes
+        self.input_handle = input_handle
         try:
             self.suite = suite is not None
             sid, text = sandbox_sid(NAME + ".Unittest" if self.suite else NAME)
@@ -210,6 +210,12 @@ class Child:
         streams = []
         with contextlib.ExitStack() as temp:
             for ix, name in enumerate(("stdin", "stdout", "stderr")):
+                if ix == 0 and self.input_handle is not None:
+                    # The session owns the writer. Close the worker's copy after
+                    # creation so EOF and a child's early exit reach both ends.
+                    streams.append(self.input_handle)
+                    temp.callback(k.CloseHandle, H(self.input_handle))
+                    continue
                 if self.pipes or (ix == 2 and not sys.stderr.isatty()):
                     a, b = os.pipe()
                     local, remote = (b, a) if ix == 0 else (a, b)
@@ -293,7 +299,11 @@ class Child:
                 **env,
             }
             values = c.create_unicode_buffer("".join(f"{k}={v}\0" for k, v in sorted(env.items())) + "\0")
-            flags = 0x80404 | (0x08000000 if self.pipes else 0)
+            flags = 0x80404
+            if self.pipes:
+                # A Runner worker already has a hidden console. Give only its
+                # child a distinct group for a directed Ctrl+Break.
+                flags |= subprocess.CREATE_NO_WINDOW if self.suite else subprocess.CREATE_NEW_PROCESS_GROUP
             if not self.pipes and sys.stdin.isatty() and sys.stdout.isatty() and sys.stderr.isatty():
                 self.terminal = ConsoleJob(
                     exe,
@@ -523,7 +533,8 @@ def worker(folder):
         (folder / "stdout").open("xb", buffering=0) as out,
         (folder / "stderr").open("xb", buffering=0) as err,
     ):
-        child = spawn(spec["arguments"], spec["cwd"], spec["environment"], pipes=True)
+        child = Child(spec["arguments"], spec["cwd"], spec["environment"], pipes=True,
+                      input_handle=spec.get("input_handle"))
         status = {
             "id": folder.name,
             "worker": os.getpid(),
@@ -542,6 +553,7 @@ def worker(folder):
         end = time.monotonic() + spec["duration"]
         reason = None
         readers = []
+        feed = None
         try:
             checkpoint(folder, status)
 
@@ -559,26 +571,30 @@ def worker(folder):
                         status[name + "_bytes"] += written
                         status["dropped"][name] += len(block) - written
 
-            def send():
-                with child.stdin, contextlib.suppress(BrokenPipeError, OSError):
-                    child.stdin.write(payload)
-
             readers = [threading.Thread(target=pump, args=(key,)) for key in outputs]
             for thread in readers:
                 thread.start()
-            threading.Thread(target=send, daemon=True).start()
+            feed = None if child.input_handle else InputPipe(child.stdin, payload, False)
             while child.poll() is None:
+                if (folder / "interrupt").exists():
+                    (folder / "interrupt").unlink(missing_ok=True)
+                    if child.poll() is None:
+                        k.GenerateConsoleCtrlEvent(1, child.pid)
                 if time.monotonic() >= end or (folder / "cancel").exists():
                     reason = "timed_out" if time.monotonic() >= end else "cancelled"
                     break
                 time.sleep(0.015)
         finally:
             child.close_job()
+            if feed:
+                feed.finish()
+                if feed.incomplete:
+                    status["unsent_bytes"] = feed.pending
             for thread in readers:
                 thread.join()
             code = child.wait()
             try:
-                child.finish(root_id=folder.parent.parent.name, publish=not reason and code == 0)
+                child.finish(root_id=folder.parent.parent.name, publish=not reason and code == 0 and not status.get("unsent_bytes"))
             except Exception:
                 reason = "failed"
                 code = 1
@@ -596,6 +612,7 @@ class Operations:
         self.folder.mkdir(exist_ok=True, mode=0o700)
         self.owner = "command" if shared else ident("S")
         self.workers = {}
+        self.inputs = {}
 
     def records(self, all_sessions=False):
         found = []
@@ -609,7 +626,7 @@ class Operations:
 
     def start(self, frame):
         data = base64.b64decode(frame["input"], validate=True)
-        if len(data) > MAX_INPUT or not frame["environment"].keys() <= set(ENVIRONMENT):
+        if len(data) > brick.LIMITS["input"] or not frame["environment"].keys() <= set(ENVIRONMENT):
             raise Fault("invalid_arguments")
         with (self.folder / "lock").open("ab") as lock:
             exclusive(lock)
@@ -624,23 +641,39 @@ class Operations:
                     continue
                 old = self.folder / job["id"]
                 if KEY.fullmatch(old.name) and not old.is_symlink():
-                    for name in ("status", "cancel", "stdout", "stderr"):
+                    for name in ("status", "cancel", "interrupt", "stdout", "stderr"):
                         (old / name).unlink(missing_ok=True)
                     with contextlib.suppress(OSError):
                         old.rmdir()
                     count -= 1
             folder = self.folder / ident("J")
             folder.mkdir(mode=0o700)
-            process = subprocess.Popen(
-                [sys.executable, "-I", "-B", "-S", sys.argv[0], "--job-worker", str(folder)],
-                stdin=subprocess.PIPE,
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
-                creationflags=subprocess.CREATE_NO_WINDOW,
-            )
-            self.workers[folder.name] = process
-            with process.stdin:
-                process.stdin.write(json.dumps({**frame, "owner": self.owner}).encode())
+            with contextlib.ExitStack() as clean:
+                # Keep live stdin off disk and separate from the private job
+                # request. Only this pipe end is inherited alongside stdio.
+                startup = subprocess.STARTUPINFO()
+                spec = {**frame, "owner": self.owner}
+                if frame.get("open_input"):
+                    if self.owner == "command":
+                        raise Fault("session_required", "Use a persistent session for open input.")
+                    reader, writer = os.pipe()
+                    clean.callback(os.close, reader)
+                    output = os.fdopen(writer, "wb", buffering=0)
+                    clean.callback(lambda: folder.name not in self.inputs and output.close())
+                    handle = msvcrt.get_osfhandle(reader)
+                    os.set_handle_inheritable(handle, True)
+                    startup.lpAttributeList = {"handle_list": [handle]}
+                    spec.update(input_handle=handle, input="")
+                process = subprocess.Popen(
+                    [sys.executable, "-I", "-B", "-S", sys.argv[0], "--job-worker", str(folder)],
+                    stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                    creationflags=subprocess.CREATE_NO_WINDOW, startupinfo=startup, close_fds=True,
+                )
+                self.workers[folder.name] = process
+                with process.stdin:
+                    process.stdin.write(json.dumps(spec).encode())
+                if frame.get("open_input"):
+                    self.inputs[folder.name] = InputPipe(output, data, True)
             deadline = time.monotonic() + 30
             while not (record := read(folder)):
                 if process.poll() is not None:
@@ -649,15 +682,34 @@ class Operations:
                     (folder / "cancel").touch()
                     raise Fault("outcome_unknown")
                 time.sleep(0.005)
-        return public(record)
+        return self.report(record)
+
+    def report(self, record):
+        row = public(record)
+        if row["state"] == "running":
+            for stream in ("stdout", "stderr"):
+                row[stream + "_bytes"] = (self.folder / row["id"] / stream).stat().st_size
+        feed = self.inputs.get(row["id"])
+        if feed:
+            if row["state"] != "running":
+                feed.finish()
+            row["input"] = "closed" if feed.closed else "open"
+            if feed.incomplete:
+                row["unsent_bytes"] = feed.pending
+        return row
 
     def request(self, frame, **_):
         self.workers = {key: p for key, p in self.workers.items() if p.poll() is None}
+        for key in list(self.inputs):
+            if key not in self.workers:
+                self.inputs[key].finish()
+                if not (self.folder / key / "status").exists():
+                    del self.inputs[key]
         method = frame["method"]
         if method == "start":
             return {"status": "ok", "job": self.start(frame)}
         if method == "list":
-            return {"status": "ok", "jobs": list(map(public, self.records()))}
+            return {"status": "ok", "jobs": list(map(self.report, self.records()))}
         key = frame["job"]
         if not KEY.fullmatch(key):
             raise Fault("job_unavailable")
@@ -670,14 +722,20 @@ class Operations:
             if row["state"] != "running" or time.monotonic() >= deadline:
                 break
             time.sleep(0.01)
+        if method in ("interrupt", "send", "eof"):
+            if row["state"] != "running":
+                raise Fault("operation_finished")
+            if method == "interrupt":
+                (folder / "interrupt").touch(exist_ok=True)
+            elif key not in self.inputs:
+                raise Fault("input_closed", "Run with open input in a persistent session.")
+            elif method == "eof":
+                self.inputs[key].eof()
+            else:
+                self.inputs[key].send(base64.b64decode(frame["input"], validate=True))
         if method == "stop" and row["state"] == "running":
             (folder / "cancel").touch(exist_ok=True)
-        if method == "get" and row["state"] == "running":
-            # Worker status is checkpointed periodically. The byte offsets
-            # for a live tail must reflect writes since the last checkpoint.
-            for stream in ("stdout", "stderr"):
-                row[stream + "_bytes"] = (folder / stream).stat().st_size
-        answer = {"status": "ok", "job": public(row)}
+        answer = {"status": "ok", "job": self.report(row)}
         if method == "log":
             stream = frame["stream"]
             if stream not in ("stdout", "stderr"):
@@ -692,6 +750,8 @@ class Operations:
             for job in self.records():
                 if job["state"] == "running":
                     (self.folder / job["id"] / "cancel").touch()
+        for feed in self.inputs.values():
+            feed.finish()
         for proc in self.workers.values():
             if self.owner != "command":
                 with contextlib.suppress(subprocess.TimeoutExpired):
@@ -901,13 +961,20 @@ def capture(ctx, child, end):
 
 def run_suite(ctx, args):
     ctx.failures = []
-    folder = ctx.resolve(args["path"])
+    target = ctx.resolve(args["path"])
+    folder = target.parent if target.is_file() else target
     root = getattr(ctx, "workspace", getattr(ctx, "test_root", ctx.cwd))
     if hasattr(ctx, "test_root") and not folder.is_relative_to(root):
         root = ctx.cwd if folder.is_relative_to(ctx.cwd) else folder
     if (not folder.is_relative_to(root) or not folder.is_dir()
             or any(part.startswith(".") for part in folder.relative_to(root).parts)):
-        raise brick.Fault("test_directory_required")
+        raise brick.Fault("test_directory_required", "Use a test directory or a Python test file.")
+    if target != folder:
+        if (target.suffix != ".py" or not (target.name.startswith("test") or target.name.endswith("_test.py"))
+                or target.name.startswith(".")):
+            raise brick.Fault("invalid_test_file", "Choose test*.py or *_test.py.")
+        if "matching" in args:
+            raise brick.Fault("conflicting_clauses", "Use matching with a directory or specify a single file.")
     matching = args.get("matching", "*.py")
     if not matching or any(c in matching for c in "/\\:"):
         raise brick.Fault("invalid_test_pattern", "Match Python test file names only.")
@@ -915,7 +982,7 @@ def run_suite(ctx, args):
         matching = "*" + matching + "*"
     duration = brick.seconds(args, 120)
     end = time.monotonic() + duration
-    child = Child([folder.relative_to(root).as_posix(), matching], root, {}, True,
+    child = Child([target.relative_to(root).as_posix(), matching], root, {}, True,
                   suite=lambda source, target: stage(ctx, source, target, folder, end))
     code, report = capture(ctx, child, end)
     if report["skipped"] and not any(report[k] for k in (

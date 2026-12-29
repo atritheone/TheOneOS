@@ -191,7 +191,12 @@ def directory_info(folder, device):
         k.CloseHandle(h)
 
 
+FILE_CODECS = {"cp1252": "cp1252", "windows1252": "cp1252", "ansi": "mbcs", "oem": "oem"}
+
+
 class Reader(brick.Context):
+    file_codecs = FILE_CODECS
+
     def __init__(self, number, root):
         self.root = self.cwd = self.state_parent = root
         self.drives = {number: root}
@@ -487,6 +492,8 @@ def run(volumes, request):
     number, root, path = translate(volumes, request["path"])
     reader = Reader(number, root)
     reader.metrics = {} if os.getenv("LINTEL_MEASURE_IO") == "1" else None
+    if name == "search":
+        reader.input_limit = brick.LIMITS["search_bytes"]
     reader.path_fields = request["fields"]
     reader.revealed = request["hidden"]
     args = dict(request["args"])

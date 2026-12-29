@@ -23334,8 +23334,8 @@ NOTES = {
     "read": "Line and byte ranges start at 1 and include the end. Binary reads return base64. Attach input separately.",
     "write": "With file names and text this creates one LF-terminated line per destination. The one-file editor needs the GUI.",
     "write in": "Append exactly one LF after the supplied text. Quote spaces or punctuation.",
-    "search": "Literal search ignores case by default. Patterns allow classes, anchors, escapes and dots. One row per matching line.",
-    "run": "Launch through Operations. Use behind to return an operation ID immediately. The job belongs to this session.",
+    "search": "Literal search ignores case by default. Patterns support groups, alternatives, repeats, classes, anchors and non-nested lookahead without backtracking. One row per matching line.",
+    "run": "Start an authorised Python file through the Runner. Use with input for attached data or with open input for an owned background job.",
     "where": "Use is, is not, contains, starts with, ends with, matches, exceeds, is below, is before or is after. Compare columns with equals field or differs from field.",
     "list changes": "Inspect private, durable local change records and identify interrupted writes.",
     "recover changes": "Restore only recorded post-images. Newer edits require review.",
@@ -23372,6 +23372,9 @@ BRIEF = {
     "read next page of": "continue reading a paged result",
     "show limits": "show the limits for this shell",
     "return to previous tier": "go back to the last tier",
+    "push tier": "save this tier and enter another",
+    "pop tier": "return to the last pushed tier",
+    "pipe to": "feed output or records to a program",
     "remember this tier as": "give this tier a name for this session",
     "show saved tiers": "list remembered tiers and their paths",
     "forget saved tier": "forget a saved tier name",
@@ -23435,6 +23438,8 @@ BRIEF = {
     "combine with value": "append the rows of a saved value",
     "save as": "save the result in a new file",
     "append to": "add the result to a file",
+    "emit": "return literal text without a line ending",
+    "format as": "encode rows as JSON, JSONL, a table, a list or text",
     "copy to clipboard": "copy the result to the clipboard",
     "remember as": "save a result for this session",
     "show value": "show a saved result",
@@ -23529,7 +23534,7 @@ NOTES.update(
         "show saved tiers": "List the names and numbered paths remembered by this session.",
         "forget saved tier": "Remove a saved name without changing the tier or its contents.",
         "list files": "List regular files in a tier, in stable order. Recursion and hidden entries are opt-in.",
-        "list tiers": "List child tiers, optionally filtering names or limiting depth.",
+        "list tiers": "List child tiers. A depth of one lists immediate children. An explicit depth bounds recursion.",
         "check file": "Test whether a path names a readable regular file. Permission failures are errors.",
         "check tier": "Test whether a path names a readable tier. Use for writing to check write access too.",
         "check path": "Test for a file or tier. A missing path yields false and can select an otherwise branch.",
@@ -23598,7 +23603,7 @@ NOTES.update(
     {
         "wait for": "Wait for one owned operation. A wait timeout leaves a background program running.",
         "operation details": "Inspect a job's identity, state, exit and retained output counts.",
-        "read log": "Get separate standard output and error streams for an owned job. Binary output uses base64.",
+        "read log": "Read an owned job. Use as bytes for base64 blocks, or as json, jsonl, csv or tsv for records from stdout.",
         "read its log": "Use the single operation from the preceding step to return its captured output and errors.",
         "follow log": "Follow new operation output until completion or the requested duration. Press Ctrl+S to stop following in Brick. Use read log for earlier output.",
         "stop operation": "Stop an owned operation and await its exit.",
@@ -23651,17 +23656,18 @@ AGENT_GUIDE = {
     "available": True,
     "description": (
         "Use Brick English. Substitute the real names. "
-        "read file gives lines. Chain with then. Examples: read file then take 5, "
+        "Read lines, then transform them. Try read file then take 5, "
         "read file then take last 5, search word in file then count, read file then sort by text, hash file. "
         "For data use read file as rows then where field exceeds 8 then get field. "
-        "Other steps: count, sum field, maximum field, total price times units, "
+        "Try count, sum field, maximum field, total price times units, "
         "add field amount as price times units, sort numerically by price descending. "
-        "Changes: create file, create tier folder, copy a to b, move a to b, "
-        "write \"text\" to file as lines, replace all old with new in file."
+        "For changes try create file, create tier folder, copy a to b, move a to b, "
+        "write 'text' to file as lines, replace all old with new in file."
     ),
     "usages": [
         "Use help queries for fields and help followed by a directive for its grammar.",
-        "Quote names containing connectors such as then or and.",
+        "Use single quotes around paths and keywords. Double any apostrophes inside.",
+        "Use with input to send data. For live input, use with open input then send input to JOB and close input of JOB in separate requests.",
         "Use also to collect independent reads and otherwise for a fallback.",
         "Use as a preview on supported changes. Inspect the plan before applying it.",
     ],
@@ -23669,7 +23675,9 @@ AGENT_GUIDE = {
     "examples": [
         "read sales.csv then summarize count and total price and maximum price",
         "read a.txt then count also read b.txt then count",
+        "read events.log then skip fifty then take ten",
         "edit files a.txt and b.txt replacing old with new as a preview",
+        "read notes.txt then pipe to filter.py",
     ],
 }
 
@@ -23718,7 +23726,6 @@ EXCLUSIVE = (
     ("all", "matches", "once"),
     ("minutes", "seconds"),
     ("whole", "pattern"),
-    ("recursive", "depth"),
     ("table", "lines", "format"),
     ("byte", "kilobytes", "from", "first", "last"),
     ("table", "first", "from", "last", "byte", "kilobytes"),
@@ -23733,6 +23740,7 @@ DEFAULTS = {
     "replace": {"matches": 1},
     "search": {"case": False, "pattern": False, "context": 0},
     "run": {"seconds": 30, "behind_seconds": 600, "stdin": "eof"},
+    "launch windows": {"seconds": 60, "stdin": "eof", "encoding": "auto"},
     "wait for": {"seconds": 30},
     "read service log": {"last": 30},
     "build project": {"seconds": 120},
@@ -23828,7 +23836,7 @@ class Spec:
         if self.effect == "network":
             requires.append("network")
         if self.effect == "launch" and self.name != "run recipe":
-            requires.append("operations.runner")
+            requires.append("windows.execution" if self.family == "windows" else "operations.runner")
         return {
             "id": self.id,
             "version": 2,
@@ -23851,7 +23859,9 @@ class Spec:
             "preview": any("@preview" in c for c in self.clauses),
             "result_fields": RESULT_FIELDS.get(self.returns, []),
             "input": "attachment"
-            if any("from input" in rule for rule in self.rules)
+            if self.name == "send input to" or any("from input" in rule or "@attached" in rule for rule in self.rules)
+            else "optional_attachment"
+            if any("@attached" in clause for clause in self.clauses)
             else "rows"
             if self.accepts
             else "none",
@@ -23863,7 +23873,7 @@ class Spec:
 PREVIEW = "as a preview @preview"
 MATCH = "matching {matching:word}"
 LIMIT = "up to {limit:int} matches"
-DEPTH = "up to {depth:int} levels"
+DEPTH = ("up to {depth:natural} levels", "up to {depth:natural} level")
 RECURSE = "recursively @recursive"
 HIDDEN = "including hidden @hidden"
 EXCEPT = "except {except:word}"
@@ -23886,7 +23896,7 @@ DIRECTIVE_NAME = "{name:name}"
 VALUE = "{value:word}"
 FIELD = "{field:field}"
 PAIR = ("{source:glob} to {destination:path}", "{source:glob} {destination:word}")
-SCOPE = (RECURSE, DEPTH, MATCH, EXCEPT, HIDDEN)
+SCOPE = (RECURSE, *DEPTH, MATCH, EXCEPT, HIDDEN)
 SEARCH_PROJECTIONS = {"locations", "files", "enclosing", "implementations", "signatures", "trace", "sites"}
 
 
@@ -23932,6 +23942,9 @@ def entries(original=(), *, windows=False):
         add(name, "{text:word}", output="step")
     add("show last result")
     add("show request", TARGET)
+    add("show skipped files for", TARGET,
+        description="Page through skipped and excluded files from a search receipt. Use last or a request ID.",
+        examples=("show skipped files for last",))
     add("show receipt for", TARGET)
     add("forget receipt for", TARGET, ("permanently @confirmed",), effect="irreversible")
     add("read next page of", TARGET, aliases=("next",))
@@ -23941,12 +23954,25 @@ def entries(original=(), *, windows=False):
     add("tier", output="path", aliases=("show tier",) if windows else ())
     add("change tier", ("to saved tier " + DIRECTIVE_NAME + " @saved", PATH), output="path", effect="session")
     add("return to previous tier", output="path", effect="session")
+    add("push tier", PATH, output="path", effect="session",
+        description="Enter a directory and push the current tier onto the session stack.",
+        examples=("push tier src",))
+    add("pop tier", output="path", effect="session", description="Return to the last tier saved by push tier.",
+        examples=("pop tier",))
+    add("join path", "{path:word} with {child:word}", output="path",
+        description="Join a relative child to a tier and return the authorised path.",
+        examples=("join path src with 'lib/example.py'",))
+    add("resolve path", PATH, output="path", description="Resolve an existing path in the current session.",
+        examples=("resolve path .",))
+    add("split path", PATH, output="path", description="Return the path, parent tier, name, stem and extension.",
+        examples=("split path src/example.py",))
     add("remember this tier as", DIRECTIVE_NAME, effect="session")
     add("show saved tiers", output="path")
     add("forget saved tier", DIRECTIVE_NAME, effect="session")
     for name in ("open tier", "open tiers", "expose tier", "expose tiers"):
-        levels = ("up to {depth:natural} levels", "up to {depth:natural} level")
-        add(name, ("", PATH), levels if name.endswith("s") else (), "path")
+        recur = DEPTH if name.endswith("s") else (RECURSE, *DEPTH)
+        add(name, ("", PATH), (*recur, MATCH, EXCEPT, HIDDEN), "path",
+            aliases=("open",) if name == "open tier" else ())
     for name in ("list files", "list tiers"):
         add(name, ("", "in " + PATH), SCOPE, "path", examples=(name + " in src recursively matching '*.py'",))
     for name in ("check file", "check tier", "check path"):
@@ -23963,15 +23989,17 @@ def entries(original=(), *, windows=False):
     )
     add(
         "read",
-        ("first {first:int} from {path:path}", "last {last:int} from {path:path}",
+        ("first {first:natural} from {path:path}", "last {last:natural} from {path:path}",
          "last {complete_lines:int} complete lines from {path:path}",
          "last {complete_lines:int} complete line from {path:path}",
          *(("lines {from:int} to {to:int} in " + PATH,) if windows else ()), PATH),
         (
             "last {complete_lines:int} complete lines",
             "last {complete_lines:int} complete line",
-            "last {last:int} lines",
-            "last {last:int} line",
+            "first {first:natural} lines",
+            "first {first:natural} line",
+            "last {last:natural} lines",
+            "last {last:natural} line",
             "from byte {byte:int} to {end:int}",
             "from the end up to {kilobytes:int} kilobytes",
             "from {from:int} to {to:int}",
@@ -23983,6 +24011,7 @@ def entries(original=(), *, windows=False):
             "as lines @lines",
             "as a table @table",
             "as {format:word}",
+            "using encoding {encoding:word}",
             "if changed @conditional",
         ),
         "line",
@@ -23996,6 +24025,7 @@ def entries(original=(), *, windows=False):
             "read invoices.jsonl as rows",
             "read orders.csv as lines",
             "read orders.csv as csv streaming",
+            "read app.log using encoding utf16le",
             "read app.log if changed",
         ),
     )
@@ -24028,10 +24058,12 @@ def entries(original=(), *, windows=False):
             "matching case @case",
             "as a whole word @whole",
             "as a pattern @pattern",
+            *DEPTH,
             MATCH,
             EXCEPT,
             HIDDEN,
             "text files only @text_only",
+            "using encoding {encoding:word}",
             "last {complete_lines:int} complete lines",
             "last {complete_lines:int} complete line",
             "with {context:int} lines around",
@@ -24049,8 +24081,11 @@ def entries(original=(), *, windows=False):
         examples=(
             "search 'timeout' in logs with 2 lines around",
             "search 'timeout' in logs text files only",
+            "search 'timeout' in logs using encoding auto",
             "search 'timeout' in app.log last 100 complete lines",
             "search '5[0-9][0-9]$' in app.log as a pattern",
+            "search '(timeout|error) +[0-9]+' in app.log as a pattern",
+            "search 'error(?!s)' in app.log as a pattern",
         ),
     )
     add("watch", PATH + " for changes", DURATION, "event")
@@ -24073,7 +24108,8 @@ def entries(original=(), *, windows=False):
         change("save " + noun + " to", PATH + " from input", (REPLACING,))
         change("append " + noun + " to", PATH + " from input")
     change("insert", "{text:word} after line {line:int} in " + PATH)
-    change("replace lines", "{from:int} to {to:int} in {path:path} from input")
+    change("replace lines", "{from:int} to {to:int} in {path:path} from input",
+           ("checking syntax @syntax", "showing differences @differences"))
     change("remove lines", "{from:int} to {to:int} from " + PATH)
     change(
         "replace",
@@ -24127,6 +24163,18 @@ def entries(original=(), *, windows=False):
     family = "records"
     stream = ("records",)
     add("check json", PATH, output="predicate")
+    add("emit", "{text:word}", output="text",
+        description="Return literal text without adding a line ending or interpreting operators.",
+        examples=("emit 'two words'",))
+    add("parse input as", "{format:word} @attached",
+        description="Read the attached input as text, JSON, JSON Lines, CSV, TSV or TOML.",
+        examples=("parse input as json",))
+    add("parse as", "{format:word}", accepts=stream,
+        description="Decode a text or byte stream into records.",
+        examples=("read report.txt as text then parse as csv",))
+    add("format as", "{format:word}", output="text", accepts=stream,
+        description="Encode rows as JSON, JSONL, CSV, TSV, a tab-separated table, a list or single-field text.",
+        examples=("read data.csv as csv then format as json", "list files then keep name and size then format as table"))
     predicates = (
         "{field:field} {operator:operator} {value:text}",
         "{lhs:column} equals field {rhs:column} @equal",
@@ -24269,29 +24317,47 @@ def entries(original=(), *, windows=False):
     add("forget value", DIRECTIVE_NAME, effect="session")
 
     family = "jobs"
+    argument_sources = ("with arguments from {argument_value:name}", "with paths from {argument_value:name} @path_arguments")
+    sources = ("with input @attached", "with input as base64 @attached @base64",
+               "with input from {input:word}", "with output of {source_job:word}")
+    destinations = tuple(
+        form for key in ("output", "errors") for form in (
+            f"saving {key} to {{{key}:word}}",
+            f"saving {key} to {{{key}:word}} replacing @replace_{key}",
+            f"appending {key} to {{{key}:word}} @append_{key}",
+        )
+    )
     add(
         "run",
         ("{path:word} {arguments:words}", "{path:word}"),
         (
             "in {cwd:word}",
-            "with input from {input:word}",
-            "saving output to {output:word}",
-            "saving errors to {errors:word}",
+            *argument_sources,
+            *sources,
+            "with open input @open_input",
+            *destinations,
             *TIME,
             "front @front",
             "behind @behind",
         ),
         "operation",
         effect="launch",
-        examples=("run software.py behind", "run software.py 'two words' behind"),
+        examples=("run software.py behind", "run software.py 'two words' behind", "run worker.py with open input"),
     )
     add("wait for", TARGET, TIME, "operation")
     add("operation details", TARGET, output="operation")
-    log_format = ("as {format:word}",) if windows else ()
+    log_format = ("as {format:word}",)
     add("read log", TARGET, ("last {last:int} lines", *log_format), "log")
-    add("read its log", clauses=log_format, output="log", accepts=("operation",))
-    add("follow log", TARGET, DURATION, "log")
+    add("read its log", clauses=("last {last:int} lines", *log_format), output="log", accepts=("operation",))
+    add("follow log", TARGET, DURATION + TIME, "log")
     add("stop operation", TARGET, effect="stop")
+    add("send input to", TARGET, ("as base64 @base64",), "operation", effect="control",
+        description="Queue the input field for an owned job. No line ending is added.",
+        examples=("send input to JOB",))
+    add("close input of", TARGET, output="operation", effect="control",
+        description="Send end of input after the pending bytes.", examples=("close input of JOB",))
+    add("interrupt operation", TARGET, output="operation", effect="control",
+        description="Request an interrupt without forcibly stopping the job.", examples=("interrupt operation JOB",))
     add("cancel request", TARGET, effect="stop")
     add("list operations", ("", "started here @here", "{filter:word}"), output="operation")
     add("session operations", output="operation")
@@ -24299,23 +24365,65 @@ def entries(original=(), *, windows=False):
     add("show environment", DIRECTIVE_NAME)
     add("forget environment", DIRECTIVE_NAME, effect="session")
 
+    if not windows:
+        add("pipe to", ("{path:word} with {arguments:words}", "{path:word}"),
+            ("in {cwd:word}", *argument_sources, *destinations, *TIME, "behind @behind"),
+            "operation", accepts=("records",), effect="launch",
+            description="Send the previous job's stdout or UTF-8 records to an authorised Runner program.",
+            examples=("read notes.txt then pipe to filter.py",))
     if windows:
         family = "windows"
-        add("launch windows", ("{tool:word} with {arguments:words}", "{tool:word}"),
-            ("in front @front", "in {path:word}", *TIME, "behind @behind"), "operation", effect="launch",
-            aliases=("launch",), description="Run an authorised .exe directly. Quote arguments containing Brick keywords.",
-            examples=("launch windows python with '--version' in 2/work behind",))
+        program = ("{tool:word} with {arguments:words}", "{tool:word} {arguments:words}", "{tool:word}")
+        options = ("in {path:word}", *argument_sources, "inheriting {inherit:word}", "with environment {environment:word}")
+        lifetime = ("using encoding {encoding:word}", *destinations, *TIME, "behind @behind")
+        add("launch windows", program,
+            ("in front @front", *options, *sources, "with open input @open_input", "interactive @interactive",
+             *lifetime, "detached @detached"), "operation", effect="launch",
+            aliases=("launch",), description="Run a Windows program with literal arguments. Use with input for attached text, "
+            "with open input for a pipe or interactive for a Windows terminal. Quote directive keywords.",
+            examples=("launch windows python with '--version' in 2/work behind", "launch python with '-' with input",
+                      "launch python with '-i' interactive behind"))
+        add("pipe to", program, (*options, *lifetime), "operation", accepts=("records",), effect="launch",
+            description="Feed completed stdout bytes or UTF-8 records to the next Windows program.",
+            examples=("launch python with '--version' then pipe to findstr with 'Python'",))
         add("find windows tool", "{tool:word}", description="Resolve one authorised executable without running it.",
             examples=("find windows tool python",))
-        for noun in ("tools", "services", "processes", "disks", "interfaces"):
+        for noun in ("tools", "services", "disks", "interfaces"):
             add("list windows " + noun, description="List Windows " + noun + ".")
-        add("read windows events from", "{channel:word}", ("last {last:int}",),
-            description="Read recent Windows event records.", examples=("read windows events from System last 10",))
-        add("read windows registry", "{key:word}", description="Read values from a Windows registry key.",
+        add("list windows processes", clauses=("with details @details",),
+            description="List Windows processes. Details include executable path, CPU time, handles and memory in bytes.",
+            examples=("list windows processes", "list windows processes with details then highest 5 by working_bytes"))
+        add("read windows cim",
+            ("{kind:word} fields {fields:fields}", "{kind:word} in {namespace:word} fields {fields:fields}"),
+            description="Read selected properties of a local Windows CIM class. Use then where to filter.",
+            examples=("read windows cim Win32_Process fields Name and ProcessId",
+                      "read windows cim MSFT_NetAdapter in ROOT/StandardCimv2 fields Name and TransmitLinkSpeed"))
+        add("read windows events from", "{channel:word}",
+            ("with id {event:natural}", "by {provider:word}", "last {last:int}", "with details @details"),
+            description="Read recent Windows events. Request details for messages and event data.",
+            examples=("read windows events from System last 10",
+                      "read windows events from System by EventLog with id 6005 last 3 with details"))
+        add("read windows permissions for", PATH, ("with entries @entries",),
+            description="Read a Windows file or directory owner, group and discretionary ACL. Use with entries for rules.",
+            examples=("read windows permissions for .", "read windows permissions for sample.txt with entries"))
+        add("list windows environment names",
+            description="List variable names and which are passed to Windows programs by default.",
+            examples=("list windows environment names",))
+        add("read windows environment", "{variable:word}",
+            description="Read one Windows environment variable. Pass private values to a program using inheriting NAME.",
+            examples=("read windows environment TEMP",))
+        add("list windows registry keys in", "{key:word}", description="List immediate registry subkeys.",
+            examples=("list windows registry keys in HKCU/Software",))
+        add("read windows registry", "{key:word}", ("value {value:word}",),
+            description="Read values or one named value from a Windows registry key.",
             examples=("read windows registry 'HKCU/Environment'",))
+        add("resize terminal", TARGET + " to {columns:int} by {lines:int}", output="operation", effect="control",
+            description="Resize an owned interactive Windows terminal.", examples=("resize terminal WINID to 100 by 32",))
         add("list windows connections", description="List current TCP endpoints and owning process IDs.")
-        add("read windows system", ("", "{kind:word}"), description="Read system, computer, processors or memory information.",
-            examples=("read windows system memory",))
+        add("read windows system", ("", "{kind:word}"),
+            description="Read system, computer, processors, memory, graphics, startup, tasks, volumes, partitions, "
+                        "users, adapters, addresses, connections, udp, routes, neighbors, profiles or firewall information.",
+            examples=("read windows system memory", "read windows system tasks"))
         add("stop windows process", "{pid:int} started {started:word}", (PREVIEW,), effect="external",
             description="Stop a granted Windows process identified by ID and creation time.",
             examples=("stop windows process 1234 started 133555555555555555 as a preview",))
@@ -24393,7 +24501,13 @@ def entries(original=(), *, windows=False):
     add("show permissions for", PATH)
     add("explain access to", PATH, ("for writing @writing",))
     add("show current session")
-    add("show time", ("", "in {zone:word}"))
+    add("show time", ("", "in {zone:word}"), ("as {layout:word}",),
+        description="Show ISO and Unix time or a formatted timestamp. Use local, UTC or a configured zone.",
+        examples=("show time in UTC", "show time in local as 'yyyyMMdd-HHmmss'", "show time as 'HH:mm:ss.fff'"))
+    add("wait", ("{millis:int} milliseconds", "{millis:int} millisecond", "{seconds:int} seconds",
+                 "{seconds:int} second", "{minutes:int} minutes", "{minutes:int} minute"),
+        effect="session", aliases=("sleep",), description="Pause for a bounded time. Cancellation interrupts the wait.",
+        examples=("wait 250 milliseconds", "wait 2 seconds"))
     add("calculate", "{expression:text}")
 
     family = "native"
@@ -24506,7 +24620,7 @@ class Step:
 
 
 def tokens(text, partial=False, *, comparisons=False):
-    if not isinstance(text, str) or "\0" in text or len(text) > 8192:
+    if not isinstance(text, str) or "\0" in text or len(text) > LIMITS["text_characters"]:
         raise Fault("invalid_text")
     i, n = 0, len(text)
     while i < n:
@@ -24538,18 +24652,30 @@ def tokens(text, partial=False, *, comparisons=False):
             while i < n and not text[i].isspace() and text[i] != ";":
                 i += 1
             word = text[start:i]
-            # The tokenizer accepts whole quoted operands, never shell-style
-            # concatenation. Only offer a rewrite for a clear path component.
-            quote = re.match(r"""([^"'\s;]+[/\\])(["'])""", word)
+            # A quoted final path component is still exactly one operand. Do
+            # not concatenate arbitrary quoted/unquoted command fragments.
+            quote = re.match(r"""([^"'\s;&|\x60]+[/\\])(["'])""", word)
             if quote:
                 at = start + len(quote[1])
-                end = text.find(quote[2], at + 1)
-                message = "Quote the entire path, including its directory."
-                if end > at and (end + 1 == n or text[end + 1].isspace() or text[end + 1] == ";"):
-                    value = quote[1] + text[at + 1:end]
-                    if len(value) <= 256 and value.isprintable() and ";" not in value:
-                        message += " Try '" + value.replace("'", "''") + "'."
-                raise Fault("invalid_quotation", message, span=[at, at + 1])
+                i, mark, data = at + 1, quote[2], [quote[1]]
+                while i < n:
+                    if text[i] == mark:
+                        if i + 1 == n or text[i + 1] != mark:
+                            i += 1
+                            break
+                        i += 1
+                    data.append(text[i])
+                    i += 1
+                else:
+                    if not partial:
+                        raise Fault("invalid_quotation", "Quote the entire path, including its directory.", span=[at, n])
+                if i < n and not text[i].isspace() and text[i] != ";":
+                    raise Fault("invalid_quotation", "Quote the entire path, including its directory.", span=[at, i + 1])
+                yield Token("".join(data), start, i, True)
+                continue
+            if comparisons and word == "|":
+                yield Token(word, start, i)
+                continue
             if any(op in word for op in ("&&", "|", '"', "\x60")) or word in ("&", ">>") or (
                 not comparisons and word in (">", "<")
             ):
@@ -24577,7 +24703,7 @@ MEASURE_OPS = {"total", "average", "maximum", "minimum"}
 IDENTIFIER = re.compile(r"[A-Za-z_][A-Za-z0-9_]{0,63}\Z")
 
 
-def validate_syntax(kind, value):
+def validate_syntax(kind, value, key=None):
     if kind in ("int", "natural"):
         return type(value) is int and int(kind == "int") <= value <= 2**31 - 1
     if kind == "true":
@@ -24585,16 +24711,25 @@ def validate_syntax(kind, value):
     if kind in VECTORS:
         return (
             isinstance(value, list)
-            and 0 < len(value) <= 128
+            and 0 < len(value) <= (LIMITS["native_arguments"] if kind == "words" and key == "arguments" else 128)
             and all(validate_syntax("word" if kind == "words" else "path", x) for x in value)
         )
-    if not isinstance(value, str) or "\0" in value or len(value) > 8192:
+    if not isinstance(value, str) or "\0" in value or len(value) > LIMITS["text_characters"]:
         return False
     if kind == "name":
         return IDENTIFIER.fullmatch(value) is not None
     if kind == "operator":
         return value in OPERATORS
     return bool(value) or kind == "word"
+
+
+# Unquoted selection counts may be written as one English word or a
+# hyphenated number. Paths, quoted strings and program arguments stay literal.
+UNITS = "zero one two three four five six seven eight nine ten eleven twelve thirteen fourteen fifteen sixteen seventeen eighteen nineteen".split()
+COUNTS = {word: n for n, word in enumerate(UNITS)}
+for _tens, _word in enumerate("twenty thirty forty fifty sixty seventy eighty ninety".split(), 2):
+    COUNTS[_word] = _tens * 10
+    COUNTS.update({_word + "-" + UNITS[n]: _tens * 10 + n for n in range(1, 10)})
 
 
 def value_of(kind, words):
@@ -24700,7 +24835,9 @@ def match(rule, words, reserved=(), *, whole_source=False):
                 if len(chunk) > 1 and any(w.parameter for w in chunk):
                     continue
                 val = value_of(kind, chunk)
-            if not validate_syntax(kind, val):
+                if val is None and kind == "natural" and key in ("count", "first", "last", "depth"):
+                    val = COUNTS.get(chunk[0].key)
+            if not validate_syntax(kind, val, key):
                 continue
             if kind == "glob" and any(not w.quoted and any(c in w.text for c in "*?[") for w in chunk):
                 extra["wildcard"] = True
@@ -24793,7 +24930,7 @@ def bind(spec, args):
             slots["each"] = "true"
         if "path" in slots or "target" in slots:
             slots["it"] = "true"
-        if all(k in slots and validate_syntax(slots[k], v) for k, v in args.items()):
+        if all(k in slots and validate_syntax(slots[k], v, k) for k, v in args.items()):
             if "reference" in args and (
                 args["reference"] not in required or required[args["reference"]] not in ("path", "glob")
             ):
@@ -24806,16 +24943,21 @@ def bind(spec, args):
             raise Fault("conflicting_clauses")
     if spec.name == "read" and args.get("conditional") and args.keys() - {"path", "conditional"}:
         raise Fault("conflicting_clauses")
+    if spec.name in ("read", "search") and "encoding" in args:
+        if (args.keys() & {"byte", "kilobytes", "complete_lines", "streaming", "conditional", "updates", "delta",
+                            "enclosing", "implementations", "signatures", "trace", "sites"}
+                or args.get("format", "").casefold() == "bytes" or "path" not in args):
+            raise Fault("conflicting_clauses", "Use an encoding with a text file, line range or content search.")
     if spec.name == "hash" and args.get("files_only") and not args.get("recursive"):
         raise Fault("invalid_arguments", "Use hash DIR recursively files only.")
     if spec.name == "search" and args.get("text_only") and "path" not in args:
         raise Fault("invalid_arguments", "Specify in PATH before text files only.")
     if "complete_lines" in args:
         if (spec.name not in ("read", "search") or "path" not in args
-                or args.keys() & {"from", "first", "last", "byte", "kilobytes", "table", "each", "streaming",
+                or args.keys() & {"from", "first", "last", "depth", "byte", "kilobytes", "table", "each", "streaming",
                                   "matching", "except", "hidden", "text_only", "enclosing", "trace", "sites",
                                   "implementations", "signatures", "delta", "updates", "conditional"}
-                or args.get("format", "jsonl").casefold() not in ("jsonl", "records")):
+                or args.get("format", "jsonl").casefold() not in ("jsonl", "records", "text")):
             raise Fault("conflicting_clauses", "Select complete lines from one text or JSONL file.")
         if args["complete_lines"] > LIMITS["rows"]:
             raise Fault("limit_exceeded", limit="rows")
@@ -24828,7 +24970,15 @@ def bind(spec, args):
         raise Fault("conflicting_clauses")
     if args.get("from", 0) > args.get("to", 2**31) or args.get("byte", 0) > args.get("end", 2**31):
         raise Fault("invalid_range")
-    if "format" in args and args["format"].casefold() not in (
+    if spec.name in ("read log", "read its log") and args.get("format", "").casefold() == "lines":
+        args["format"] = "text"
+    if spec.name == "format as":
+        if args["format"].casefold() not in {"csv", "tsv", "table", "json", "jsonl", "list", "text"}:
+            raise Fault("invalid_format", "Use json, jsonl, csv, tsv, table, list or text.")
+    elif spec.name in ("parse as", "parse input as"):
+        if args["format"].casefold() not in {"csv", "tsv", "table", "json", "jsonl", "toml", "text"}:
+            raise Fault("invalid_format", "Use json, jsonl, csv, tsv, table, toml or text.")
+    elif "format" in args and args["format"].casefold() not in (
         "text",
         "bytes",
         "json",
@@ -24852,7 +25002,8 @@ def bind(spec, args):
         raise Fault("incompatible_input")
     if args.get("it") and (args.get("target") != "it" or spec.family != "jobs"):
         raise Fault("incompatible_input")
-    if args.get("context", 0) > 100 or args.get("depth", 0) > 128:
+    if (args.get("context", 0) > 100 or args.get("depth", 0) > 128
+            or args.get("millis", 0) > LIMITS["seconds"] * 1000):
         raise Fault("limit_exceeded")
     if spec.name in ("watch", "follow", "watch system performance") and not (
         "seconds" in args or "minutes" in args
@@ -24867,8 +25018,26 @@ def bind(spec, args):
         or any(c in args[k] for c in "\r\n" for k in ("old", "new"))
     ):
         raise Fault("conflicting_clauses", "Use at line for one match on one line of one file.")
-    if spec.name == "run" and args.get("behind") and ("output" in args or "errors" in args):
-        raise Fault("conflicting_clauses", "Use a foreground run to save captured output.")
+    if spec.name in ("run", "launch windows", "pipe to"):
+        if args.get("path_arguments") and not args.get("argument_value"):
+            raise Fault("invalid_arguments")
+        if (sum(k in args for k in ("input", "attached", "source_job")) > 1
+                or args.get("interactive") and args.get("open_input")):
+            raise Fault("conflicting_clauses", "Choose one input source.")
+        if args.get("front") and args.keys() & {"attached", "open_input", "input", "source_job", "interactive",
+                                                "behind", "detached", "output", "errors"}:
+            raise Fault("conflicting_clauses", "Use in front on its own for a local terminal.")
+        if args.get("detached") and args.keys() & {"seconds", "minutes", "behind", "open_input", "attached",
+                                                   "input", "source_job", "interactive", "output", "errors", "encoding"}:
+            raise Fault("conflicting_clauses", "Detached programs have no managed streams or deadline.")
+        if args.get("open_input") or args.get("interactive"):
+            args["behind"] = True
+        for key in ("output", "errors"):
+            modes = args.keys() & {"replace_" + key, "append_" + key}
+            if modes and (len(modes) > 1 or key not in args):
+                raise Fault("conflicting_clauses", "Use one destination and one write mode per stream.")
+        if args.get("behind") and ("output" in args or "errors" in args):
+            raise Fault("conflicting_clauses", "Use a foreground run to save captured output.")
     if spec.name == "save recipe" and not args.get("recipe"):
         raise Fault("invalid_recipe_name")
     if spec.name == "split text at" and not args.get("separator"):
@@ -24915,9 +25084,13 @@ def parse_args(spec, rest):
         if not options:
             break
         length, negative, value = max(options)
-        if -negative >= upper or value.keys() & args.keys():
-            raise Fault("conflicting_clauses", "Check clause order and repetitions.")
-        upper = -negative
+        if value.keys() & args.keys():
+            raise Fault("conflicting_clauses", "Use each clause only once.")
+        if not (spec.name in ("read", "search") and "encoding" in value
+                or spec.name == "search" and "case" in value):
+            if -negative >= upper and spec.name not in ("run", "launch windows", "pipe to", "read windows events from"):
+                raise Fault("conflicting_clauses", "Check clause order and repetitions.")
+            upper = -negative
         args.update(value)
         rest = rest[:-length]
     reserved = file_words(spec.rules, spec.clauses)
@@ -24930,6 +25103,24 @@ def parse_args(spec, rest):
         if spec.name == "replace" and "with" not in rule and any(w.key == "with" for w in rest):
             raise Fault("invalid_arguments", "Use replace old with new in path.")
         values = {**fields, **args}
+        if (spec.name in ("search", "list files", "list tiers", "open tier", "open tiers", "expose tier", "expose tiers")
+                and "path" in fields and not rest[-1].quoted and any(c in rest[-1].text for c in "*?[")):
+            # Only an unquoted leaf pattern expands. Preserve literal operands
+            # and use the normal, permission-checked traversal for the parent.
+            path = fields["path"].replace("\\", "/") if os.name == "nt" else fields["path"]
+            parent, sep, leaf = path.rpartition("/")
+            recursive = parent == "**" or parent.endswith("/**")
+            if recursive:
+                parent = parent[:-2].removesuffix("/")
+            if ("matching" in args or not leaf or any(c in parent for c in "*?[")
+                    or fields.keys() & {"reference", "each"}):
+                raise Fault("invalid_pattern", "Use one filename pattern or matching 'PATTERN' after the directory.")
+            values["path"] = (parent + "/" if parent else "/" if sep and path.startswith("/") else ".")
+            values["matching"] = leaf
+            if spec.name == "search" and not recursive:
+                values.setdefault("depth", 1)
+            if recursive and spec.name in ("open tier", "expose tier", "list files", "list tiers"):
+                values["recursive"] = True
         # Keep parsing independent of the filesystem. Only an unquoted
         # positional pair is ambiguous with a single existing filename.
         if (
@@ -25266,6 +25457,8 @@ class Language:
         words = words[last + 1 :]
         spec, length = self.head(words)
         if spec and len(words) > length:
+            if spec.name in ("run", "launch windows", "pipe to") and words[-1].key in ("front", "behind", "detached"):
+                return proposals  # Offer a canonical ending even when options may be reordered.
             # Try a representative suffix with the real binder. This omits
             # repeats, out-of-order clauses and contradictory options.
             for clause in spec.clauses:
@@ -25291,7 +25484,7 @@ class Language:
                     break
         return list(dict.fromkeys(proposals))
 
-    def parse(self, text, *, parameters=None):
+    def parse(self, text, *, parameters=None, fragment=False):
         result, words, link = [], [], "start"
         stream = list(tokens(text, comparisons=True))
         windows = "read context for" in self.by_name
@@ -25299,6 +25492,13 @@ class Language:
             stream = compound_words(stream)
         for token in [*stream, Token(";", len(text), len(text))]:
             if token.key not in LINKS:
+                if token.key == "|":
+                    keys = [w.key for w in words]
+                    if not (keys in (["join", "lines", "with"], ["split", "text", "at"])
+                            or keys[:2] == ["extract", "columns"] and keys[-2:] == ["separated", "by"]):
+                        raise Fault("unsupported_operator", "Use then pipe to TOOL or quote a literal.",
+                                    span=[token.start, token.end])
+                    token = Token("|", token.start, token.end, True)
                 if token.key in ("<", ">") and not (
                     link == "then" and (
                         len(words) == 2 and words[0].key == "where"
@@ -25309,8 +25509,10 @@ class Language:
                     raise Fault("unsupported_operator", "Use then to chain steps or quote a literal.",
                                 span=[token.start, token.end])
                 words.append(token)
-                if len(words) > 256:
-                    raise Fault("limit_exceeded")
+                if len(words) > LIMITS["tokens_per_step"] and (
+                        not windows or words[0].key not in ("run", "r", "launch", "pipe")
+                        or len(words) > LIMITS["native_arguments"] + 64):
+                    raise Fault("limit_exceeded", "Reduce the argument count or supply the data through input.")
                 continue
             if not words:
                 if token.key != ";" or link in ("then", "also", "otherwise"):
@@ -25318,6 +25520,8 @@ class Language:
                 continue
             if windows:
                 words = inspection_words(words)
+            if link == "then" and words[0].key == "show" and len(words) > 1 and not self.head(words)[0]:
+                words = [Token("keep", words[0].start, words[0].end), *words[1:]]
             reuse = ("from" in self.by_name and len(words) >= 3 and (
                 [w.key for w in words[1:3]] == ["last", "result"] or words[1].key == "request"
                 or [w.key for w in words[2:4]] == ["if", "current"]))
@@ -25363,13 +25567,18 @@ class Language:
                 rest = words[n:]
                 if parameters:
                     rest = parameter_tokens(rest, parameters)
+                # On Windows, run FILE.py stays on the isolated Runner. A
+                # program name or executable uses exactly the launch policy.
+                if (windows and spec.name == "run" and rest and not rest[0].parameter
+                        and Path(rest[0].text).suffix.casefold() in ("", ".exe", ".com", ".cmd", ".bat", ".js", ".cjs", ".mjs")):
+                    spec = self.by_name["launch windows"]
                 args = parse_args(spec, rest)
             except Fault as error:
                 error.fields.setdefault("span", span)
                 raise
             result.append(Step(spec, args, link, span, text[span[0] : words[n - 1].end]))
             link, words = token.key, []
-        return self.check(result)
+        return self.check(result, fragment=fragment)
 
     def call(self, data):
         steps = []
@@ -25392,7 +25601,7 @@ class Language:
         return self.check(steps)
 
     @staticmethod
-    def check(steps):
+    def check(steps, *, fragment=False):
         if not steps or len(steps) > 64:
             raise Fault("invalid_chain")
         previous = None
@@ -25401,7 +25610,7 @@ class Language:
             if together and (step.link in ("otherwise", ";") or step.spec.effect != "read"):
                 raise Fault(
                     "independent_reads_only",
-                    "Use also between read-only chains. Use then for a dependent change.",
+                    "Use also between reads. Send program launches separately or use then for a dependent change.",
                     group=1 + sum(s.link == "also" for s in steps[:index]), step=index,
                     directive=step.name, executed=False,
                     span=step.span,
@@ -25416,8 +25625,11 @@ class Language:
             if step.args.get("each"):
                 need = ("path",)
             if need:
+                if (fragment and len(steps) == 1 and step.spec.family == "records"
+                        and step.spec.effect == "read" and "records" in need):
+                    return steps
                 if step.link != "then":
-                    raise Fault("input_required", span=step.span)
+                    raise Fault("input_required", "Put a source before this step with then.", span=step.span)
                 kind = previous.spec.returns
                 if not (kind in need or "records" in need and kind not in ("change", "legacy")):
                     raise Fault("incompatible_input", span=step.span)
@@ -25461,6 +25673,7 @@ LIMITS = {
     "rows": 100000,
     "file": 16 * MIB,
     "total": 64 * MIB,
+    "search_bytes": 512 * MIB,
     "output": 32 * MIB,
     "values": 8 * MIB,
     "selection": 4096,
@@ -25479,8 +25692,9 @@ LIMITS = {
     "requests": 8192,
     "journal_bytes": 96 * MIB,
     "journal_changes": 128,
-    "text_characters": 8192,
+    "text_characters": 131072,
     "tokens_per_step": 256,
+    "native_arguments": 4096,
     "uploads": 4,
     "queue": 16,
 }
@@ -25530,8 +25744,8 @@ def revision(key):
 
 
 def duration_limit(ctx, name, args):
-    if name == "launch windows" and args.get("behind"):
-        return getattr(ctx, "background_seconds", LIMITS["seconds"])
+    if args.get("behind") and name in ("launch windows", "pipe to", "run"):
+        return getattr(ctx, "background_seconds", 86400)
     return LIMITS["seconds"]
 
 
@@ -25615,6 +25829,7 @@ class Context:
         self.cwd = Path.cwd() if host else self.root
         self.language = language or Language(host.DIRECTIVESPECS if host else ())
         self.previous = None
+        self.tier_stack = []
         self.saved = {}
         self.environment = {}
         self.values = {}
@@ -25673,6 +25888,8 @@ class Context:
 
     def begin(self):
         self.large_stream = False
+        self.input_limit = LIMITS["total"]
+        self.subset_search = False
         self.metrics = {} if getattr(self, "measure_io", False) else None
         self.bytes = self.entries = 0
         self.versions = {}
@@ -25687,8 +25904,12 @@ class Context:
             raise Fault("timed_out", status="timed_out")
         self.bytes += size
         self.entries += count
-        if self.bytes > (2**31 if self.large_stream else LIMITS["total"]) or self.entries > LIMITS["rows"]:
-            raise Fault("limit_exceeded")
+        if self.bytes > (2**31 if self.large_stream else self.input_limit):
+            raise Fault("limit_exceeded", "Input byte limit reached. Narrow the directory, pattern or file range.",
+                        limit="input_bytes", maximum=2**31 if self.large_stream else self.input_limit)
+        if self.entries > LIMITS["rows"]:
+            raise Fault("limit_exceeded", "Too many directory entries. Search a narrower directory.",
+                        limit="entries", maximum=LIMITS["rows"])
 
     def pause(self, delay):
         self.cancel.wait(max(0, delay))
@@ -25811,6 +26032,10 @@ class Context:
         key = stamp(path) if key is None else key
         if self.versions.setdefault(path, key) != key:
             raise Fault("stale_revision", path=self.display(path))
+        return key
+
+    def version_identity(self, key):
+        """Underlying file identity, independent of the reader that will verify it."""
         return key
 
     def recheck(self, versions, code="stale_revision"):
@@ -28116,6 +28341,57 @@ def snapshot_lines(raw, snapshot):
         yield n, line[:-1].removesuffix(b"\r").decode(encoding)
 
 
+FILE_CODECS = {
+    "auto": "auto", "ascii": "ascii", "latin1": "latin-1", "utf8": "utf-8", "utf16": "utf-16",
+    "utf16be": "utf-16-be", "utf16le": "utf-16-le", "utf32": "utf-32",
+    "utf32be": "utf-32-be", "utf32le": "utf-32-le",
+}
+
+
+def file_codec(ctx, name):
+    key = name.casefold().replace("-", "")
+    codec = FILE_CODECS.get(key) or getattr(ctx, "file_codecs", {}).get(key)
+    if not codec:
+        raise Fault("invalid_encoding", "Choose auto, utf8, utf16, utf16le, utf16be, utf32, ascii or latin1.")
+    return codec
+
+
+def decoded_file(ctx, path, codec):
+    raw = ctx.read(path, LIMITS["file"])
+    if codec == "auto":
+        if raw.startswith((codecs.BOM_UTF32_LE, codecs.BOM_UTF32_BE)):
+            codec = "utf-32"
+        elif raw.startswith((codecs.BOM_UTF16_LE, codecs.BOM_UTF16_BE)):
+            codec = "utf-16"
+        else:
+            codec = "utf-8"
+    if ((codec == "utf-16" and not raw.startswith((codecs.BOM_UTF16_LE, codecs.BOM_UTF16_BE)))
+            or (codec == "utf-32" and not raw.startswith((codecs.BOM_UTF32_LE, codecs.BOM_UTF32_BE)))):
+        raise Fault("invalid_encoding", "Missing byte order mark. Specify little or big endian explicitly.")
+    try:
+        text = raw.decode(codec)
+    except UnicodeDecodeError as exc:
+        raise Fault("invalid_encoding", f"Cannot decode as {codec}.", byte=exc.start + 1) from None
+    if codec.startswith("utf-") and codec not in ("utf-16", "utf-32"):
+        if text.startswith("\ufffe"):
+            raise Fault("invalid_encoding", "Byte order does not match the file.")
+        text = text.removeprefix("\ufeff")
+    if "\0" in text:
+        raise Fault("binary_file", "Use read as bytes.")
+    return text, codec
+
+
+def decoded_lines(ctx, text, start=1, end=None, tail=None):
+    with io.StringIO(text, newline=None) as stream:
+        def lines():
+            for number, line in enumerate(islice(stream, end), 1):
+                if number % 256 == 0:
+                    ctx.tick()
+                if number >= start:
+                    yield number, line.removesuffix("\n")
+        yield from deque(lines(), maxlen=tail) if tail else lines()
+
+
 def read_file(ctx, a, incoming):
 
     fmt = a.get("format", "table" if a.get("table") else "").casefold()
@@ -28135,9 +28411,12 @@ def read_file(ctx, a, incoming):
         return result(each(), "read", schema="bytes" if byte_window else fmt or "line")
     path = ctx.resolve(a["path"])
     if "complete_lines" in a:
-        if fmt not in ("", "jsonl", "records"):
+        if fmt not in ("", "jsonl", "records", "text"):
             raise Fault("invalid_format", "Use plain text or as jsonl with complete lines.")
         raw, version, window = completed_tail(ctx, path, a["complete_lines"])
+        if fmt == "text":
+            return result(parse_data(raw, fmt, path), "read", schema="text", snapshot=window,
+                          path=ctx.display(path), encoding="utf8", revision=revision(version))
         pairs = snapshot_lines(raw, window)
         rows = (parse_rows((text for _, text in pairs), fmt, path) if fmt else
                 ({"line": n, "text": text, "name": path.name} for n, text in pairs))
@@ -28147,6 +28426,20 @@ def read_file(ctx, a, incoming):
     if not version:
         raise Fault("not_found", path=ctx.display(path))
     meta = {"path": ctx.display(path), "revision": revision(version)}
+    if a.get("first") == 0 or a.get("last") == 0:
+        # A zero-line selection checks access but does not decode the file.
+        codec = file_codec(ctx, a["encoding"]) if "encoding" in a else "utf8"
+        with ctx.open(path):
+            pass
+        return result((), "read", schema="line", encoding=codec, numbered=bool(a.get("numbers")), **meta)
+    if "encoding" in a:
+        text, codec = decoded_file(ctx, path, file_codec(ctx, a["encoding"]))
+        if fmt:
+            rows = ({"text": text},) if fmt == "text" else parse_data(text.encode("utf8"), fmt, path)
+            return result(rows, "read", schema=fmt, encoding=codec, **meta)
+        pairs = decoded_lines(ctx, text, a.get("from", 1), a.get("to", a.get("first")), a.get("last"))
+        rows = ({"line": n, "text": text, "name": path.name} for n, text in pairs)
+        return result(rows, "read", schema="line", encoding=codec, numbered=bool(a.get("numbers")), **meta)
     if byte_window:
         count = a.get("kilobytes", 0) * 1024
         start = max(version[2] - count, 0) if count else a.get("byte", 1) - 1
@@ -28178,31 +28471,247 @@ def read_file(ctx, a, incoming):
     return result(rows, "read", schema="line", encoding="utf8", numbered=bool(a.get("numbers")), **meta)
 
 
+class PatternSpan:
+    def __init__(self, left, right):
+        self.left, self.right = left, right
+
+    def start(self):
+        return self.left
+
+    def end(self):
+        return self.right
+
+
+class Lookahead:
+    """Compute positions where an assertion matches in one backward pass.
+
+    Each position seeds the accept state. Follow zero-width edges here and
+    consuming edges at the previous position. Revisiting a suffix for every
+    possible start would make even a simple assertion quadratic.
+    """
+    def __init__(self, code, first, entry, positive):
+        self.entry, self.positive = entry, positive
+        self.reverse = {}
+        for pc in range(first, len(code)):
+            atom, left, right = code[pc]
+            consumes = atom is not None and atom.pattern not in ("^", "$", r"\A", r"\b", r"\B", r"\Z", r"\z")
+            for edge in (left, right):
+                if edge is not None:
+                    self.reverse.setdefault(edge, []).append((pc, atom, consumes))
+
+    def positions(self, text, remaining):
+        remaining -= len(text) + 1
+        if remaining < 0:
+            raise Fault("pattern_limit", "Narrow the expression or search a smaller line.")
+        found = bytearray(len(text) + 1)
+        pending = []
+        for pos in range(len(text), -1, -1):
+            pending.append(0)
+            seen, previous = set(pending), []
+            while pending:
+                edges = self.reverse.get(pending.pop(), ())
+                remaining -= len(edges)
+                if remaining < 0:
+                    raise Fault("pattern_limit", "Narrow the expression or search a smaller line.")
+                for pc, atom, consumes in edges:
+                    if consumes:
+                        if pos and atom.match(text, pos - 1):
+                            previous.append(pc)
+                    elif pc not in seen and (atom is None or atom.match(text, pos)):
+                        pending.append(pc)
+                        seen.add(pc)
+            found[pos] = (self.entry in seen) == self.positive
+            pending = previous
+        return found, remaining
+
+
+class LinearPattern:
+    """Ordered Thompson search. Each instruction runs at most once per input position.
+
+    Python matches the individual Unicode characters, classes and assertions.
+    Alternation and repetition never enter its backtracking matcher together.
+    """
+    def __init__(self, text, flags):
+        self.code = [None]  # accept
+        self.loop_exits = {}
+        self.work = 4096
+        i = 0
+
+        def bad(reason):
+            raise Fault("invalid_pattern", reason, column=i + 1)
+
+        def group(depth, assertion=False):
+            nonlocal i
+            if depth > 32:
+                bad("Use fewer group levels.")
+            branches = []
+            while True:
+                parts = []
+                while i < len(text) and text[i] not in "|)":
+                    start = i
+                    if text[i] == "(":
+                        ahead = text.startswith(("(?=", "(?!"), i)
+                        if ahead and assertion:
+                            bad("Nested lookahead is unsupported.")
+                        if ahead or text.startswith("(?:", i):
+                            i += 3
+                        elif text.startswith("(?", i):
+                            bad("Use plain groups, (?:...), (?=...) or (?!...). Lookbehind and group flags are unsupported.")
+                        else:
+                            i += 1
+                        item = group(depth + 1, assertion or ahead)
+                        if ahead:
+                            item = ("ahead", item, text[start + 2] == "=")
+                        i += 1  # the closing parenthesis was validated by re.compile
+                    else:
+                        if text[i] == "[":
+                            i += 1
+                            if text[i] == "^":
+                                i += 1
+                            if text[i] == "]":
+                                i += 1
+                            while text[i] != "]":
+                                i += 2 if text[i] == "\\" else 1
+                            i += 1
+                        elif text[i] == "\\":
+                            esc = text[i + 1]
+                            if esc.isdigit():
+                                raise Fault("invalid_pattern", "Backreferences and numeric escapes require another regex engine.",
+                                            column=start + 1, feature="numeric_escape")
+                            if esc == "N":
+                                i = text.index("}", i + 2) + 1
+                            else:
+                                i += {"x": 4, "u": 6, "U": 10}.get(esc, 2)
+                        else:
+                            i += 1
+                        item = ("atom", re.compile(text[start:i], flags))
+                    repeat = re.match(r"([*+?]|\{([0-9]*)(,([0-9]*))?\})([?+]?)", text[i:])
+                    if repeat and repeat[1] != "{}":
+                        if repeat[5] == "+":
+                            bad("Possessive quantifiers are unsupported.")
+                        lo, hi = {"?": (0, 1), "*": (0, None), "+": (1, None)}.get(repeat[1], (None, None))
+                        if lo is None:
+                            lo = int(repeat[2] or 0)
+                            hi = (int(repeat[4]) if repeat[4] else None) if repeat[3] else lo
+                        if max(lo, hi or 0) > 1024:
+                            bad("Use a smaller repetition count.")
+                        item = ("repeat", item, lo, hi, repeat[5] == "?")
+                        i += repeat.end()
+                    parts.append(item)
+                branches.append(("sequence", parts))
+                if i == len(text) or text[i] == ")":
+                    return ("choice", branches)
+                i += 1
+
+        self.start = self.compile(group(0), 0)
+
+    def add(self, atom, target, other=None):
+        if len(self.code) >= 2048:
+            raise Fault("invalid_pattern", "Pattern expands to too many states. Simplify the repeated terms.")
+        self.code.append((atom, target, other))
+        return len(self.code) - 1
+
+    def compile(self, node, target):
+        self.work -= 1
+        if self.work < 0:
+            raise Fault("invalid_pattern", "Pattern expansion limit exceeded.")
+        kind, value = node[:2]
+        if kind == "atom":
+            return self.add(value, target)
+        if kind == "ahead":
+            first = len(self.code)
+            entry = self.compile(value, 0)
+            return self.add(Lookahead(self.code, first, entry, node[2]), target)
+        if kind == "sequence":
+            for part in reversed(value):
+                target = self.compile(part, target)
+            return target
+        if kind == "choice":
+            entry = self.compile(value[-1], target)
+            for branch in reversed(value[:-1]):
+                entry = self.add(None, self.compile(branch, target), entry)
+            return entry
+        lo, hi, lazy = node[2:]
+        if hi is None:
+            split = self.add(None, target)
+            self.loop_exits[split] = target
+            body = self.compile(value, split)
+            self.code[split] = (None, target, body) if lazy else (None, body, target)
+            target = split
+        else:
+            end = target
+            for _ in range(hi - lo):
+                body = self.compile(value, target)
+                target = self.add(None, end, body) if lazy else self.add(None, body, end)
+        for _ in range(lo):
+            target = self.compile(value, target)
+        return target
+
+    def search(self, text):
+        # A lower-priority match is retained only until an earlier thread wins.
+        active, best, pos, remaining = [], None, 0, 8_000_000
+        first = self.code[self.start][0] if self.start else None
+        if isinstance(first, Lookahead):
+            first = None
+        checks = {}
+        while pos <= len(text):
+            if not active and first and not best:
+                hit = first.search(text, pos)
+                if not hit:
+                    break
+                pos = hit.start()
+            if not best:
+                active.append((self.start, pos))
+            pending, active, seen, exited = active[::-1], [], set(), set()
+            while pending:
+                pc, left = pending.pop()
+                if pc in seen:
+                    # An empty iteration ends the loop at its own priority.
+                    # Visiting the exit once also bounds nested empty groups.
+                    if pc in self.loop_exits and pc not in exited:
+                        exited.add(pc)
+                        pending.append((self.loop_exits[pc], left))
+                    continue
+                seen.add(pc)
+                if not pc:
+                    best = PatternSpan(left, pos)
+                    break
+                atom, target, other = self.code[pc]
+                if atom is None:
+                    pending.extend(((other, left), (target, left)))
+                elif isinstance(atom, Lookahead):
+                    if atom not in checks:
+                        checks[atom], remaining = atom.positions(text, remaining)
+                    if checks[atom][pos]:
+                        pending.append((target, left))
+                elif hit := atom.match(text, pos):
+                    (pending if hit.end() == pos else active).append((target, left))
+            if best and not active:
+                break
+            remaining -= len(seen)
+            if remaining < 0:
+                raise Fault("pattern_limit", "Narrow the expression or search a smaller line.")
+            pos += 1
+        return best
+
+
+@lru_cache(maxsize=128)
 def pattern(text, case=False):
-    """Fixed-width Unicode regex subset. No backreferences or unbounded repetition."""
-    if len(text) > 256 or not text:
-        raise Fault("invalid_pattern")
+    if not text or len(text) > 1024:
+        raise Fault("invalid_pattern", "Use 1 to 1024 characters.")
     try:
-        # Each input position tests at most 256 atoms. Character classes, anchors,
-        # literal escapes and '.' are allowed. No groups or repetition.
-        escaped = in_class = False
-        for i, char in enumerate(text):
-            if escaped:
-                if char.isdigit():
-                    raise Fault("invalid_pattern", column=i + 1)
-                escaped = False
-            elif char == "\\":
-                escaped = True
-            elif in_class:
-                in_class = char != "]"
-            elif char == "[":
-                in_class = True
-            elif char in "()|?*+{}":
-                raise Fault("invalid_pattern", f"Unsupported {char!r} at column {i + 1}. Use fixed-width "
-                            "patterns (e.g. [0-9][0-9]) or omit as a pattern for literal text.", column=i + 1)
-        return re.compile(text, 0 if case else re.IGNORECASE)
+        flags = 0 if case else re.IGNORECASE
+        compiled = re.compile(text, flags)  # validate only
+        # Flat alternatives and a final greedy wildcard cannot multiply paths.
+        plain = text[:-2] if text.endswith((".*", ".+")) else text
+        if not any(char in plain for char in "()|?*+{}") or not any(char in text for char in "()?*+{}"):
+            return compiled
+        prefix = re.match(r"^\(\?[imsau]+\)", text)
+        return LinearPattern(text[prefix.end():] if prefix else text, compiled.flags)
     except re.error as error:
         raise Fault("invalid_pattern", str(error), column=(error.pos or 0) + 1) from None
+    except (IndexError, ValueError, RecursionError, OverflowError):
+        raise Fault("invalid_pattern", "Invalid escape, grouping or repetition count.") from None
 
 
 def literal_matches(ctx, path, expressions, context, source, counters, observed=None, count_only=False):
@@ -28305,6 +28814,7 @@ def scan_files(ctx, a):
             escaped = re.escape(term)
             expressions.append(re.compile(r"\b" + escaped + r"\b" if a.get("whole") else escaped, flags))
     context = a.get("context", 0)
+    codec = file_codec(ctx, a["encoding"]) if "encoding" in a else None
     count_only = getattr(ctx, "count_matches", False)
     out = result(code="searched", schema="match", scanned=0, lines=0, matches=0, skipped=[])
     if a.get("text_only"):
@@ -28328,7 +28838,11 @@ def scan_files(ctx, a):
             if out.data["matches"] != prior:
                 entry["unverified_matches"] = out.data["matches"] - prior
             out.data["skipped"].append(entry)
-            out.status = "partial"
+            if ctx.subset_search and out.status == "ok" and "unverified_matches" not in entry:
+                out.data["verified_subset"] = True
+            else:
+                out.data.pop("verified_subset", None)
+                out.status = "partial"
 
     def matches():
         paths = walk(ctx, root, a, recursive=True, kind="file") if root.is_dir() else ((root, "file", 0, None),)
@@ -28338,11 +28852,21 @@ def scan_files(ctx, a):
             key = version if "complete_lines" in a else ctx.record(path, statkey(info) if info is not None else None)
             if not key:
                 raise Fault("not_found", path=ctx.display(path))
+            # Sample large candidates before reading/decompressing a whole
+            # line. A NUL is conclusive under the same UTF-8 rule as text_lines.
+            # An inconclusive prefix always falls through to full validation.
+            if not codec and "complete_lines" not in a and key[2] > 65536:
+                with ctx.open(path, observed=info) as probe:
+                    head = probe.read(8192)
+                    ctx.tick(len(head))
+                if b"\0" in head:
+                    reject(path, Fault("binary_file"), prior)
+                    continue
             # The display path is expensive on deep Windows tiers. A literal
             # search can scan many files without producing a single match.
             source = None
             if (
-                "complete_lines" not in a and key[2] <= LIMITS["file"]
+                not codec and "complete_lines" not in a and key[2] <= LIMITS["file"]
                 and not a.get("pattern")
                 and all("\n" not in s and "\r" not in s for s in terms)
             ):
@@ -28358,9 +28882,17 @@ def scan_files(ctx, a):
             label = ctx.display(path)
             source = dict(path=label, file=label, name=path.name, revision=revision(key))
             before = deque(maxlen=context)
-            lines = snapshot_lines(raw, window) if "complete_lines" in a else text_lines(ctx, path)
+            if codec:
+                try:
+                    text, _ = decoded_file(ctx, path, codec)
+                except Fault as error:
+                    reject(path, error, prior)
+                    continue
+                lines = decoded_lines(ctx, text)
+            else:
+                lines = snapshot_lines(raw, window) if "complete_lines" in a else text_lines(ctx, path)
             try:
-                if a.get("text_only"):
+                if not codec and (a.get("text_only") or ctx.subset_search and path != root):
                     # Validate streaming files before yielding to a reducer.
                     # The literal fast path above already decodes the whole file.
                     for _ in text_lines(ctx, path):
@@ -28571,8 +29103,28 @@ def perform_files(ctx, name, a, incoming):
         if ctx.saved.pop(a["name"], None) is None:
             raise Fault("not_found")
         return result(code="forgotten")
-    if name in ("change tier", "return to previous tier"):
-        if name == "return to previous tier":
+    if name in ("resolve path", "join path", "split path"):
+        path = ctx.resolve(a["path"])
+        if name == "join path":
+            child = a["child"]
+            if not child or child.startswith("/") or Path(child).anchor or re.match(r"^\d+/", child):
+                raise Fault("invalid_path", "Use a relative child path.")
+            path = ctx.resolve(ctx.display(path).rstrip("/") + "/" + child)
+        if name == "resolve path" and not ctx.record(path):
+            raise Fault("not_found", path=ctx.display(path))
+        row = dict(path=ctx.display(path))
+        if name == "split path":
+            root = ctx.drives[ctx.drive(path)]
+            row.update(parent=ctx.display(path.parent) if path != root else None,
+                       name=path.name if path != root else "", stem=path.stem if path != root else "",
+                       extension=path.suffix if path != root else "")
+        return result([row], "resolved")
+    if name in ("change tier", "return to previous tier", "push tier", "pop tier"):
+        if name == "pop tier":
+            if not ctx.tier_stack:
+                raise Fault("empty_stack", "Use push tier PATH first.")
+            path = ctx.tier_stack[-1]
+        elif name == "return to previous tier":
             path = ctx.previous
         elif a.get("saved"):
             path = ctx.saved.get(a["name"])
@@ -28585,6 +29137,12 @@ def perform_files(ctx, name, a, incoming):
             raise Fault("not_a_tier")
         if not os.access(path, os.X_OK):
             raise PermissionError()
+        if name == "push tier":
+            if len(ctx.tier_stack) >= 128:
+                raise Fault("limit_exceeded", "At most 128 tiers may be pushed.")
+            ctx.tier_stack.append(ctx.cwd)
+        elif name == "pop tier":
+            ctx.tier_stack.pop()
         ctx.previous, ctx.cwd = ctx.cwd, path
         return result([{"path": ctx.display()}], "changed_tier")
     path = ctx.resolve(a.get("path", "."), write=bool(a.get("writing")))
@@ -28677,7 +29235,12 @@ def invalid_number(value):
 
 def parse_json(text):
     try:
-        return json.loads(text, object_pairs_hook=unique, parse_constant=invalid_number, parse_float=Decimal)
+        value = json.loads(text, object_pairs_hook=unique, parse_constant=invalid_number, parse_float=Decimal)
+        if "\\ud" in text or "\\uD" in text:
+            # Reject unpaired surrogate escapes before they reach the output
+            # encoder, including those in object keys and nested records.
+            json.dumps(value, ensure_ascii=False, default=str).encode("utf-8")
+        return value
     except json.JSONDecodeError as error:
         raise Fault("invalid_json", error.msg, line=error.lineno, column=error.colno) from None
     except (ValueError, RecursionError):
@@ -29001,12 +29564,44 @@ def key(value):
     return (type(value).__name__, json_text(value))
 
 
+def text_result(text, code):
+    return result([{"text": text}], code, schema="text")
+
+
+def convert_rows(ctx, name, a, incoming):
+    fmt = a["format"].casefold()
+    if name == "format as":
+        if fmt == "list":
+            def item(row):
+                return "\n".join(f"{key} - {json_text(value)}" for key, value in row.items())
+            return text_result("\n\n".join(map(item, incoming)), "formatted")
+        suffix = ".tsv" if fmt == "table" else "." + fmt
+        schema = "text" if fmt == ctx.incoming_schema == "text" else None
+        return text_result(serialize(incoming, suffix, schema=schema).decode("utf-8"), "formatted")
+    if name == "parse input as":
+        data = input_bytes(ctx)
+    elif ctx.incoming_schema == "bytes":
+        data = serialize(incoming, "", schema="bytes")
+    else:
+        if any(not isinstance(single(row), str) for row in incoming):
+            raise Fault("incompatible_input", "Use text lines, bytes or a single text field.")
+        separator = "" if ctx.incoming_schema == "text" else "\n"
+        data = separator.join(single(row) for row in incoming).encode("utf-8")
+    if fmt == "text":
+        return text_result(data.decode("utf8"), "parsed")
+    return result(parse_data(data, fmt, None), "parsed")
+
+
 def perform_records(ctx, name, a, incoming):
 
     if name in QUERY_NAMES:
         return perform_queries(ctx, name, a, incoming)
     field = a.get("field")
     value = lambda row: field_value(row, field, a.get("literal"))
+    if name == "emit":
+        return text_result(a["text"], "literal")
+    if name in ("format as", "parse as", "parse input as"):
+        return convert_rows(ctx, name, a, incoming)
     if name == "check json":
         parse_json(ctx.read(ctx.resolve(a["path"])).decode("utf-8-sig"))
         return result([{"valid": True}], "valid")
@@ -29120,7 +29715,17 @@ def perform_records(ctx, name, a, incoming):
                 selected = value(row)
                 yield selected if isinstance(selected, dict) else {field: selected}
             elif name == "keep":
-                yield {f: field_value(row, f, f in a.get("literal_fields", ())) for f in a["fields"]}
+                fields, literals = [], a.get("literal_fields", ())
+                for field_name in a["fields"]:
+                    names = field_name.split()
+                    if (field_name not in row and field_name not in literals and len(names) > 1
+                            and all(n in row for n in names)):
+                        fields.extend(names)
+                    else:
+                        fields.append(field_name)
+                if len(fields) != len(set(fields)):
+                    raise Fault("invalid_field")
+                yield {f: field_value(row, f, f in literals) for f in fields}
             elif name == "omit":
                 omitted = set(a["fields"])
                 if not omitted <= row.keys():
@@ -29575,7 +30180,7 @@ SOURCES = (
 def can_pipe(step, following):
     return (
         following
-        and step.name in SOURCES
+        and (step.name in SOURCES or step.spec.family == "windows" and step.name.startswith(("list ", "read ")))
         and following.link == "then"
         and following.name in CONSUMERS
         and step.spec.effect == "read"
@@ -29671,14 +30276,17 @@ def settle(streams):
 # Operations Server side of Brick's private, catalogue-only Runner channel.
 
 ENVIRONMENT = ("BRICK_STUDY", "BRICK_PROJECT", "BRICK_TEST", "BRICK_DATA", "BRICK_MODE")
-MAX_INPUT = 32768
+MAX_INPUT = 40 * 1024  # Leave room for base64, arguments and metadata in the 64 KiB broker frame.
 MAX_LOG = 256 * 1024
 MAX_JOBS = 64
 MAX_LIVE = 8
 RETENTION = 300
 INTERNAL = {"action", "op", "_peer_checked", "_peer", "_peer_pid", "_peer_uid", "_peer_gid", "method"}
 FIELDS = {
-    "start": {"arguments", "input", "cwd", "environment", "duration"},
+    "start": {"arguments", "input", "cwd", "environment", "duration", "open_input"},
+    "send": {"job", "input"},
+    "eof": {"job"},
+    "interrupt": {"job"},
     "get": {"job", "wait_ms"},
     "log": {"job", "stream", "offset"},
     "stop": {"job"},
@@ -29751,6 +30359,9 @@ class Supervisor:
             "stdout_bytes": len(job["stdout"]),
             "stderr_bytes": len(job["stderr"]),
             "dropped": dict(job["dropped"]),
+            "input": "open" if job["open_input"] else "closed",
+            **({"unsent_bytes": job["unsent"]} if not job["open_input"] and job["unsent"] and
+               job["done"].is_set() else {}),
         }
 
     def request(self, request):
@@ -29770,7 +30381,7 @@ class Supervisor:
                         len(self.jobs) >= MAX_JOBS
                         or sum(not j["done"].is_set() for j in self.jobs.values()) >= MAX_LIVE
                     ):
-                        raise ValueError("job limit")
+                        raise Fault("job_limit", "Wait for a running job to finish or a retained log to expire.")
                     job = self.start(request, owner)
                     self.jobs[job["record"]["id"]] = job
                 elif method == "list":
@@ -29784,6 +30395,21 @@ class Supervisor:
                         raise PermissionError("job unavailable")
                     if method == "stop":
                         job["stop"].set()
+                    elif method in ("send", "eof", "interrupt"):
+                        if job["done"].is_set() or job["process"].poll() is not None:
+                            raise Fault("operation_finished")
+                        if method == "interrupt":
+                            self.signal(job["process"], signal.SIGINT)
+                        elif not job["open_input"]:
+                            raise Fault("input_closed", "Run with open input to stream data.")
+                        elif method == "eof":
+                            job["open_input"] = False
+                        else:
+                            data = base64.b64decode(request["input"], validate=True)
+                            if len(data) > MAX_INPUT or job["unsent"] + len(data) > 4 * MAX_INPUT:
+                                raise Fault("input_queue_full", "Wait for the program to read pending input.")
+                            job["pending"].extend(data)
+                            job["unsent"] += len(data)
                     elif method == "log":
                         stream, offset = request.get("stream"), request.get("offset")
                         if (
@@ -29813,6 +30439,8 @@ class Supervisor:
                 "message": e.strerror or str(e),
                 "correlation": correlation,
             }
+        except Fault as e:
+            return {"status": "error", "code": e.code, "message": str(e), "correlation": correlation}
         except (TypeError, ValueError, KeyError) as e:
             return {
                 "status": "error",
@@ -29861,7 +30489,8 @@ class Supervisor:
         environment = server.applicationenvironment(request.get("environment", {}), limits)
         data = base64.b64decode(request.get("input", ""), validate=True)
         duration = request.get("duration", 600)
-        if type(duration) is not int or not 1 <= duration <= 600 or len(data) > MAX_INPUT:
+        if (type(duration) is not int or not 1 <= duration <= 86400 or len(data) > MAX_INPUT
+                or type(request.get("open_input", False)) is not bool):
             raise ValueError("job limits exceeded")
         if not server.peerstillvalid(request["_peer"]) or scope(server) != owner[2]:
             raise PermissionError("session changed")
@@ -29892,6 +30521,9 @@ class Supervisor:
                 "stderr": bytearray(),
                 "dropped": {"stdout": 0, "stderr": 0},
                 "deadline": time.monotonic() + duration,
+                "open_input": request.get("open_input", False),
+                "pending": bytearray(),
+                "unsent": len(data),
                 "peer": dict(request["_peer"]),
                 "record": {
                     "id": job_id,
@@ -29962,13 +30594,25 @@ class Supervisor:
                 elif now - terminating > 0.5:
                     self.signal(process, signal.SIGKILL)
                 if not data and not process.stdin.closed:
-                    process.stdin.close()
+                    with self.lock:
+                        if job["pending"]:
+                            data = bytes(job["pending"])
+                            job["pending"].clear()
+                        elif not job["open_input"]:
+                            process.stdin.close()
                 ready, writable, _ = select.select(list(pipes), [process.stdin] if data else [], [], 0.03)
                 if writable:
                     try:
-                        data = data[os.write(process.stdin.fileno(), data) :]
+                        sent = os.write(process.stdin.fileno(), data)
+                        data = data[sent:]
+                        with self.lock:
+                            job["unsent"] -= sent
                     except BrokenPipeError:
                         data = b""
+                        with self.lock:
+                            job["open_input"] = False
+                            job["pending"].clear()
+                            process.stdin.close()
                     except BlockingIOError:
                         pass
                 for pipe in ready:
@@ -29992,6 +30636,8 @@ class Supervisor:
                 pipe.close()
             code = process.wait()
             with self.lock:
+                job["pending"].clear()
+                job["open_input"] = False
                 job["record"].update(state=state, exit=code, ended=time.time())
                 job["expires"] = time.monotonic() + RETENTION
                 job["done"].set()
@@ -30002,7 +30648,14 @@ class Supervisor:
 def job_request(ctx, method, **fields):
     if not ctx.host:
         raise Fault("provider_unavailable", provider="operations")
-    response = ctx.host.opsrequest(dict(op="BRICK_JOB", method=method, **fields), timeout=6.0)
+    request = dict(op="BRICK_JOB", method=method, **fields)
+    if (method == "start" and not hasattr(ctx, "job_input_limit")
+            and len(json.dumps(request)) + 1 > 65536):
+        # The Operations socket uses ASCII-escaped JSON. Long Unicode paths
+        # can consume the headroom reserved for the arguments and metadata.
+        raise Fault("limit_exceeded", "Shorten the arguments or send the input in smaller chunks.",
+                    limit="operations_frame")
+    response = ctx.host.opsrequest(request, timeout=6.0)
     if not response:
         raise Fault("broker_unavailable" if method != "start" else "outcome_unknown")
     if response.get("status") != "ok":
@@ -30036,9 +30689,13 @@ def lookup_job(ctx, key, *, following=False):
     return matches[0]
 
 
-def start_job(ctx, path, args, cwd, data=b"", duration=600):
-    if len(data) > MAX_INPUT:
-        raise Fault("input_too_large", maximum=MAX_INPUT)
+def job_input_limit(ctx):
+    return getattr(ctx, "job_input_limit", MAX_INPUT)
+
+
+def start_job(ctx, path, args, cwd, data=b"", duration=600, *, open_input=False):
+    if len(data) > job_input_limit(ctx):
+        raise Fault("input_too_large", maximum=job_input_limit(ctx))
     if not ctx.host:
         raise Fault("provider_unavailable", provider="operations")
     roots = ("/master/", "/software/", "/.ephemeral/volumes/")
@@ -30059,6 +30716,7 @@ def start_job(ctx, path, args, cwd, data=b"", duration=600):
         cwd=str(cwd),
         input=base64.b64encode(data).decode("ascii"),
         duration=duration,
+        **({"open_input": True} if open_input else {}),
     )
     job = response["job"]
     job["order"] = "%" + str(len(ctx.jobs) + 1)
@@ -30185,11 +30843,15 @@ def completion(job, rows=None):
     state, code = job["state"], job.get("exit")
     status = {"cancelled": "cancelled", "timed_out": "timed_out", "lost": "failed"}.get(state)
     status = status or ("failed" if code else "ok")
+    reason = state if not code or state != "exited" else "nonzero_exit"
     if any(job["dropped"].values()) and rows is not None and status == "ok":
-        status = "partial"
+        status, reason = "partial", "output_limit"
+    if job.get("unsent_bytes") and status == "ok" and state == "exited":
+        status, reason = "partial", "input_incomplete"
     return result(
         [job] if rows is None else rows,
-        state if not code or state != "exited" else "nonzero_exit",
+        reason,
+        **({"unsent_bytes": job["unsent_bytes"]} if job.get("unsent_bytes") else {}),
         status=status,
         job=job["id"],
         exit=code,
@@ -30198,13 +30860,131 @@ def completion(job, rows=None):
     )
 
 
-def run_job(ctx, a):
+def input_bytes(ctx, encoded=False):
+    if ctx.input is None:
+        raise Fault("input_required")
+    data = ctx.input if isinstance(ctx.input, bytes) else ctx.input.encode("utf-8")
+    if encoded:
+        try:
+            return base64.b64decode(data, validate=True)
+        except ValueError:
+            raise Fault("invalid_input", "Supply valid base64 bytes.") from None
+    return data
+
+
+def pipe_records(ctx, incoming, maximum):
+    """Text lines and scalar values use LF. Structured rows travel as JSON Lines."""
+    out = bytearray()
+    for row in incoming:
+        ctx.tick()
+        exact = ctx.incoming_schema in ("text", "bytes")
+        if ctx.incoming_schema == "bytes" and "base64" in row:
+            data = base64.b64decode(row["base64"], validate=True)
+        elif (isinstance(row.get("text"), str) and (set(row) == {"text"} or ctx.incoming_schema == "line"
+                or ctx.incoming_schema == "log" and set(row) == {"stream", "text"})):
+            data = row["text"].encode("utf-8")
+        elif set(row) == {"value"} and isinstance(row["value"], str):
+            data = row["value"].encode("utf-8")
+        else:
+            data = json_text(row).encode("utf-8")
+        if len(out) + len(data) + int(not exact) > maximum:
+            raise Fault("input_too_large", maximum=maximum)
+        out.extend(data)
+        if not exact:
+            out.append(10)
+    return bytes(out)
+
+
+def job_output(ctx, key):
+    job = job_request(ctx, "get", job=key)["job"]
+    if job["state"] == "running" or job["dropped"]["stdout"] or job.get("unsent_bytes"):
+        raise Fault("incomplete_output", "Wait for a complete capture before piping stdout.")
+    return log(ctx, key, "stdout")[0]
+
+
+def program_arguments(ctx, args):
+    """Append an explicit snapshot as literal argv. No splitting, expansion or reparsing."""
+    argv = list(args.get("arguments", ()))
+    if "argument_value" not in args:
+        return argv
+    rows = ctx.values.get(args["argument_value"])
+    if rows is None:
+        raise Fault("unknown_value", "Use then remember as NAME to prepare the arguments.")
+    if not rows:
+        raise Fault("empty_arguments", "The saved selection was empty. No program started.")
+    if len(argv) + len(rows) > LIMITS["native_arguments"]:
+        raise Fault("argument_limit")
+    for row in rows:
+        if args.get("path_arguments"):
+            value = row.get("path") if "path" in row else single(row)
+            if not isinstance(value, str) or not value:
+                raise Fault("path_required")
+            value = str(ctx.resolve(value))
+        else:
+            if len(row) != 1:
+                raise Fault("projection_required", "Select one field with then get FIELD before saving the arguments.")
+            value = single(row)
+            if isinstance(value, (int, float, Decimal)):
+                value = json_text(value)
+        if not isinstance(value, str) or "\0" in value:
+            raise Fault("invalid_arguments", "Each saved argument must be one string or number.")
+        argv.append(value)
+    return argv
+
+
+def job_targets(ctx, args):
+    """Validate destinations before launch. The transaction rechecks each file after exit."""
+    targets, seen = {}, set()
+    for key in ("output", "errors"):
+        if key not in args:
+            continue
+        path = ctx.resolve(args[key], write=True)
+        spelling = ctx.display(path).casefold()
+        if spelling in seen:
+            raise Fault("duplicate_destination")
+        seen.add(spelling)
+        if not path.parent.is_dir():
+            raise Fault("missing_parent", path=ctx.display(path.parent))
+        before = ctx.record(path)
+        append = args.get("append_" + key, False)
+        replace = append or args.get("replace_" + key, False)
+        prefix = b""
+        if before:
+            if not replace:
+                raise Fault("already_exists", path=ctx.display(path))
+            previous = path.stat(follow_symlinks=False)
+            if not stat.S_ISREG(previous.st_mode) or previous.st_nlink != 1:
+                raise Fault("regular_file_required", path=ctx.display(path))
+            if previous.st_size > LIMITS["file"]:
+                raise Fault("file_too_large", path=ctx.display(path))
+            if append:
+                prefix = ctx.read(path, LIMITS["file"])
+        targets[key] = (path, replace, prefix)
+    return targets
+
+
+def save_job_output(ctx, receipt, targets, read, label):
+    """Save both streams under one undo ID. Preserve the job receipt on a late conflict."""
+    if not targets:
+        return
+    try:
+        tx = Change(ctx, label)
+        for key, (path, replace, prefix) in targets.items():
+            stream = "stdout" if key == "output" else "stderr"
+            tx.put(path, prefix + read(stream), replace=replace)
+        receipt.data["saved"] = tx.finish().data
+    except (Fault, OSError) as exc:
+        receipt.status, receipt.code = "failed", "save_output_failed"
+        receipt.data["save_error"] = failure(exc).code
+
+
+def run_job(ctx, a, *, piped=None):
     if ctx.host and a["path"] in ctx.host.RUNAPPLICATIONALIASES:
-        if len(a.get("arguments", ())) > 8 or set(a) - {"path", "arguments", "front", "behind"}:
+        if piped is not None or len(a.get("arguments", ())) > 8 or set(a) - {"path", "arguments", "front", "behind"}:
             raise Fault("invalid_arguments")
         return ctx.legacy("run", [a["path"], *a.get("arguments", []), "behind"])
     path = ctx.resolve(a["path"])
-    if ctx.gui and not a.get("behind") and not set(a) - {"path", "front", "arguments"}:
+    if piped is None and ctx.gui and not a.get("behind") and not set(a) - {"path", "front", "arguments"}:
         if not ctx.host:
             raise Fault("graphical_only")
         if not path.is_file():
@@ -30217,27 +30997,27 @@ def run_job(ctx, a):
             )
         return result([{"pid": pid, "name": path.name, "state": "interactive"}], "console_opened")
     cwd = ctx.resolve(a["cwd"]) if "cwd" in a else ctx.cwd
-    input_data = ctx.read(ctx.resolve(a["input"]), MAX_INPUT) if "input" in a else b""
-    targets = {k: ctx.resolve(a[k], write=True) for k in ("output", "errors") if k in a}
-    if len(set(targets.values())) != len(targets):
-        raise Fault("duplicate_destination")
-    for target in targets.values():
-        if ctx.record(target):
-            raise Fault("already_exists")
-    duration = seconds(a, 600 if a.get("behind") else 30)
-    job = start_job(ctx, path, a.get("arguments", []), cwd, input_data, duration)
+    if piped is not None:
+        input_data = piped
+    elif "source_job" in a:
+        reader = getattr(ctx, "job_stdout", None)
+        input_data = reader(a["source_job"]) if reader else job_output(ctx, lookup_job(ctx, a["source_job"]))
+    elif a.get("attached"):
+        input_data = input_bytes(ctx, a.get("base64"))
+    else:
+        input_data = ctx.read(ctx.resolve(a["input"]), job_input_limit(ctx)) if "input" in a else b""
+    targets = job_targets(ctx, a)
+    duration = seconds(a, 600 if a.get("behind") else 30, maximum=duration_limit(ctx, "run", a))
+    job = start_job(ctx, path, program_arguments(ctx, a), cwd, input_data, duration,
+                    open_input=a.get("open_input", False))
     key = job["id"]
     if a.get("behind"):
         return result([job], "launched", job=key, pid=job["pid"], schema="operation")
     wait_job(ctx, key, duration + 2, owning=True)
     rows, job, data = captured(ctx, key)
     receipt = completion(job, rows)
-    if targets and not any(job["dropped"].values()):
-
-        tx = Change(ctx, "run")
-        for k, target in targets.items():
-            tx.put(target, data["stdout" if k == "output" else "stderr"])
-        receipt.data["saved"] = tx.finish().data
+    if not any(job["dropped"].values()):
+        save_job_output(ctx, receipt, targets, data.__getitem__, "run")
     return receipt
 
 
@@ -30260,6 +31040,10 @@ def perform_jobs(ctx, name, a, incoming):
         return result([{"name": key, "value": ctx.environment[key]}], "environment")
     if name == "run":
         return run_job(ctx, a)
+    if name == "pipe to":
+        source = ctx.incoming_job
+        data = job_output(ctx, lookup_job(ctx, source)) if source else pipe_records(ctx, incoming, job_input_limit(ctx))
+        return run_job(ctx, a, piped=data)
     if name in ("list operations", "session operations"):
         if a.get("here") or name == "session operations":
             return result(job_request(ctx, "list")["jobs"], "operations")
@@ -30286,9 +31070,12 @@ def perform_jobs(ctx, name, a, incoming):
     if name == "cancel request":
         raise Fault("control_frame_required", "Send a cancel control frame while the request is active.")
     if a.get("it") or name == "read its log":
-        if len(incoming) != 1 or "id" not in incoming[0]:
+        target = getattr(ctx, "incoming_job", None)
+        if not target and len(incoming) == 1:
+            target = incoming[0].get("id")
+        if not target:
             raise Fault("operation_required")
-        key = lookup_job(ctx, incoming[0]["id"])
+        key = lookup_job(ctx, target)
     else:
         try:
             key = lookup_job(ctx, a["target"], following=name == "follow log")
@@ -30314,6 +31101,16 @@ def perform_jobs(ctx, name, a, incoming):
             if ctx.host and name == "operation details" and e.code == "job_unavailable":
                 return ctx.legacy(name, [a["target"]])
             raise
+    if name in ("send input to", "close input of", "interrupt operation"):
+        fields = {}
+        if name == "send input to":
+            data = input_bytes(ctx, a.get("base64"))
+            if len(data) > job_input_limit(ctx):
+                raise Fault("input_too_large", maximum=job_input_limit(ctx))
+            fields["input"] = base64.b64encode(data).decode("ascii")
+        action = {"send input to": "send", "close input of": "eof", "interrupt operation": "interrupt"}[name]
+        row = job_request(ctx, action, job=key, **fields)["job"]
+        return result([row], action, job=key, schema="operation")
     if name == "wait for":
         return completion(wait_job(ctx, key, seconds(a)))
     if name == "stop operation":
@@ -30323,13 +31120,28 @@ def perform_jobs(ctx, name, a, incoming):
     if name == "follow log":
         return follow(ctx, key, a)
     if name in ("read its log", "read log"):
-        rows, job, _ = captured(ctx, key, a.get("last"))
+        rows, job, data = captured(ctx, key, a.get("last"))
+        fmt = a.get("format", "").casefold()
+        if fmt == "bytes":
+            rows = [dict(stream=stream, offset=pos, base64=base64.b64encode(raw[pos:pos + 4096]).decode("ascii"))
+                    for stream, raw in data.items() for pos in range(0, len(raw), 4096)]
+        elif fmt in ("json", "jsonl", "csv", "tsv"):
+            rows = parse_data(data["stdout"], fmt, None)
+            if a.get("last"):
+                rows = deque(rows, maxlen=min(a["last"], LIMITS["rows"]))
+        elif fmt in ("text", "lines"):
+            rows = [dict(stream=k, text=line) for k, raw in data.items()
+                    for line in raw.decode("utf-8").splitlines()[-a.get("last", MAX_LOG):]]
+        elif fmt:
+            raise Fault("invalid_format")
         return result(
             rows,
             "log",
             job=key,
             exit=job["exit"],
             dropped=job["dropped"],
+            **({"format": fmt} if fmt else {}),
+            **({"stderr_bytes": len(data["stderr"])} if data["stderr"] else {}),
             status="partial" if any(job["dropped"].values()) else "ok",
             schema="log",
         )
@@ -30482,7 +31294,7 @@ def attached(ctx, binary=False):
 
 def selection(ctx, value, wildcard, tier):
     if wildcard:
-        directory, separator, pattern = value.rpartition("/")
+        directory, separator, pattern = value.replace(os.sep, "/").rpartition("/")
         if not pattern or any(ch in directory for ch in "*?["):
             raise Fault("invalid_pattern", "Only the last path component can be a wildcard.")
         root = ctx.resolve(directory + "/" if separator else ".")
@@ -30750,7 +31562,13 @@ def edit(ctx, tx, name, a):
         )
     elif name == "convert" and (a.get("windows") or a.get("unix")):
         text = re.sub(r"\r\n?|\n", "\r\n" if a.get("windows") else "\n", text)
-    tx.put(target, bom + text.encode("utf8"), replace=True, observed=raw)
+    new = bom + text.encode("utf8")
+    if a.get("syntax"):
+        try:
+            compile(new, str(target), "exec", dont_inherit=True)
+        except SyntaxError as e:
+            raise Fault("syntax_error", e.msg, path=ctx.display(target), line=e.lineno, column=e.offset) from None
+    tx.put(target, new, replace=True, observed=raw)
 
 
 def patch(ctx, tx, a):
@@ -30997,7 +31815,10 @@ def change(ctx, name, a, incoming):
         else:
             raise Fault("provider_unavailable")
         tx.put(path, data, replace=append or a.get("replacing"))
-    return tx.finish(a.get("preview"))
+    outcome = tx.finish(a.get("preview"))
+    if a.get("syntax") and outcome.status == "ok":
+        outcome.data["syntax"] = "valid"
+    return outcome
 
 
 # Inspectable Python projects. Discovery and syntax checking never import project code.
@@ -31727,7 +32548,32 @@ def services(ctx, name, a):
     return read_file(ctx, {"path": "1" + location, "last": a.get("last", 30)}, ())
 
 
+def format_timestamp(now, layout):
+    """Portable numeric timestamp fields with fixed widths and no locale expansion."""
+    if layout in ("iso", "o", "O"):
+        return now.isoformat(timespec="microseconds")
+    if layout == "T":
+        layout = "HH:mm:ss"
+    offset = now.strftime("%z")
+    parts = {"yyyy": f"{now.year:04}", "MM": f"{now.month:02}", "dd": f"{now.day:02}",
+             "HH": f"{now.hour:02}", "mm": f"{now.minute:02}", "ss": f"{now.second:02}",
+             "fff": f"{now.microsecond // 1000:03}", "ffffff": f"{now.microsecond:06}",
+             "zzz": offset[:3] + ":" + offset[3:], "T": "T"}
+    if offset == "+0000":
+        parts["Z"] = "Z"
+    if not layout or len(layout) > 128 or "\n" in layout or "\r" in layout:
+        raise Fault("invalid_time_format")
+    try:
+        return re.sub(r"yyyy|MM|dd|HH|mm|ss|ffffff|fff|zzz|[A-Za-z%]", lambda m: parts[m[0]], layout)
+    except KeyError:
+        raise Fault("invalid_time_format", "Use iso or a layout such as 'yyyy-MM-dd HH:mm:ss.fff zzz'.") from None
+
+
 def perform_system(ctx, name, a, incoming):
+    if name == "wait":
+        ms = a["millis"] if "millis" in a else seconds(a) * 1000
+        ctx.pause(ms / 1000)
+        return result([dict(milliseconds=ms)], "waited")
     if name in ("receive", "download", "check connection to"):
         return network(ctx, name, a)
     if name in ("show services", "show service", "read service log"):
@@ -31790,12 +32636,16 @@ def perform_system(ctx, name, a, incoming):
         zone = a.get("zone") or (ctx.host.configuredtimezone() if ctx.host else "UTC")
         if zone.casefold() == "utc":
             tz = datetime.UTC
+        elif zone.casefold() == "local":
+            tz = datetime.datetime.now().astimezone().tzinfo
         elif ctx.host:
             tz = ctx.host.timezoneobject(zone)
         else:
             raise Fault("timezone_unavailable")
         epoch = time.time()
         now = datetime.datetime.fromtimestamp(epoch, tz)
+        if "layout" in a:
+            return result([{"text": format_timestamp(now, a["layout"])}], "time", schema="text")
         return result(
             [
                 {
@@ -31975,10 +32825,12 @@ def explain(ctx, name, a):
     if name == "show limits":
         return result([LIMITS])
     if name in ("check directive", "explain"):
-        steps = language.parse(a["text"])
+        steps = language.parse(a["text"], fragment=True)
         rows = []
         for index, step in enumerate(steps, 1):
             validate_pattern(step)
+            if step.name in ("read", "search") and "encoding" in step.args:
+                file_codec(ctx, step.args["encoding"])
             row = dict(
                 step.typed(),
                 span=step.span,
@@ -31989,11 +32841,25 @@ def explain(ctx, name, a):
             )
             if step.name == "set environment":
                 row["args"] = {"name": step.args["name"], "value": "<redacted>"}
+            elif "environment" in step.args:
+                row["args"] = {**step.args, "environment": "<redacted>"}
             if policy:
                 row.update(policy.describe(step.spec, step, len(steps), chain=steps),
                            group=1 + sum(s.link == "also" for s in steps[:index]), step=index)
+            if len(steps) == 1 and step.spec.accepts and row.get("mcp") != "denied":
+                row.update(reason="input_required", message="Valid record step. Use a source followed by then.")
+                if policy:
+                    row["mcp"] = "conditional"
             rows.append(row)
         return result(rows, "valid")
+    if name == "show skipped files for":
+        saved = ctx.last if a["target"].casefold() == "last" else ctx.receipts.get(a["target"])
+        if saved is None:
+            raise Fault("unknown_request")
+        rows = (dict(step=step["step"], kind=key, **row)
+                for step in saved["steps"] if step["directive"] == "search"
+                for key in ("skipped", "excluded") for row in step.get(key, ()))
+        return result(rows, "skipped_files")
     if name in ("show request", "show last result"):
         saved = ctx.last if name == "show last result" else ctx.receipts.get(a["target"])
         if saved is None:
@@ -32024,7 +32890,7 @@ def explain(ctx, name, a):
             schema.update(
                 limits=LIMITS,
                 available=available(ctx, spec),
-                quotation="Quote literals with single or double quotes. Double the matching quote inside a literal.",
+                quotation="Quote literals with single quotes. Double apostrophes inside a literal.",
             )
             if policy:
                 schema.update(policy.describe(spec))
@@ -32036,7 +32902,8 @@ def explain(ctx, name, a):
                     "roots": ["1/master/", "1/software/", "mounted volumes"],
                     "arguments": 6,
                     "argument_bytes": 256,
-                    "stdin": "attached file or EOF",
+                    "stdin": "attached input, file, completed job, live input or EOF",
+                    "input_bytes": job_input_limit(ctx),
                 }
             return result([schema], "help")
         a = {"category": topic}
@@ -32126,6 +32993,12 @@ def dispatch(ctx, step, incoming):
 
 
 def validate_pattern(step):
+    if step.args.get("operator") == "matches" and not step.args.get("reference"):
+        try:
+            pattern(step.args["value"], True)
+        except Fault as error:
+            error.fields["span"] = step.span
+            raise
     if step.name == "search" and step.args.get("pattern"):
         for term in step.args.get("terms", [step.args.get("term")]):
             try:
@@ -32174,10 +33047,13 @@ def validate(ctx, steps):
                 "save bytes to",
                 "replace lines",
                 "save recipe",
+                "send input to",
             )
             and ctx.input is None
         ):
             raise Fault("input_required", span=step.span)
+        if step.args.get("attached") and ctx.input is None:
+            raise Fault("input_required", "Supply the input field.", span=step.span)
         if "seconds" in step.args or "minutes" in step.args:
             try:
                 seconds(step.args, maximum=duration_limit(ctx, step.name, step.args))
@@ -32186,6 +33062,8 @@ def validate(ctx, steps):
                 raise
         if step.spec.effect == "irreversible" and not step.args.get("confirmed"):
             raise Fault("confirmation_required", status="needs_approval", span=step.span)
+        if step.name in ("read", "search") and "encoding" in step.args:
+            file_codec(ctx, step.args["encoding"])
         validate_pattern(step)
 
 
@@ -32224,6 +33102,9 @@ def sequence(ctx, steps, *, validated=False):
     """Execute independent sequences and conditional branches, retaining every outcome."""
     if not validated:
         validate(ctx, steps)
+    if (any(s.name == "search" for s in steps)
+            and all(s.spec.effect == "read" and (s.name == "search" or s.spec.family == "records") for s in steps)):
+        ctx.input_limit = LIMITS["search_bytes"]
     if any(step.link == "also" for step in steps):
         # Source inspection and file discovery in the same batch must
         # observe shared paths through a consistent revision provider.
@@ -32315,7 +33196,9 @@ def together(ctx, steps):
             # or keep the stricter live revision when the batch also reads it.
             prior_tail = previous and previous[0] == "snapshot"
             new_tail = key and key[0] == "snapshot"
-            if (previous[1] if prior_tail else previous) != (key[1] if new_tail else key):
+            prior_key = ctx.version_identity(previous[1] if prior_tail else previous)
+            next_key = ctx.version_identity(key[1] if new_tail else key)
+            if prior_key != next_key:
                 raise Fault("stale_revision", path=ctx.display(path))
             if prior_tail and (not new_tail or key[2] < previous[2]):
                 versions[path] = key
@@ -32368,6 +33251,13 @@ def chain(ctx, steps):
 
 def run_chain(ctx, steps):
     ctx.pure_read = all(step.spec.effect == "read" for step in steps)
+    # Only pure record reductions may consume the verified text subset of a
+    # mixed tree. No partial data can reach a write, program or saved value.
+    ctx.subset_search = bool(ctx.pure_read and steps[0].name == "search" and len(steps) > 1
+                             and all(s.link == "then" and s.spec.family == "records" and s.name in CONSUMERS
+                                     for s in steps[1:]))
+    if ctx.pure_read and steps[0].name == "search":
+        ctx.input_limit = LIMITS["search_bytes"]
     ctx.read_to_value = all(step.spec.effect == "read" or step.name == "remember as" for step in steps)
     ctx.large_stream = bool(ctx.pure_read and steps[0].name == "read" and steps[0].args.get("streaming")
                             and not hasattr(ctx, "workspace") and len(steps) >= 2
@@ -32403,6 +33293,8 @@ def run_chain(ctx, steps):
         start = time.perf_counter()
         incoming = previous.items if previous is not None else ()
         ctx.incoming_schema = previous.schema if previous is not None else None
+        ctx.incoming_job = (previous.data.get("operation") or previous.data.get("job")
+                            if ctx.incoming_schema in ("native", "operation") else None)
         ctx.bound = dict(ctx.versions)
         next_step = steps[index + 1] if index + 1 < len(steps) else None
         ctx.path_fields = None
@@ -32416,6 +33308,7 @@ def run_chain(ctx, steps):
                 ctx.path_fields = {next_step.args["field"]} if "field" in next_step.args else set()
             elif next_step.name == "keep":
                 ctx.path_fields = set(next_step.args["fields"])
+                ctx.path_fields.update(k for f in next_step.args["fields"] for k in f.split())
         ctx.demand = (
             next_step.args["count"]
             if next_step
@@ -32490,6 +33383,10 @@ def run_chain(ctx, steps):
         receipts.append(receipt)
         output, previous = outcome, outcome
     final = reasons[0] if reasons else output
+    if ctx.subset_search and receipts[0].get("verified_subset"):
+        receipts[0]["status"] = "partial"
+        if not reasons:
+            final = result(status="partial", code=receipts[0]["code"])
     # Streamed sources may fail only when their consumer pulls the first row.
     if reasons:
         for step, record in zip(steps, receipts):
@@ -32722,6 +33619,12 @@ def bind_parameters(body, values):
                 args = dict(step.args)
                 for slot, (name, kind) in args.pop("_parameters").items():
                     args[slot] = int(values[name]) if kind in ("int", "natural") else values[name]
+                    # Existing recipes rely on range parameters being positive
+                    # before any earlier change is published. A literal zero is
+                    # a deliberate empty selection, not a valid range parameter.
+                    if step.name == "read" and slot in ("first", "last") and args[slot] == 0:
+                        raise Fault("invalid_parameter", "Use a positive line count for this recipe.",
+                                    parameter=name, line=node["line"])
                 try:
                     node["steps"][index] = replace_step(step, args=bind(step.spec, args))
                 except Fault as error:
@@ -33066,6 +33969,8 @@ def upload(ctx, op, frame):
 def result_page(ctx, data, rows=200, cursor=None, baseline=None, inspection=None):
     if data.get("schema") in ("native.v1", "native_bytes.v1") and hasattr(ctx, "native_page"):
         return ctx.native_page(ctx, data, cursor)
+    if not cursor and getattr(ctx, "delivery", None):
+        data = ctx.delivery(data)
     items = data["items"]
     start = cursor["position"] if cursor else 0
     end, size = start, 0
@@ -33264,7 +34169,7 @@ class Engine:
     def run(self, text=None, *, _parsed=None, **fields):
         frame = dict(id=ident("Q"), v=2, op="submit", **({"text": text} if text is not None else {}))
         frame.update(fields)
-        return self.request(frame, _parsed=_parsed)
+        return self.request(frame, _parsed=_parsed, _local=True)
 
     def interrupt(self, frame):
         """The sole input reader may signal an active request while dispatch is busy.
@@ -33312,7 +34217,7 @@ class Engine:
             if entry.get("thread"):
                 entry["thread"].join(timeout=2)
 
-    def request(self, frame, on_start=None, on_log=None, *, _parsed=None):
+    def request(self, frame, on_start=None, on_log=None, *, _parsed=None, _local=False):
         ctx = self.ctx
         started = time.perf_counter()
         cpu_start = time.process_time()
@@ -33336,7 +34241,7 @@ class Engine:
             trim(ctx)
             if frame.get("op") != "close":
                 ctx.drive(ctx.cwd)
-            response = self._handle(frame, on_log, _parsed)
+            response = self._handle(frame, on_log, _parsed, _local)
             if ctx.metrics is not None:
                 response["io"] = dict(ctx.metrics, bytes_read=ctx.bytes, entries=ctx.entries,
                                       total_ms=elapsed(started))
@@ -33364,7 +34269,8 @@ class Engine:
                 if step.get("skipped"):
                     unverified = sum(r.get("unverified_matches", 0) for r in step["skipped"])
                     step.update(usable_matches=step["matches"] - unverified, totals_complete=False,
-                                hint="Add 'text files only' before giving or then to aggregate UTF-8 text files.")
+                                hint=("Results cover verified text files only." if step.get("verified_subset") and not unverified else
+                                      "Add 'text files only' before giving or then to aggregate UTF-8 text files."))
             skipped = sum(len(s.get("skipped", ())) for s in searches)
             limited = any(s.get("limited") or s.get("exhausted") is False for s in searches)
             response.update(pages_complete=response["complete"], skipped_count=skipped, limited=limited,
@@ -33446,16 +34352,21 @@ class Engine:
                 self.query_plans.popitem(last=False)
         return steps
 
-    def _handle(self, frame, on_log=None, parsed=None):
+    def _handle(self, frame, on_log=None, parsed=None, local=False):
         ctx = self.ctx
         op = frame.get("op")
+        # In-process callers can provide text and input without serialising
+        # them as one wire frame. Both still have independent size limits.
+        envelope = frame
+        if local and op == "submit":
+            envelope = {k: v for k, v in frame.items() if k not in ("text", "input")}
         if (
             type(frame.get("v")) is not int
             or frame["v"] != 2
             or not isinstance(op, str)
             or op not in PROTOCOL_FIELDS
             or frame.keys() - COMMON - PROTOCOL_FIELDS[op]
-            or len(encode(frame)) > LIMITS["frame"]
+            or len(encode(envelope)) > LIMITS["frame"]
         ):
             raise Fault("invalid_request")
         if op not in ("submit", "call", "page") and PROTOCOL_FIELDS[op] - frame.keys():
@@ -33500,6 +34411,8 @@ class Engine:
             ctx.input = frame["input"]
             if not isinstance(ctx.input, str):
                 raise Fault("invalid_input")
+            if len(ctx.input) > LIMITS["input"] or len(ctx.input.encode("utf-8")) > LIMITS["input"]:
+                raise Fault("input_too_large", maximum=LIMITS["input"])
         start = time.perf_counter()
         # Trusted in-process adapters may already have parsed this directive
         # for authorization. Parsed steps are never accepted from wire frames.
@@ -33907,7 +34820,7 @@ def human_reply(engine, reply):
     return reply
 
 
-def display_rows(reply):
+def display_rows(reply, spelling=str):
     """Format known schemas. Arbitrary file data never becomes display instructions."""
     schema = reply.get("schema", "").split(".")[0]
     if schema == "collection":
@@ -33919,13 +34832,13 @@ def display_rows(reply):
                 continue
             steps = reply["steps"][group["first_step"] - 1 : group["last_step"]]
             if group["rows"]:
-                yield "> " + " then ".join(s["directive"] for s in steps)
+                yield "> " + " then ".join(spelling(s["directive"]) for s in steps)
                 yield from display_rows(
                     {
                         "schema": group["schema"],
                         "steps": steps,
                         "items": reply["items"][max(0, start) : end],
-                    }
+                    }, spelling
                 )
         return
     last = next((s for s in reversed(reply["steps"]) if s["status"] != "skipped"), {})
@@ -34001,7 +34914,7 @@ def display_rows(reply):
             yield "  > " + row["text"]
             for context in row["after"]:
                 yield "    " + context
-        elif schema == "path" and "path" in row and last.get("directive") != "show details":
+        elif schema == "path" and "path" in row and last.get("directive") not in ("show details", "split path"):
             path = row["path"]
             yield path + "/" if row.get("kind") == "tier" and not path.endswith("/") else path
         elif schema == "operation" and "state" in row:
@@ -34065,16 +34978,19 @@ def help_lines(ctx, reply, columns):
         return
 
     categories = dict.fromkeys(HELP_ORDER)
-    names = None if reply["code"] == "categories" else {row["name"] for row in rows}
+    aliases = getattr(ctx, "aliases", None)
+    names = None if reply["code"] == "categories" else {row["id"] for row in rows}
     for spec in ctx.language.specs.values():
-        if names is not None and spec.name not in names:
+        if names is not None and spec.id not in names:
             continue
         if not categories.get(spec.category):
             categories[spec.category] = []
         summary = brief(spec)
         if not available(ctx, spec):
             summary += " (unavailable here)"
-        categories[spec.category].append((spec.name, ", ".join(spec.aliases), summary))
+        name = aliases.name(spec.name) if aliases else spec.name
+        others = aliases.alternatives(spec) if aliases else spec.aliases
+        categories[spec.category].append((name, ", ".join(others), summary))
     yield "> available directives", False
     for category, records in categories.items():
         if not records:
@@ -34106,6 +35022,8 @@ def help_lines(ctx, reply, columns):
 
 def render(host, reply, *, context=None, columns=110):
     """GUI rendering never participates in deciding success."""
+    aliases = getattr(context, "aliases", None)
+    spelling = aliases.name if aliases else str
     if reply.get("pending_changes"):
         host.guiprint("> interrupted changes · list changes or recover changes", colour=host.ERRORCOLOUR)
     for message in query_notes(reply):
@@ -34121,7 +35039,7 @@ def render(host, reply, *, context=None, columns=110):
         for text, bold in help_lines(context, reply, columns):
             host.guiprint(text, bold=bold)
     else:
-        for text in display_rows(reply):
+        for text in display_rows(reply, spelling):
             host.guiprint(text)
     for step in reply["steps"]:
         if step.get("plan"):
@@ -34135,7 +35053,7 @@ def render(host, reply, *, context=None, columns=110):
             if step.get("path"):
                 problem += "  " + step["path"]
             host.guiprint(
-                "> " + step["directive"] + "  " + problem,
+                "> " + spelling(step["directive"]) + "  " + problem,
                 colour=host.ERRORCOLOUR if step["status"] != "skipped" else host.TEXTCOLOUR,
             )
     if reply["status"] != "ok" and not reply["steps"]:
@@ -34151,7 +35069,7 @@ def render(host, reply, *, context=None, columns=110):
     ):
         host.guiprint("> " + reply["code"].replace("_", " "))
     if reply["next"]:
-        host.guiprint("> read next page of " + reply["next"])
+        host.guiprint("> " + spelling("read next page of") + " " + reply["next"])
 
 
 def gui(engine, text, *, call=None):
@@ -34173,9 +35091,9 @@ def gui(engine, text, *, call=None):
     return {"ok": reply["status"] == "ok", "code": reply["code"], "data": reply, "items": reply["items"]}
 
 
-def execute(engine, text, *, setup_ms=None):
+def execute(engine, text, *, setup_ms=None, upload=None):
     with contextlib.redirect_stdout(sys.stderr):
-        reply = engine.run(text)
+        reply = engine.run(text, **({"upload": upload} if upload else {}))
     reply.update(
         import_ms=getattr(engine.ctx.host, "BRICKIMPORTMS", None),
         setup_ms=setup_ms,
@@ -34186,6 +35104,9 @@ def execute(engine, text, *, setup_ms=None):
         reply.update(next=None, reason="use_session_for_paging", passed=False)
         if reply["status"] == "ok":
             reply.update(status="partial", code="session_required_for_paging")
+    aliases = getattr(engine.ctx, "aliases", None)
+    if aliases:
+        reply = aliases.labels(aliases.present(reply))
     print(json.dumps(reply, ensure_ascii=True, separators=(",", ":"), default=str))
     if reply["passed"]:
         return 0
@@ -34257,6 +35178,12 @@ def dispatch_frame(session, engine, frame):
             reply = dict(reply, items=reply["items"][sent:], rows=max(sent, len(reply["items"])))
         else:
             reply = dict(reply, items=[], rows=sent)
+    aliases = getattr(engine.ctx, "aliases", None)
+    if aliases:
+        display = aliases.present(reply)
+        if display is not reply:
+            encoded = None
+        reply = aliases.labels(display)
     if encoded is not None and (sent or len(encoded) != len(reply["items"])):
         encoded = None
     for event in events(reply, seq=seq, encoded=encoded):

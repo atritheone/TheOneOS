@@ -90,6 +90,10 @@ def execute(args, cwd, language=None):
         or os.getenv("LINTEL_NATIVE_STAGE") == "0"
     ):
         raise ValueError("Remove legacy provider settings. Lintel now uses native Windows providers.")
+    if args[:1] in (["--aliases"], ["--no-aliases"]) and args[1:2] in (["--local"], ["--usb"]):
+        # Drive discovery owns the --local / --usb DRIVE prefix.
+        args = list(args)
+        args.insert(2 if args[1] == "--usb" else 1, args.pop(0))
     descriptors = discover(args)
     drives = mount(descriptors)
     channel = Native(descriptors)
@@ -125,6 +129,20 @@ def main():
             from .resident import stop
 
             return stop()
+        # A local MCP server can inherit the caller's console. A fresh
+        # CREATE_NO_WINDOW child would then default to the OEM code page.
+        # Give redirected sessions their own console once, before any work.
+        if (any(a == "--mcp" or a.startswith("--exec=") for a in args)
+                and sys.stdin and sys.stdout and not sys.stdin.isatty() and not sys.stdout.isatty()
+                and not os.getenv("_LINTEL_PRIVATE_IO")):
+            from .execution import private_console
+
+            if not private_console():
+                import subprocess
+
+                return subprocess.call([sys.executable, *sys.orig_argv[1:]], stdin=sys.stdin, stdout=sys.stdout,
+                                       stderr=sys.stderr, creationflags=subprocess.CREATE_NO_WINDOW,
+                                       env=dict(os.environ, _LINTEL_PRIVATE_IO="1"))
         return execute(args, os.getcwd())
     except KeyboardInterrupt:
         return 130
@@ -143,6 +161,11 @@ def main():
 
 
 def eligible(args):
+    # A local worker has its own stdin. Keep redirected attachments in the
+    # initiating process even when the directive was split over CLI arguments.
+    words = " ".join(" ".join(args).lower().split())
+    if "from input" in words or "with input" in words or "parse input as" in words:
+        return False
     if args == ["tier"]:
         return True
     offset = 2 if args[:1] == ["--cd"] else 1 if args[:1] == ["--here"] else 0

@@ -1,33 +1,79 @@
 #requires -Version 5.1
 <#
 .SYNOPSIS
-Build and install Lintel from this checkout, then refresh Codex's Brick MCP and skill.
+Install or update Lintel for this Windows account from a local checkout.
 .DESCRIPTION
-Run as your usual Windows user after closing Lintel sessions and disconnecting its MCP.
-The current working tree is used, including uncommitted changes. No Git pull is performed.
-Existing MCP execution and project test permissions are preserved.
+Run from any directory. Setup locates 64-bit CPython 3.13 or 3.14 and uses
+the checked-out files, including local edits. No Git, pip or Lintel command
+is required. Choose the Terminal profile, Brick directives and Codex options.
 .PARAMETER CheckOnly
-Build and verify in isolation and check Codex compatibility without installing or registering.
+Build and test in a disposable folder without installing or registering.
 .PARAMETER Offline
-Use only the existing cache of pinned Python packages.
+Use the cache only. The normal first run downloads missing packages.
 .PARAMETER NoPause
-Do not prompt for an access repair or wait after a failure. See %TEMP%\Lintel-update.log.
+Do not offer access repair or wait at the end. Use saved defaults without
+questions for unattended runs. Existing Codex settings are preserved.
+.PARAMETER Yes
+Use saved or default choices without questions. A new installation uses full
+directives and leaves Codex alone. No Windows permission changes are approved.
 #>
 [CmdletBinding()]
 param(
     [switch] $CheckOnly,
     [switch] $Offline,
-    [switch] $NoPause
+    [switch] $NoPause,
+    [switch] $Yes
 )
 
 $ErrorActionPreference = 'Stop'
 $logFile = Join-Path ([IO.Path]::GetTempPath()) 'Lintel-update.log'
-$interactive = -not $NoPause -and $Host.Name -eq 'ConsoleHost' -and -not [Console]::IsInputRedirected
+$interactive = -not ($NoPause -or $Yes -or $CheckOnly) -and
+    $Host.Name -eq 'ConsoleHost' -and -not [Console]::IsInputRedirected
 
 function Write-LintelUpdate {
     param([string] $Message)
     Write-Host $Message
     [IO.File]::AppendAllText($logFile, $Message + [Environment]::NewLine)
+}
+
+function Get-LintelPython {
+    # The Store redirect is not an interpreter. Do not open it during setup.
+    $candidates = @()
+    if ($env:LINTEL_PYTHON) {
+        $candidates += $env:LINTEL_PYTHON
+    } else {
+        $candidates += @(Get-Command python.exe -CommandType Application -All -ErrorAction SilentlyContinue |
+            Where-Object { $_.Source -notlike '*\Microsoft\WindowsApps\python.exe' } |
+            ForEach-Object { $_.Source })
+        foreach ($version in @('3.14', '3.13')) {
+            foreach ($hive in @('HKCU:', 'HKLM:')) {
+                $key = Get-Item -LiteralPath "$hive\Software\Python\PythonCore\$version\InstallPath" -ErrorAction SilentlyContinue
+                if ($key) { $candidates += $key.GetValue('ExecutablePath') }
+            }
+            $folder = 'Python' + $version.Replace('.', '')
+            $candidates += Join-Path $env:LOCALAPPDATA "Programs\Python\$folder\python.exe"
+            $candidates += Join-Path $env:ProgramFiles "$folder\python.exe"
+        }
+        $py = Get-Command py.exe -CommandType Application -ErrorAction SilentlyContinue
+        if ($py) {
+            # Ask for installed interpreters only. Never request a new runtime.
+            try {
+                foreach ($line in (& $py.Source -0p 2>$null)) {
+                    if ($line -match '([A-Za-z]:\\.*\\python\.exe)\s*$') { $candidates += $Matches[1] }
+                }
+            } catch { }
+        }
+    }
+    $probe = "import sys,sysconfig; sys.exit(0 if sys.implementation.name=='cpython' and sys.version_info[:2] in ((3,13),(3,14)) and sysconfig.get_platform()=='win-amd64' and not sysconfig.get_config_var('Py_GIL_DISABLED') else 1)"
+    foreach ($candidate in ($candidates | Select-Object -Unique)) {
+        if (-not $candidate -or -not [IO.Path]::IsPathRooted($candidate) -or
+            -not [IO.File]::Exists($candidate) -or [IO.Path]::GetFileName($candidate) -ne 'python.exe') { continue }
+        try {
+            & $candidate -I -B -S -c $probe 2>$null
+            if ($LASTEXITCODE -eq 0) { return $candidate }
+        } catch { }
+    }
+    throw 'Select 64-bit CPython 3.13 or 3.14. Set LINTEL_PYTHON to the full path of its python.exe and run this script again.'
 }
 
 function Confirm-LintelAccess {
@@ -73,99 +119,33 @@ function Confirm-LintelAccess {
     Write-LintelUpdate 'Access to the installed application verified.'
 }
 
-function Invoke-LintelPython {
-    param([string] $File, [string[]] $Options = @())
-    & $python -I -B (Join-Path $source $File) @Options 2>&1 | ForEach-Object { Write-LintelUpdate "$_" }
-    if ($LASTEXITCODE -ne 0) {
-        throw "$File failed (exit $LASTEXITCODE). If files are in use, close Lintel and disconnect its MCP before retrying."
-    }
-}
-
-function Sync-LintelCodex {
-    param([switch] $Preview)
-    # Codex can append "enabled = true" to a managed registration.
-    # Let Lintel validate the entire block before normalising that one default.
-    $mode = if ($Preview) { 'preview' } else { 'apply' }
-    $integration = @'
-import os, re, subprocess, sys, tomllib
-from pathlib import Path
-sys.path.insert(0, sys.argv[1])
-import codex
-
-exe = Path(sys.argv[2])
-home = Path(os.environ.get("CODEX_HOME") or Path.home() / ".codex")
-config = home / "config.toml"
-original = codex.contents(config)
-prepared = original
-try:
-    codex.registration(exe, original, False)
-except RuntimeError:
-    prepared, count = re.subn(rb"(?m)^enabled = true\r?\n(?=# END Lintel managed MCP\r?$)", b"", original or b"")
-    if count != 1:
-        raise
-    codex.registration(exe, prepared, False)
-codex.skill_changes(home, False, False)
-def permissions(data):
-    server = tomllib.loads((data or b"").decode("utf-8-sig")).get("mcp_servers", {}).get("lintel", {})
-    args = server.get("args", [])
-    if "--host-managed" in args:
-        return "Codex-managed", True
-    return next((s for s in args if s.startswith("--exec=")), "--exec=off"), "--allow-tests" in args
-
-prior = permissions(prepared) if prepared and "lintel" in tomllib.loads(
-    prepared.decode("utf-8-sig")).get("mcp_servers", {}) else None
-if prior:
-    print("Preserving", prior[0], "and project tests", prior[1])
-if sys.argv[3] == "apply":
-    if prepared != original:
-        codex.replace(config, original, prepared)
-    try:
-        subprocess.run([exe, "--codex"], check=True)
-        if prior and permissions(codex.contents(config)) != prior:
-            raise RuntimeError("Unexpected Lintel permission change during registration.")
-    except BaseException:
-        if prepared != original:
-            codex.replace(config, prepared, original)
-        raise
-    subprocess.run([exe, "--codex", "--check"], check=True)
-'@
-    $integration | & $python -I -B - $source $launcher $mode 2>&1 | ForEach-Object { Write-LintelUpdate "$_" }
-    if ($LASTEXITCODE -ne 0) { throw "Lintel Codex integration failed during $mode. See the error above." }
-}
-
 try {
-    [IO.File]::WriteAllText($logFile, "Lintel update $(Get-Date -Format s)" + [Environment]::NewLine)
-    $source = Join-Path (Split-Path -Parent $PSScriptRoot) 'software\lintel'
-    $python = if ($env:LINTEL_PYTHON) { $env:LINTEL_PYTHON } else { (Get-Command python.exe).Source }
+    [IO.File]::WriteAllText($logFile, "Lintel setup $(Get-Date -Format s)" + [Environment]::NewLine)
+    $source = Join-Path (Split-Path -Parent $PSScriptRoot) 'software\lintel\build.py'
+    if (-not [IO.File]::Exists($source)) {
+        throw 'Keep this script in the scripts folder of a complete checkout. The Lintel build files are missing.'
+    }
     $launcher = Join-Path $env:LOCALAPPDATA 'Programs\Lintel\bin\lintel.exe'
-    Write-LintelUpdate "Log: $logFile"
-    Write-LintelUpdate 'Checking Codex registration and skill ownership...'
-    Sync-LintelCodex -Preview
-    Write-LintelUpdate 'Building Lintel from the local checkout...'
-    $buildOptions = @()
-    if ($Offline) { $buildOptions += '--offline' }
-    Invoke-LintelPython -File 'build.py' -Options $buildOptions
-    Write-LintelUpdate 'Verifying the release and testing a disposable installation...'
-    Invoke-LintelPython -File 'build.py' -Options @('verify')
-    Write-LintelUpdate 'Checking access to the installed application...'
+    $python = Get-LintelPython
     Confirm-LintelAccess
-    if ($CheckOnly) {
-        Write-LintelUpdate 'Checks passed. The installed application and Codex settings were left alone.'
-        return
-    }
-
-    Write-LintelUpdate 'Installing Lintel for the current Windows user...'
-    Invoke-LintelPython -File 'dist\LintelSetup.pyz'
-    Write-LintelUpdate 'Updating and checking the Brick MCP and Lintel skill...'
-    Sync-LintelCodex
-    Write-LintelUpdate 'Lintel updated. Reconnect the Lintel MCP in Codex to load the new version.'
+    $arguments = @('-I', '-B', '-X', 'utf8', $source, 'update', '--log', $logFile)
+    if ($Offline) { $arguments += '--offline' }
+    if ($CheckOnly) { $arguments += '--check-only' }
+    elseif ($NoPause -or $Yes) { $arguments += '--yes' }
+    else { $arguments += '--interactive' }
+    # The installer owns the console so prompts work in PowerShell 5 and 7.
+    & $python @arguments
+    if ($LASTEXITCODE -ne 0) { throw "Setup returned exit code $LASTEXITCODE." }
 } catch {
-    $message = "Update stopped: $($_.Exception.Message)"
-    Write-Host $message -ForegroundColor Red
-    Write-Host "Log: $logFile"
-    try { [IO.File]::AppendAllText($logFile, $message + [Environment]::NewLine) } catch {}
-    if ($interactive) {
-        try { [void](Read-Host 'Press Enter to close') } catch {}
+    $message = "Lintel setup stopped - $($_.Exception.Message)"
+    if ([Console]::IsOutputRedirected -or (Test-Path Env:NO_COLOR)) {
+        Write-Host $message
+    } else {
+        Write-Host $message -ForegroundColor Red
     }
-    throw
+    Write-Host "Log - $logFile"
+    try { [IO.File]::AppendAllText($logFile, $message + [Environment]::NewLine) } catch { }
+    if ($interactive) { try { [void](Read-Host 'Press Enter to close') } catch { } }
+    exit 1
 }
+if ($interactive) { [void](Read-Host 'Press Enter to close') }

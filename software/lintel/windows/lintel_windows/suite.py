@@ -1,6 +1,7 @@
 """Fixed entry point for Lintel's isolated unittest worker. Never used for discovery-only calls."""
 
 import fnmatch
+import importlib.util
 import json
 import os
 from pathlib import Path
@@ -41,7 +42,18 @@ def main():
 
     tempfile._os = TemporaryFiles()
     tempfile.tempdir = str(work)
-    suite = Loader().discover(str(root / directory), pattern=pattern)
+    target = root / directory
+    if target.is_file():
+        # Load exactly this snapshot, even when other packages have a test
+        # with the same name. Directory discovery would recurse into them.
+        sys.path.insert(0, str(target.parent))
+        spec = importlib.util.spec_from_file_location(target.stem, target)
+        module = importlib.util.module_from_spec(spec)
+        sys.modules[spec.name] = module
+        spec.loader.exec_module(module)
+        suite = Loader().loadTestsFromModule(module)
+    else:
+        suite = Loader().discover(str(target), pattern=pattern)
     result = Result()
     suite.run(result)
     problems = []

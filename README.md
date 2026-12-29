@@ -88,15 +88,15 @@ Related builds include [RootHealth](scripts/build/build%20roothealth.ps1) (engin
 <details>
 <summary>Install Lintel and optionally connect it to Codex</summary>
 
-For a fresh install, run these commands from the repository root under your regular Windows account. **Moving from WSL?** Read the [migration steps](#lintel-reference) first.
+From a fresh clone, run the [setup script](scripts/update%20lintel.ps1) under your regular Windows account. **Moving from WSL?** Read the [migration steps](#lintel-reference) first.
 
 ```powershell
-python -I software/lintel/build.py
-python -I software/lintel/build.py verify
-python -I software/lintel/dist/LintelSetup.pyz
+& '.\scripts\update lintel.ps1'
 ```
 
-Open a new terminal. Run `lintel --local --status` to verify the installation, then `lintel --here` to start in your current folder. For the default drive, run `lintel` or select **The One OS** in Windows Terminal.
+If scripts are disabled, use `python -I software/lintel/setup.py` from the repository root. Both open the same guide. Setup checks the package before installing and lets you choose a Windows Terminal profile, Brick aliases and a Codex connection. Review the choices, then press **Y** to install, **V** to verify only or **Q** to quit.
+
+Open a new terminal. Run `lintel --local --status` to check the installation, then `lintel --here` to start in your current folder. Run `lintel` for the default drive.
 
 Try these commands in Brick.
 
@@ -109,17 +109,17 @@ search TODO in . giving locations
 
 ### Use Brick directly in Codex
 
-After installing Lintel, register the Brick MCP tool and install the optional Lintel skill.
+Choose the Brick tool and optional [Lintel skill](software/lintel/skills/lintel/SKILL.md) during setup or connect them later.
 
 ```powershell
 lintel --codex
 ```
 
-**New Codex registrations use Windows account access.** Codex controls tool approval. Brick can access files outside the project, run tests and launch programs. The shell sandbox does not automatically constrain MCP. Use trusted projects and reconnect after changes.
+**Codex-controlled access** lets Brick launch programs, run tests and use files outside the project with your Windows rights. The shell sandbox does not automatically constrain MCP. Choose **Project access** during setup for project queries and edits with program and test launches disabled. Reconnect after changes.
 
 Check `tier` before editing. `brick` handles project queries, selected Windows inventory and reversible edits, including `convert FILE to utf8 with windows line endings`. Use `at line N` to require one match on that line. See `help edit`. Codex may prompt for reads because the tool can write.
 
-Use the undo ID with `show change ID paths only` to page through a copy or extraction manifest, or `undo change ID` on the same connection. For text beyond the 8,192-character directive limit, send `save text to FILE from input` or `replace lines 2 to 4 in FILE from input` with a separate `input` string (up to 128 KiB of UTF-8).
+Use `show change ID paths only` to page through a change or `undo change ID` on the same connection. MCP accepts 131,072 directive characters. For edits, send `save text to FILE from input` or `replace lines 2 to 4 in FILE from input checking syntax` with a separate `input` string of up to 128 KiB in UTF-8.
 
 </details>
 
@@ -130,7 +130,9 @@ Use the undo ID with `show change ID paths only` to page through a copy or extra
 
 The build downloads hash-locked wheels from PyPI. For offline builds, pass `--offline --cache PATH` with a populated cache. The unsigned installer runs offline. Verify its SHA-256 against a trusted source. The `.exe` wrapper requires `python.exe` on PATH. Set `LINTEL_PYTHON` to select an absolute interpreter path.
 
-To update from this checkout, disconnect the MCP and close Lintel sessions. Run [the updater](scripts/update%20lintel.ps1) in PowerShell with `& ".\scripts\update lintel.ps1"`. It builds the current working tree, verifies a disposable install and refreshes Lintel, the MCP and skill. Use `-CheckOnly` for verification or `-Offline` with cached packages. Reconnect afterwards. The log is at `%TEMP%\Lintel-update.log`.
+For updates, disconnect the MCP and close Lintel sessions. Run setup again and press **E** to change the saved choices. Reconnect afterwards.
+
+The PowerShell script offers access repair and logs to `%TEMP%\Lintel-update.log`. Use `-CheckOnly` to verify, `-Offline` for cached packages or `-Yes` for unattended setup. The Python equivalents are `python -I software/lintel/build.py update` with `--check-only`, `--offline` or `--yes`. A fresh unattended installation uses full directives and leaves Codex alone.
 
 Run `python -I software/lintel/build.py release` to check the installer against the checkout without running it. The `verify` command includes this check.
 
@@ -149,9 +151,10 @@ Import preserves history, rubbish, changes, receipts and local edits. Recheck st
 <details>
 <summary>Codex configuration and troubleshooting</summary>
 
-Run `lintel --codex` after upgrades and reconnect. It migrates managed entries in `config.toml` and updates `skills/lintel/SKILL.md` under `CODEX_HOME` (usually `~/.codex`). Custom entries and edited skills are preserved. The repository command `python -I software/lintel/codex.py` also works.
+Run `lintel --codex` to refresh the integration separately, then reconnect. It migrates managed entries in `config.toml` and updates `skills/lintel/SKILL.md` under `CODEX_HOME` (usually `~/.codex`). Custom entries and edited skills are preserved. The repository command `python -I software/lintel/codex.py` also works.
 
 - `lintel --codex --check` checks the server, registration and installed skill without changing settings.
+- `lintel --codex --aliases` prefers the shortest Brick alias in Codex. Use `--no-aliases` to restore full directives. For one terminal session, use `lintel --aliases` or `lintel --no-aliases`. Both spellings still work.
 - `lintel --codex --mcp-only` registers Brick without touching skills.
 - `lintel --codex --host-managed` migrates an older restricted registration to Codex-controlled approval. Ordinary upgrades preserve the existing mode.
 - For a project-bound registration use `lintel --codex --exec=off`. Use `--allow-tests` or `--deny-tests` to choose isolated test access in restricted mode.
@@ -159,11 +162,11 @@ Run `lintel --codex` after upgrades and reconnect. It migrates managed entries i
 - `lintel --codex --remove` removes both. Disconnect before uninstalling Lintel.
 - `codex mcp get lintel` checks discovery. If the skill doesn't appear, restart Codex.
 
-Direct clients use `lintel --local --mcp --auto` over stdio. Add `--allow-writes` for edits and send former `change` calls to `brick`. Brick file access stays within the project. Drive roots and home directories are excluded. MCP runs with your Windows permissions, independently of the shell sandbox. Clients must enforce approvals.
+Direct clients use `lintel --local --mcp --auto` over stdio. Add `--aliases` for short directives or `--allow-writes` for edits and send former `change` calls to `brick`. Brick file access stays within the project. Drive roots and home directories are excluded. MCP runs with your Windows permissions, independently of the shell sandbox. Clients must enforce approvals.
 
 Use `show MCP capabilities` for this connection. `list directives available here` checks the engine. `list directives available through MCP` includes conditional permissions. Check a particular call with `check directive 'list files in .'`. Use Git directly for version control. A denied step rejects the batch before execution and names its group.
 
-`list tests in scripts/brick` finds test files without running code. To run one file, send `run tests in scripts/brick using unittest matching 'test_language.py'` alone. Omit `matching` for the suite. `show failed tests` recalls failure details.
+`list tests in DIR` finds test files without running code. Send `run tests in DIR using unittest` or `run tests in FILE.py using unittest` alone. `show failed tests` recalls failures.
 
 Tests run in a disposable Windows AppContainer with isolated Python and a two-minute default timeout. Changes are discarded. In Git projects the snapshot includes tracked files, nonignored files and the selected test directory. Hidden paths, Git metadata and host packages are excluded. For ignored fixtures, set `LINTEL_TEST_INPUTS` on the server to semicolon-separated absolute file or directory paths inside the project. Verify environment-dependent suites on the host.
 
@@ -188,7 +191,7 @@ inspect response in . including callers within 900 tokens
 read method Server.call in mcp.py if changed
 ```
 
-Use `read FILE lines 5-8` for a range. In Lintel, `list directories` and `list folders` mean `list tiers`. In pipelines, `filter where` means `where`. Summaries accept `min`, `max`, `avg`, `smallest FIELD` and `largest FIELD`. Use `is greater than 30` or `is less than 30` for numbers. Quote literal text, as in `where label is 'greater than 30'`.
+Use `read FILE lines 5-8` or `read FILE last 10 lines`. Specify `using encoding utf-16le` on reads and searches when needed. Inspect partial searches with `show skipped files for last`. Parse attached data with `parse input as csv then format as json`. In Lintel, `list directories` and `list folders` mean `list tiers`. In pipelines, `filter where` means `where`. Summaries accept `min`, `max`, `avg`, `smallest FIELD` and `largest FIELD`. Use `is greater than 30` or `is less than 30` for numbers. Quote literal text, as in `where label is 'greater than 30'`.
 
 Use `search names TERM` to locate files and `search TERM in DIR giving counts by file` for per-file counts. For Python, `show signatures of *part* in DIR` finds declarations by name. `giving sites` shows matching lines and owners. Append `then count` for a single count. `trace` adds selected statements, guards and related calls. Suggestions are labelled separately. Use `read` for complete source.
 
@@ -231,7 +234,7 @@ For software parsing replies, request `reply: "compact"` for projected JSON or `
 <details>
 <summary>Drives, scripts and JSON Lines</summary>
 
-`1/` is the T1OS USB or local storage under `%LOCALAPPDATA%/Lintel/native`. Windows is `2/` and other drives start at `3/`. Use `--local` to ignore USBs or `--usb D:` to select one. Protected USBs mirror user files locally and still require the device for system tiers.
+`1/` is the T1OS USB or local storage under `%LOCALAPPDATA%/Lintel/native`. Windows is `2/` and other drives start at `3/`. Lintel also accepts local drive-letter paths and backslashes. Use `--local` to ignore USBs or `--usb D:` to select one. Protected USBs mirror user files locally and still require the device for system tiers.
 
 - `lintel --local --here execute 'list files then count'` returns JSON. Use `lintel --local --here session --jsonl` for persistent values. With `"stream_rows":true`, wait for the final receipt and discard provisional output on failure or disconnect.
 - `read` returns lines. Use `as text` for one string or `as rows` to infer structured data. Eligible streaming reductions support CSV, TSV, JSON Lines and JSON arrays up to 2 GiB and 20 million rows. Record, output and time limits apply.
@@ -246,9 +249,12 @@ For software parsing replies, request `reply: "compact"` for projected JSON or `
 **Direct Windows effects have no Brick undo.** Grant access only to trusted sessions. Clear approval variables afterwards. Each launch can renew a grant. `LINTEL_WINDOWS_ROOT` limits native file providers only.
 
 - Host-managed Codex connections use PATH and explicit executable paths. Restricted MCP defaults to `off` and standalone Lintel to `granted`. Use `--exec=granted` for full .exe paths in `LINTEL_WINDOWS_TOOLS` (semicolon separated). For one unrestricted shell use `lintel --exec=native --here`.
-- Enable only for trusted work. Programs accept arbitrary arguments and run with your Windows rights, including access outside the project, even when Brick edits and tests are disabled. Changes bypass Brick undo. Use `find windows tool VBoxManage`, then `launch VBoxManage with list vms`. Quote literals with single quotes and double embedded apostrophes.
-- Append `behind` for background work. Use `session operations`, `read log ID last 20 lines`, `wait for ID` or `stop operation ID` in the same session. Use `next CURSOR` for pages. Output retention is 32 MiB per job and 64 MiB per session. Closing the connection stops managed jobs.
-- Launches default to 60 seconds. Foreground calls and individual waits allow up to 600 seconds. The background maximum defaults to 7,200 seconds in host-managed mode and 600 otherwise. Set `lintel --codex --background-seconds=1800` to change it (600–86400). In auto mode a standalone launch can return a running ID when another request arrives. Check the final exit with `wait for ID`.
+- Use `find windows tool VBoxManage`, then `launch VBoxManage with list vms`. Lintel passes arguments directly. Quote literals with single quotes and double embedded apostrophes. Use `in DIR` for the working directory and `with environment 'NAME=value'` or `inheriting 'A,B'` for the child environment. Windows scripts need their interpreter. Batch files use cmd.exe with restricted quoting.
+- Send a separate `input` with `launch python with '-' with input` or use `with input from FILE`. Use `then pipe to TOOL` for completed stdout, `with output of ID` to reuse it, or `saving output to FILE saving errors to OTHER` for journalled capture. Use `read log ID as bytes` for exact data.
+- Use `behind` for background work, `with open input` for a live pipe or `interactive` for a Windows terminal. `send input to ID` takes `input` without adding a newline. Use `close input of ID`, `interrupt operation ID` or `stop operation ID`. Terminals merge stdout and stderr. `resize terminal ID to 100 by 32` changes the size.
+- Check `session operations`, `read log ID last 20 lines` or `wait for ID`. Auto can return a running ID when another request arrives. Capture allows 32 MiB per job and 64 MiB per session. Disconnect stops managed jobs. `detached` starts an independent process without capture, control or a deadline.
+- Foreground launches default to 60 seconds. Foreground calls and waits allow up to 600 seconds. Native background launches use the configured maximum unless given a shorter timeout. Host-managed MCP allows 32 jobs and up to 24 hours in the background. Restricted MCP defaults to 4 jobs and 600 seconds. Set limits with `lintel --codex --max-jobs=8 --background-seconds=1800` (1–64 jobs, 600–86400 seconds).
+- Try `list windows processes with details`, `read windows system tasks`, `read windows events from System last 10 with details` or `read windows cim Win32_Process fields Name and ProcessId`. Inspect a file with `read windows permissions for FILE with entries`. Use `read windows environment TEMP` for a named variable.
 - Preview service, registry and process actions first. `LINTEL_SERVICE_GRANT` takes an exact action such as `Spooler/restart`. `LINTEL_ACTION_GRANT` takes the preview row as JSON plus `action` set to the directive name. Process actions require creation time. Registry writes support text in existing user application keys. Review sensitive results before sharing.
 
 </details>
