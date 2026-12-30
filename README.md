@@ -94,7 +94,7 @@ From a fresh clone, run the [setup script](scripts/update%20lintel.ps1) under yo
 & '.\scripts\update lintel.ps1'
 ```
 
-If scripts are disabled, use `python -I software/lintel/setup.py` from the repository root. Both open the same guide. Setup checks the package before installing and lets you choose a Windows Terminal profile, Brick aliases and a Codex connection. Review the choices, then press **Y** to install, **V** to verify only or **Q** to quit.
+If scripts are disabled, use `python -I software/lintel/setup.py` from the repository root. Both open the same guide. Fresh installs default to **Lintel with the local Codex plugin**. Choose **Lintel only** to use the executable without Codex. This leaves existing Codex settings untouched. Review the choices, then press **Y** to install, **V** to verify only or **Q** to quit.
 
 Open a new terminal. Run `lintel --local --status` to check the installation, then `lintel --here` to start in your current folder. Run `lintel` for the default drive.
 
@@ -109,12 +109,14 @@ search TODO in . giving locations
 
 ### Use Brick directly in Codex
 
-Choose **Connect Brick and add its guide** during setup to install the tool and [Lintel skill](software/lintel/skills/lintel/SKILL.md). You can then choose **Prefer Lintel for shell operations**. This adds a section to your global `AGENTS.md` asking Codex to use Lintel first, run Git directly and explain any necessary PowerShell fallback. The default leaves your instructions unchanged.
+The [local plugin](software/lintel/plugin/.codex-plugin/plugin.json) bundles the Brick MCP tool and the [Lintel skill](software/lintel/skills/lintel/SKILL.md). It requires a Codex version with local plugin support. Restart Codex after installation and look for **Lintel** under **The One OS** in Plugins. The listing uses a black T1OS logo on light backgrounds and a white one on dark backgrounds.
 
-To connect the tool and skill later, run the following command.
+**Prefer Lintel for shell operations** optionally adds a section to your global `AGENTS.md`. Codex will be asked to use Lintel first, run Git directly and explain any PowerShell fallback. The default leaves your instructions unchanged.
+
+To add the plugin later or migrate a managed standalone connection, run
 
 ```powershell
-lintel --codex
+lintel --codex --plugin
 ```
 
 **Codex-controlled access** lets Brick launch programs, run tests and use files outside the project with your Windows rights. The shell sandbox does not automatically constrain MCP. Choose **Project access** during setup for project queries and edits with program and test launches disabled. Reconnect after changes.
@@ -134,7 +136,7 @@ The build downloads hash-locked wheels from PyPI. For offline builds, pass `--of
 
 For updates, disconnect the MCP and close Lintel sessions. Run setup again and press **E** to change the saved choices. Reconnect afterwards.
 
-The PowerShell script offers access repair and logs to `%TEMP%\Lintel-update.log`. Use `-CheckOnly` to verify, `-Offline` for cached packages or `-Yes` for unattended setup. The Python equivalents are `python -I software/lintel/build.py update` with `--check-only`, `--offline` or `--yes`. A fresh unattended installation uses full directives and leaves Codex alone.
+The PowerShell script offers access repair and logs to `%TEMP%\Lintel-update.log`. Use `-CheckOnly` to verify, `-Offline` for cached packages or `-Yes` for unattended setup. The Python equivalents are `python -I software/lintel/build.py update` with `--check-only`, `--offline` or `--yes`. For Lintel without the plugin, use `-LintelOnly` or `--codex skip`. Use `--codex plugin` to select the plugin explicitly. Unattended fresh installs include the plugin with Codex-controlled access.
 
 Run `python -I software/lintel/build.py release` to check the installer against the checkout without running it. The `verify` command includes this check.
 
@@ -153,16 +155,15 @@ Import preserves history, rubbish, changes, receipts and local edits. Recheck st
 <details>
 <summary>Codex configuration and troubleshooting</summary>
 
-Run `lintel --codex` to refresh the integration separately, then reconnect. It migrates managed entries in `config.toml` and updates `skills/lintel/SKILL.md` under `CODEX_HOME` (usually `~/.codex`). Custom entries and edited skills are preserved. The repository command `python -I software/lintel/codex.py` also works.
+Run `lintel --codex --plugin` to refresh the local plugin. Setup registers a local marketplace under `CODEX_HOME/lintel-marketplace`, using the Codex CLI to install `lintel@the-one-os`. Set `LINTEL_CODEX` to the absolute path of `codex.exe` if detection fails. Migration checks the new package before retiring the managed standalone connection and skill. Custom connections and edited skills are preserved.
 
 - `lintel --codex --check` checks the server, registration and installed skill without changing settings.
 - `lintel --codex --aliases` prefers the shortest Brick alias in Codex. Use `--no-aliases` to restore full directives. For one terminal session, use `lintel --aliases` or `lintel --no-aliases`. Both spellings still work.
 - `lintel --codex --prefer-lintel` adds the shell preference. Use `--no-prefer-lintel` to remove only the unchanged Lintel section. Start a new Codex session to load the instructions.
-- `lintel --codex --mcp-only` registers Brick without touching skills or instructions.
+- For older Codex clients, use `lintel --codex` for a standalone registration with the skill or `lintel --codex --mcp-only` for Brick alone. Remove the plugin before switching to standalone mode.
 - `lintel --codex --host-managed` migrates an older restricted registration to Codex-controlled approval. Ordinary upgrades preserve the existing mode.
 - For a project-bound registration use `lintel --codex --exec=off`. Use `--allow-tests` or `--deny-tests` to choose isolated test access in restricted mode.
-- `lintel --codex --remove-skill` removes the managed skill and its unchanged shell preference.
-- `lintel --codex --remove` also disconnects the tool. Run this before uninstalling Lintel.
+- `lintel --codex --remove` disconnects the managed integration and removes its unchanged shell preference. Run this before uninstalling Lintel. `--remove-skill` applies to standalone registrations only.
 - `codex mcp get lintel` checks discovery. If the skill doesn't appear, restart Codex.
 
 Direct clients use `lintel --local --mcp --auto` over stdio. Add `--aliases` for short directives or `--allow-writes` for edits and send former `change` calls to `brick`. Brick file access stays within the project. Drive roots and home directories are excluded. MCP runs with your Windows permissions, independently of the shell sandbox. Clients must enforce approvals.

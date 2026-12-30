@@ -339,12 +339,12 @@ def setup_options(parser):
                         help="add the Windows Terminal profile and bundled font")
     parser.add_argument("--aliases", action=argparse.BooleanOptionalAction, default=None,
                         help="use the shortest Brick aliases or show full directives")
-    parser.add_argument("--codex", choices=("skip", "tool", "both"),
-                        help="leave Codex alone, connect the tool only, or also install the Lintel skill")
+    parser.add_argument("--codex", choices=("skip", "plugin", "tool", "both"),
+                        help="leave Codex alone, install the local plugin, or use standalone Brick with or without its skill")
     parser.add_argument("--access", choices=("host", "project"),
                         help="use Codex permissions or limit the tool to project operations")
     parser.add_argument("--prefer-lintel", action=argparse.BooleanOptionalAction, default=None,
-                        help="add or remove the Lintel shell preference in AGENTS.md with --codex both")
+                        help="add or remove the Lintel shell preference in AGENTS.md with --codex plugin or both")
     parser.add_argument("--log", type=Path, help=argparse.SUPPRESS)
 
 
@@ -360,14 +360,23 @@ def previous_choices(args):
         args.terminal = previous.get("terminal", True)
     args.config = Path(os.environ.get("CODEX_HOME") or Path.home() / ".codex")
     args.custom = False
+    args.codex_explicit = args.codex is not None
+    args.plugin_installed = False
     current = None
     path = args.config / "config.toml"
-    if path.exists() and args.codex != "skip":
+    if args.codex != "skip" and path.exists():
         try:
             raw = path.read_text("utf-8-sig")
-            current = tomllib.loads(raw).get("mcp_servers", {}).get("lintel")
-            args.custom = bool(current is not None and "# BEGIN Lintel managed MCP" not in raw)
-        except (OSError, ValueError, AttributeError):
+            config = tomllib.loads(raw)
+            current = config.get("mcp_servers", {}).get("lintel")
+            args.plugin_installed = "lintel@the-one-os" in config.get("plugins", {})
+            if args.plugin_installed:
+                plugin = args.config / "lintel-marketplace/plugins/lintel/.mcp.json"
+                args.custom = current is not None or config["plugins"]["lintel@the-one-os"].get("enabled") is False
+                current = json.loads(plugin.read_bytes())["mcpServers"]["lintel"]
+            else:
+                args.custom = bool(current is not None and "# BEGIN Lintel managed MCP" not in raw)
+        except (OSError, ValueError, AttributeError, KeyError, TypeError):
             args.custom = True
     saved = current.get("args", []) if isinstance(current, dict) else []
     if not isinstance(saved, list):
@@ -384,12 +393,15 @@ def previous_choices(args):
     if args.aliases is None:
         args.aliases = previous.get("aliases", False)
     if args.codex is None:
-        managed_skill = (args.config / "skills/lintel/.lintel.sha256").is_file()
-        args.codex = ("both" if managed_skill else "tool") if args.registered else "skip"
-    if args.prefer_lintel is not None and args.codex != "both":
-        raise ValueError("Choose --codex both to manage the Lintel skill and shell preference.")
+        if args.registered:
+            managed_skill = (args.config / "skills/lintel/.lintel.sha256").is_file()
+            args.codex = "plugin" if args.plugin_installed else ("both" if managed_skill else "tool")
+        else:
+            args.codex = "skip" if args.updating or args.custom else "plugin"
+    if args.prefer_lintel is not None and args.codex not in ("plugin", "both"):
+        raise ValueError("Choose --codex plugin or --codex both to manage the Lintel skill and shell preference.")
     if args.access and args.codex == "skip":
-        raise ValueError("Choose --codex tool or --codex both when specifying Codex access.")
+        raise ValueError("Choose --codex plugin when specifying Codex access.")
 
 
 class Cancelled(Exception):
@@ -451,17 +463,18 @@ def questions(args, source):
         (True, "Shortest aliases", "Show ot for open tier and s for search. Both forms still work."),
     ], args.aliases)
     args.change_aliases = True
-    if args.custom:
-        print("\nYour Codex settings need individual review. Setup will leave them alone.")
+    if args.custom and not args.codex_explicit:
+        print("\nSetup will preserve your custom or disabled Codex connection.")
         args.codex = "skip"
         return
-    args.codex = ask("Would you like to use Lintel in Codex?", [
-        ("skip", "Leave Codex alone", "Use Lintel independently. Existing Codex settings and skills stay as they are."),
-        ("both", "Connect Brick and add its guide",
-         "Add the Brick tool through MCP and the Lintel skill that teaches Codex how to use it."),
-        ("tool", "Connect just the Brick tool",
-         "Add the MCP connection without installing or changing the optional skill."),
-    ], args.codex)
+    if not args.codex_explicit:
+        args.codex = ask("What would you like to install?", [
+            ("plugin", "Lintel with the local Codex plugin",
+             "Install Lintel and connect Brick and its skill in Codex. Requires Codex with local plugin support. "
+             "Replaces a managed standalone connection."),
+            ("skip", "Lintel only",
+             "Use Lintel without Codex. Leave existing Codex settings and instructions untouched."),
+        ], "skip" if args.codex == "skip" else "plugin")
     if args.codex != "skip":
         choices = [
             ("host", "Let Codex control approval",
@@ -473,8 +486,7 @@ def questions(args, source):
             choices.insert(0, (None, "Keep current access", args.prior_access + "."))
         args.access = ask("What should Codex be able to do?", choices, args.access or (None if args.registered else "host"))
 
-
-    if args.codex == "both":
+    if args.codex in ("both", "plugin"):
         choices = [
             (None, "Leave AGENTS.md unchanged",
              "Keep your existing instructions. You can still ask Codex to use Lintel."),
@@ -500,12 +512,13 @@ def review(args, source):
     line("Command", "lintel for this Windows user")
     line("Terminal menu", "The One OS and Fira Code" if args.terminal else "Command line only")
     line("Brick directives", "Shortest aliases" if args.aliases else "Full directives")
-    line("Codex", {"both": "Brick tool and Lintel skill", "tool": "Brick tool only", "skip": "Leave unchanged"}[args.codex])
+    line("Codex", {"plugin": "Local Lintel plugin with Brick and the skill", "both": "Standalone Brick and skill",
+                   "tool": "Brick tool only", "skip": "Lintel only, leave Codex unchanged"}[args.codex])
     if args.codex != "skip":
         access = {"host": "Codex controls approval", "project": "Project access, programs and tests off"}
         line("Access", access.get(args.access, args.prior_access if args.registered else access["host"]))
         line("Codex directives", "Shortest aliases" if codex_aliases(args) else "Full directives")
-        if args.codex == "both":
+        if args.codex in ("both", "plugin"):
             line("Codex shell", {None: "Leave AGENTS.md unchanged", True: "Prefer Lintel",
                                  False: "Remove the Lintel preference"}[args.prefer_lintel])
             if args.prefer_lintel is not None:
@@ -575,6 +588,10 @@ def codex_plan(stage, args):
         settings.update(allow_tests=False, execution="off")
     elif args.access == "host":
         settings["host_managed"] = True
+    if args.codex == "plugin" or api.plugin_settings(old)[1] is not None:
+        with contextlib.redirect_stdout(args.details):
+            return api.plugin_plan(args.config, (HOME / "bin/lintel.exe").resolve(), args.codex,
+                                   settings, args.prefer_lintel, test_exe=stage / "bin/lintel.exe")
     new = api.registration((HOME / "bin/lintel.exe").resolve(), old, False, **settings)
     flags = tomllib.loads(new.decode("utf-8-sig"))["mcp_servers"]["lintel"]["args"]
     changes = [(config, old, new)] if old != new else []
@@ -632,7 +649,9 @@ def run_setup(args, version, prepare=None):
                 print("\nLintel is ready. Open a new terminal and type lintel.")
                 if args.terminal:
                     print("You can also choose The One OS in Windows Terminal.")
-                if args.codex != "skip":
+                if args.codex == "plugin":
+                    print("Restart Codex, then look for Lintel under The One OS in Plugins.")
+                elif args.codex != "skip":
                     print("Reconnect the Lintel MCP in Codex to load the selected settings.")
                 if args.prefer_lintel is not None:
                     print("Start a new Codex session to load your instructions.")

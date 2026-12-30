@@ -22,6 +22,9 @@ ROOT = HERE.parents[1]
 INSTALLER = HERE / "dist/LintelSetup.pyz"
 SOURCES = {
     "app/lintel_windows/codex.py": HERE / "codex.py",
+    **{"app/lintel_windows/plugin/" + name: HERE / "plugin" / name for name in (
+        ".codex-plugin/plugin.json", "marketplace.json", "assets/t1os-black.png", "assets/t1os-white.png",
+    )},
     "app/lintel_windows/skills/lintel/SKILL.md": HERE / "skills/lintel/SKILL.md",
     "app/windows_brick.py": ROOT / "source/build software/brick/brick.py",
     "app/GODDESS/calculation.py": ROOT / "source/build software/GODDESS/calculation.py",
@@ -32,6 +35,11 @@ SOURCES = {
 
 sys.path.insert(0, str(ROOT / "scripts/brick"))
 from catalogue import original, overview, shipped
+
+
+def source_bytes(path):
+    data = path.read_bytes()
+    return data if path.suffix == ".png" else data.replace(b"\r\n", b"\n")
 
 
 def digest(data):
@@ -76,7 +84,7 @@ def build(cache, target, offline, report=None):
     for p in sorted((HERE / "windows/lintel_windows").glob("*.py")):
         files["app/lintel_windows/" + p.name] = p.read_bytes().replace(b"\r\n", b"\n")
     for key, src in SOURCES.items():
-        files[key] = src.read_bytes().replace(b"\r\n", b"\n")
+        files[key] = source_bytes(src)
     files["app/version.txt"] = lock["version"].encode() + b"\n"
     files["app/lintel_windows/directives.json"] = json.dumps(original(), ensure_ascii=False).encode()
     engine = digest(files["app/windows_brick.py"])
@@ -158,7 +166,7 @@ def inspect(path):
             if z.read("assets/" + p.name) != p.read_bytes():
                 raise ValueError(p.name)
         for key, source in SOURCES.items():
-            if z.read(key) != source.read_bytes().replace(b"\r\n", b"\n"):
+            if z.read(key) != source_bytes(source):
                 raise ValueError("Rebuild after changing " + key)
         lock = json.loads((HERE / "native.json").read_bytes())
         for name, sha in lock["wheels"].items():

@@ -6,23 +6,27 @@ Install or update Lintel for this Windows account from a local checkout.
 Run from any directory. Setup locates 64-bit CPython 3.13 or 3.14 and uses
 the checked-out files, including local edits. No Git, pip or Lintel command
 is required. Choose the Terminal profile, Brick directives and Codex options.
-When adding the Brick tool and skill, you can ask Codex to prefer Lintel
-for shell operations. Setup leaves AGENTS.md unchanged by default.
+A new installation includes the local Codex plugin by default. Setup leaves
+AGENTS.md unchanged unless you choose to add the shell preference.
+.PARAMETER LintelOnly
+Install Lintel without connecting to Codex. No Codex installation is required.
+Any existing Codex integration and instructions are left unchanged.
 .PARAMETER CheckOnly
 Build and test in a disposable folder without installing or registering.
 .PARAMETER Offline
 Use the cache only. The normal first run downloads missing packages.
 .PARAMETER NoPause
-Do not offer access repair or wait at the end. Use saved defaults without
-questions for unattended runs. Existing Codex settings are preserved.
+Do not offer access repair or wait at the end. Use saved or default
+choices without questions for unattended runs.
 .PARAMETER Yes
 Use saved or default choices without questions. A new installation uses full
-directives and leaves Codex alone. No Windows permission changes are approved.
+directives and the local Codex plugin unless you specify -LintelOnly.
 #>
 [CmdletBinding()]
 param(
     [switch] $CheckOnly,
     [switch] $Offline,
+    [switch] $LintelOnly,
     [switch] $NoPause,
     [switch] $Yes
 )
@@ -132,6 +136,7 @@ try {
     Confirm-LintelAccess
     $arguments = @('-I', '-B', '-X', 'utf8', $source, 'update', '--log', $logFile)
     if ($Offline) { $arguments += '--offline' }
+    if ($LintelOnly) { $arguments += @('--codex', 'skip') }
     if ($CheckOnly) { $arguments += '--check-only' }
     elseif ($NoPause -or $Yes) { $arguments += '--yes' }
     else { $arguments += '--interactive' }

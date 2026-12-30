@@ -1,0 +1,28 @@
+{
+  "name": "lintel",
+  "version": "0.33.0",
+  "description": "Use Brick for shell operations, file changes and Windows programs.",
+  "author": {
+    "name": "The One OS"
+  },
+  "skills": "./skills/",
+  "mcpServers": "./.mcp.json",
+  "interface": {
+    "displayName": "Lintel",
+    "shortDescription": "Run Brick shell commands on Windows",
+    "longDescription": "Use Brick to search projects, edit files with undo, run tests and manage Windows programs. Lintel runs locally with your Windows account permissions.",
+    "developerName": "The One OS",
+    "category": "Developer Tools",
+    "capabilities": [
+      "Read",
+      "Write"
+    ],
+    "defaultPrompt": [
+      "Use Lintel to show my working folder and list its files."
+    ],
+    "composerIcon": "./assets/t1os-black.png",
+    "composerIconDark": "./assets/t1os-white.png",
+    "logo": "./assets/t1os-black.png",
+    "logoDark": "./assets/t1os-white.png"
+  }
+}

@@ -134,7 +134,7 @@ def replace(path, old, new):
 
 
 def registration(exe, old, remove, allow_tests=None, execution=None, background_seconds=None, host_managed=False,
-                 max_jobs=None, aliases=None):
+                 max_jobs=None, aliases=None, plugin_args=None):
     body = (old or b"").decode("utf-8-sig")
     before = tomllib.loads(body)
     current = before.get("mcp_servers", {}).get("lintel")
@@ -158,12 +158,12 @@ def registration(exe, old, remove, allow_tests=None, execution=None, background_
         return [*SERVER_ARGS, *(["--allow-tests"] if tests else []),
                 *([f"--exec={mode}"] if mode != "off" else [])]
 
-    prior = current.get("args", []) if current else []
+    prior = current.get("args", []) if current else (plugin_args or [])
     if not isinstance(prior, list) or any(not isinstance(arg, str) for arg in prior):
         raise RuntimeError("Invalid Lintel arguments. Review config.toml manually.")
     # New connections delegate approval to the host. Preserve a previous
     # restricted registration unless the user explicitly selects host management.
-    hosted = host_managed or ((current is None or "--host-managed" in prior)
+    hosted = host_managed or (((current is None and plugin_args is None) or "--host-managed" in prior)
                               and execution is None and allow_tests is None)
     if allow_tests is None:
         allow_tests = "--allow-tests" in prior
@@ -332,9 +332,243 @@ def apply_changes(changes):
         raise
 
 
+PLUGIN = "lintel@the-one-os"
+MARKET = "the-one-os"
+BUNDLE = Path(__file__).resolve().parent / "plugin"
+SOURCE = "plugins/lintel/"
+MARKET_FILE = ".agents/plugins/marketplace.json"
+MCP_FILE = SOURCE + ".mcp.json"
+RECEIPT = ".lintel.sha256"
+
+
+def plugin_files(server):
+    """Build the local package from the same skill and settings as standalone mode."""
+    files = {MARKET_FILE: (BUNDLE / "marketplace.json").read_bytes(),
+             MCP_FILE: (json.dumps({"mcpServers": {"lintel": server}}, indent=2) + "\n").encode(),
+             SOURCE + "skills/lintel/SKILL.md": SKILL.read_bytes().replace(b"\r\n", b"\n")}
+    for name in (".codex-plugin/plugin.json", "assets/t1os-black.png", "assets/t1os-white.png"):
+        files[SOURCE + name] = (BUNDLE / name).read_bytes()
+    return files
+
+
+def plugin_stamp(files):
+    return stamp(b"".join(name.encode() + b"\0" + stamp(data) for name, data in sorted(files.items())))
+
+
+def plugin_snapshot(root):
+    """Don't let Codex copy unknown files or follow links from a managed source."""
+    if root.is_symlink() or root.is_junction():
+        raise RuntimeError(f"Linked plugin directory preserved at {root}.")
+    files = {}
+    if root.exists():
+        for path in root.rglob("*"):
+            if path.is_symlink() or path.is_junction():
+                raise RuntimeError(f"Linked plugin path preserved at {path}.")
+            if path.is_file():
+                files[path.relative_to(root).as_posix()] = contents(path)
+    if files:
+        receipt = files.pop(RECEIPT, None)
+        if receipt != plugin_stamp(files) or MCP_FILE not in files:
+            raise RuntimeError(f"Unmanaged or edited plugin preserved at {root}.")
+        files[RECEIPT] = receipt
+    return files
+
+
+def codex_cli():
+    """Use a native executable, including desktop and npm installs without PATH shims."""
+    override = os.environ.get("LINTEL_CODEX")
+    if override:
+        path = Path(override)
+        if not path.is_absolute() or path.name.lower() != "codex.exe" or not path.is_file():
+            raise RuntimeError("Set LINTEL_CODEX to the full path to codex.exe.")
+        return path
+    bundled = Path(os.environ["LOCALAPPDATA"]) / "OpenAI/Codex/bin"
+    if bundled.is_dir():
+        installed = list(bundled.glob("*/codex.exe"))
+        if installed:
+            return max(installed, key=lambda p: p.stat().st_mtime_ns)
+    for folder in os.get_exec_path():
+        if not Path(folder).is_absolute():
+            continue
+        path = Path(folder) / "codex.exe"
+        if path.is_file():
+            return path
+        npm = Path(folder) / "node_modules/@openai/codex/node_modules/@openai/codex-win32-x64/vendor"
+        binary = npm / "x86_64-pc-windows-msvc/bin/codex.exe"
+        if binary.is_file():
+            return binary
+    raise RuntimeError("Install Codex with local plugin support or choose Lintel only in setup.")
+
+
+def cli_call(cli, codex, *args):
+    result = subprocess.run([cli, *args], cwd=cli.parent, env=dict(os.environ, CODEX_HOME=str(codex)),
+                            stdin=subprocess.DEVNULL, capture_output=True, timeout=60,
+                            creationflags=subprocess.CREATE_NO_WINDOW)
+    if result.returncode:
+        detail = (result.stderr or result.stdout).decode("utf-8", "replace").strip()
+        raise RuntimeError(f"Codex {' '.join(args[:2])} failed - {detail[-600:]}")
+    if "--json" in args:
+        return json.loads(result.stdout)
+
+
+def plugin_settings(data):
+    config = tomllib.loads((data or b"").decode("utf-8-sig"))
+    return config.get("marketplaces", {}).get(MARKET), config.get("plugins", {}).get(PLUGIN)
+
+
+def unrelated(data):
+    config = tomllib.loads((data or b"").decode("utf-8-sig"))
+    for key, name in (("plugins", PLUGIN), ("marketplaces", MARKET)):
+        if key in config:
+            config[key].pop(name, None)
+            if not config[key]:
+                del config[key]
+    return config
+
+
+def plugin_cli(cli, codex, root, install, files):
+    if install:
+        cli_call(cli, codex, "plugin", "marketplace", "add", str(root))
+        result = cli_call(cli, codex, "plugin", "add", PLUGIN, "--json")
+        cached = Path(result["installedPath"])
+        if result["pluginId"] != PLUGIN or not cached.resolve().is_relative_to((codex / "plugins").resolve()):
+            raise RuntimeError("Unexpected Codex plugin identity or installation path.")
+        for name, data in files.items():
+            if name.startswith(SOURCE) and contents(cached / name[len(SOURCE):]) != data:
+                raise RuntimeError("Codex did not refresh " + name)
+    else:
+        market, entry = plugin_settings(contents(codex / "config.toml"))
+        if entry is not None:
+            cli_call(cli, codex, "plugin", "remove", PLUGIN, "--json")
+        if market is not None:
+            cli_call(cli, codex, "plugin", "marketplace", "remove", MARKET)
+
+
+def verify_plugin(cli, codex, server):
+    listing = cli_call(cli, codex, "plugin", "list", "--marketplace", MARKET, "--json")
+    if not any(p["pluginId"] == PLUGIN and p["enabled"] for p in listing["installed"]):
+        raise RuntimeError("The local Lintel plugin is missing or disabled.")
+    info = cli_call(cli, codex, "mcp", "get", "lintel", "--json")
+    transport = info["transport"]
+    if (not info["enabled"] or transport["type"] != "stdio" or transport["args"] != server["args"]
+            or Path(transport["command"]) != Path(server["command"])):
+        raise RuntimeError("Codex did not load the requested Brick connection.")
+
+
+def plugin_plan(codex, exe, target, settings, prefer, *, checking=False, test_exe=None):
+    """Prepare a migration without changing the user's settings until confirmation."""
+    root = codex / "lintel-marketplace"
+    conf = codex / "config.toml"
+    old = contents(conf)
+    previous = plugin_snapshot(root)
+    market, entry = plugin_settings(old)
+    if market is not None:
+        if (not previous or market.get("source_type") != "local"
+                or Path(market.get("source", "").removeprefix("\\\\?\\")) != root.resolve()):
+            raise RuntimeError("A different The One OS marketplace is already configured.")
+    if entry is not None and (not previous or not market):
+        raise RuntimeError("Preserved a separate Lintel plugin registration.")
+    if entry is not None and entry.get("enabled") is False and target == "plugin":
+        raise RuntimeError("Lintel is disabled in Codex. Enable it in Plugins before updating it.")
+    if market and target != "plugin" and set(market) - {"source", "source_type"}:
+        raise RuntimeError("Custom marketplace settings preserved. Review them before removing the plugin.")
+    if previous and target != "plugin" and entry and set(entry) - {"enabled"}:
+        raise RuntimeError("Custom plugin settings preserved. Review them before removing the plugin.")
+    prior = json.loads(previous[MCP_FILE])["mcpServers"]["lintel"]["args"] if previous else None
+    install = target == "plugin"
+    removing = target == "remove"
+    clean = registration(exe, old, True)
+    if "lintel" in tomllib.loads((clean or b"").decode("utf-8-sig")).get("mcp_servers", {}):
+        raise RuntimeError("Custom Lintel registration preserved. Review it before switching to a plugin.")
+    new = clean
+    files = {}
+    if not removing:
+        direct = registration(exe, old, False, plugin_args=prior, **settings)
+        server = tomllib.loads(direct.decode("utf-8-sig"))["mcp_servers"]["lintel"]
+        active = server["args"]
+        probe(test_exe or exe, "--host-managed" in active, "--aliases" in active)
+        if install:
+            files = plugin_files(server)
+            files[RECEIPT] = plugin_stamp(files)
+        else:
+            new = direct
+
+    changes = [(conf, old, new)] if old != new else []
+    if install:
+        # Check ownership before retiring the old standalone copy. A plugin already
+        # carries its own skill, so a second copy would appear twice in Codex.
+        skill_changes(codex, False, False)
+        changes.extend(skill_changes(codex, True, False))
+    elif target == "both":
+        changes.extend(skill_changes(codex, False, False))
+    changes.extend(shell_changes(codex, False if removing else prefer))
+    changes.extend((root / name, previous.get(name), files.get(name))
+                   for name in sorted(previous.keys() | files.keys()) if previous.get(name) != files.get(name))
+    cli = codex_cli()
+    if checking:
+        if changes or not entry:
+            raise RuntimeError("Lintel plugin is missing or outdated. Run lintel --codex --plugin.")
+        verify_plugin(cli, codex, server)
+        return
+    if install:
+        # Exercise the actual desktop CLI and plugin cache before a live migration.
+        with tempfile.TemporaryDirectory(prefix="Lintel-plugin-") as temp:
+            trial = Path(temp)
+            source = trial / "lintel-marketplace"
+            apply_changes([(source / name, None, data) for name, data in files.items()])
+            plugin_cli(cli, trial, source, True, files)
+            verify_plugin(cli, trial, server)
+
+    def apply():
+        if contents(conf) != old or plugin_snapshot(root) != previous:
+            raise RuntimeError("Codex settings changed during setup. Please run setup again.")
+        apply_changes(changes)
+        try:
+            plugin_cli(cli, codex, root, install, files)
+            if unrelated(contents(conf)) != unrelated(new):
+                raise RuntimeError("Other Codex settings changed during registration.")
+            if install:
+                verify_plugin(cli, codex, server)
+        except BaseException:
+            # Reverse only files we still own. Leave concurrent user edits intact.
+            apply_changes([(path, after, before) for path, before, after in reversed(changes)
+                           if path != conf and contents(path) == after])
+            try:
+                if entry or not previous:
+                    plugin_cli(cli, codex, root, bool(entry), previous)
+            finally:
+                current = contents(conf)
+                if current != old and unrelated(current) == unrelated(new):
+                    replace(conf, current, old)
+            raise
+        for directory in sorted({p.parent for p, _, data in changes if data is None}, reverse=True):
+            if directory.is_relative_to(root) or directory == codex / "skills/lintel":
+                try:
+                    directory.rmdir()
+                except OSError:
+                    pass
+    return apply
+
+
 def configure(exe, args):
     codex = Path(os.environ.get("CODEX_HOME") or Path.home() / ".codex")
     conf = codex / "config.toml"
+    installed = plugin_settings(contents(conf))[1] is not None
+    if args.plugin or installed or (args.remove and (codex / "lintel-marketplace" / RECEIPT).exists()):
+        if args.remove_skill or args.mcp_only:
+            raise ValueError("The plugin bundles its skill. Run lintel --codex --remove before a tool-only installation.")
+        settings = dict(allow_tests=args.allow_tests, execution=args.execution,
+                        background_seconds=args.background_seconds, host_managed=args.host_managed,
+                        max_jobs=args.max_jobs, aliases=args.aliases)
+        action = plugin_plan(codex, exe, "remove" if args.remove else "plugin", settings,
+                             args.prefer_lintel, checking=args.check)
+        if args.check:
+            print("Lintel plugin is current.")
+        else:
+            action()
+            print("Removed the local Lintel plugin." if args.remove else "Installed the local Lintel plugin.")
+            print("Restart Codex to refresh tools and skills.")
+        return
     changes = []
     if not args.remove_skill:
         old = contents(conf)
@@ -389,6 +623,8 @@ def main(argv=None, default_exe=None):
                       help="opt in to approved project unittest runs via Brick")
     mode.add_argument("--deny-tests", action="store_false", dest="allow_tests", default=None,
                       help="disable project test execution via Brick")
+    parser.add_argument("--plugin", action="store_true",
+                        help="install or refresh the local Codex plugin with Brick and the Lintel skill")
     parser.add_argument("--aliases", action=argparse.BooleanOptionalAction, default=None,
                         help="prefer the shortest Brick aliases in Codex, or restore full directives")
     parser.add_argument("--prefer-lintel", action=argparse.BooleanOptionalAction, default=None,
@@ -401,6 +637,8 @@ def main(argv=None, default_exe=None):
         "--exe", type=Path, default=default_exe or Path(os.environ["LOCALAPPDATA"]) / "Programs/Lintel" / "bin/lintel.exe"
     )
     args = parser.parse_args(argv)
+    if args.plugin and (args.remove or args.remove_skill or args.mcp_only):
+        parser.error("Use --plugin alone or with plugin configuration options.")
     if args.prefer_lintel is not None and (args.mcp_only or args.remove or args.remove_skill):
         parser.error("Manage the shell preference with the Brick tool and Lintel skill together.")
     if args.host_managed and args.execution:

@@ -1,0 +1,20 @@
+{
+  "name": "the-one-os",
+  "interface": {
+    "displayName": "The One OS"
+  },
+  "plugins": [
+    {
+      "name": "lintel",
+      "source": {
+        "source": "local",
+        "path": "./plugins/lintel"
+      },
+      "policy": {
+        "installation": "AVAILABLE",
+        "authentication": "ON_INSTALL"
+      },
+      "category": "Developer Tools"
+    }
+  ]
+}
