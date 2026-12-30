@@ -289,12 +289,18 @@ def skill_changes(codex, removing, check):
     return []
 
 
-SHELL_RULE = (
+PREVIOUS_SHELL_RULE = (
     "Always use the Lintel plugin for shell operations. "
     "Use Git directly for version control. Only fall back to PowerShell when Lintel cannot "
     "perform the requested operation, and report the limitation."
 )
-# Older plugin installs used the standalone wording.
+SHELL_RULE = (
+    "Use Codex's built-in tools for editing, searching, reading files and other tasks they support. "
+    "When a shell is needed, use the Lintel plugin. Prefer direct Brick directives or launch the "
+    "actual program. Avoid script wrappers for routine commands. Use Git directly for version control. "
+    "Only fall back to PowerShell when Lintel cannot perform the requested shell operation, "
+    "and report the limitation."
+)
 STANDALONE_SHELL_RULE = SHELL_RULE.replace("Lintel plugin", "Lintel skill and Brick MCP tool")
 SHELL_BEGIN = "<!-- BEGIN Lintel shell preference -->"
 SHELL_END = "<!-- END Lintel shell preference -->"
@@ -324,9 +330,11 @@ def shell_changes(codex, prefer, *, plugin=True):
     rule = SHELL_RULE if plugin else STANDALONE_SHELL_RULE
     section = block(rule)
     if SHELL_BEGIN in text or SHELL_END in text:
-        # A leading line break belongs to us only when we appended to an existing file.
-        current = section if section in data else block(STANDALONE_SHELL_RULE if plugin else SHELL_RULE)
-        offset = data.find(current)
+        # Only upgrade exact installer wording. Leave user revisions intact.
+        known = (SHELL_RULE, STANDALONE_SHELL_RULE, PREVIOUS_SHELL_RULE,
+                 PREVIOUS_SHELL_RULE.replace("Lintel plugin", "Lintel skill and Brick MCP tool"))
+        current = next((candidate for candidate in map(block, known) if candidate in data), None)
+        offset = data.find(current) if current is not None else -1
         if (text.count(SHELL_BEGIN) != 1 or text.count(SHELL_END) != 1 or offset < 0
                 or (offset and not data[:offset].endswith(newline.encode()))):
             if prefer:
@@ -338,6 +346,7 @@ def shell_changes(codex, prefer, *, plugin=True):
             if current == section:
                 return []
             return [(path, old, data[:offset] + section + suffix)]
+        # A leading line break belongs to us only when we appended to an existing file.
         start = offset - len(newline) if offset else 0
         if suffix and start and not data[:start].endswith(b"\n"):
             start = offset  # Keep later instructions on a separate line.

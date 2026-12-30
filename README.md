@@ -111,7 +111,7 @@ search TODO in . giving locations
 
 The [local plugin](software/lintel/plugin/.codex-plugin/plugin.json) bundles the Brick MCP tool and the [Lintel skill](software/lintel/skills/lintel/SKILL.md). It requires a Codex version with local plugin support. Restart Codex after installation and look for **Lintel** under **The One OS** in Plugins. The listing uses a black T1OS logo on light backgrounds and a white one on dark backgrounds.
 
-**Prefer Lintel for shell operations** optionally adds a section to your global `AGENTS.md`. Codex will be asked to use Lintel first, run Git directly and explain any PowerShell fallback. The default leaves your instructions unchanged.
+**Prefer Lintel for shell operations** optionally adds a section to your global `AGENTS.md`. Codex keeps its built-in editing, search and other dedicated tools. For shell work it uses direct Brick directives or launches the program itself, runs Git directly and explains any PowerShell fallback. The default leaves your instructions unchanged.
 
 To add the plugin later or migrate a managed standalone connection, run
 
@@ -217,7 +217,7 @@ Run `if changed`, `giving updates` and difference queries separately. Explicit d
 <details>
 <summary>MCP replies, pagination and recovery</summary>
 
-The plugin groups consecutive Brick calls in one inline panel by default. Each directive has an **Output** button. After a Codex reply, progress update or another tool call, the next Brick directive starts a new panel. Earlier results stay in place.
+The plugin groups consecutive Brick calls in one inline panel by default. **Input** shows the size of any attached text and opens the exact script or data for that directive. **Output** opens its result. You can view and copy either independently. After a Codex reply, progress update or another tool call, the next Brick directive starts a new panel.
 
 For automatic switching, review the Lintel hook in **Codex Settings > Hooks**. It signals local tool switches in memory and saves no tool inputs or results. For replies, progress updates and tool switches the hook misses, Lintel instructs Codex to send `newPanel: true` when resuming Brick.
 
@@ -225,7 +225,7 @@ Updates preserve your choice. Use `lintel --codex --no-inline-panel` for normal 
 
 Each panel appears on its first successful call and includes earlier failures in that run. When you reopen a chat, Lintel restores the panel from local history without rerunning directives or adding history to model replies. The 32-panel and 32 MiB limits apply to memory only. If no local copy exists, the panel shows the call saved by Codex.
 
-Lintel saves completed directives, output, formatting and status under `%LOCALAPPDATA%\Lintel\panels`. Windows protects the data for your account. The separate `input` argument is omitted, but directives and output can contain sensitive text. This archive is independent of chat deletion. To clear it, close Lintel MCP connections and delete the panels folder. Normal tool calls do not save panel history.
+Lintel saves completed directives, attached inputs, outputs, formatting and status under `%LOCALAPPDATA%\Lintel\panels`. Windows protects the data for your account. Keep sensitive text out of attachments. Older panels may lack saved inputs. Deleting a chat leaves the archive in place. To clear it, close Lintel MCP connections and delete the panels folder. Normal tool calls do not save panel history.
 
 Codex defaults to `auto`. Short answers stand alone. Longer replies use labels such as `Undo - ID`, tab-separated columns or grouped lines. Quoted cells such as `'001'` and `(text)` column headings preserve string values. Ambiguous data and unfamiliar receipts stay in JSON.
 
@@ -264,7 +264,7 @@ For software parsing replies, request `reply: "compact"` for projected JSON or `
 
 - Host-managed Codex connections use PATH and explicit executable paths. Restricted MCP defaults to `off` and standalone Lintel to `granted`. Use `--exec=granted` for full .exe paths in `LINTEL_WINDOWS_TOOLS` (semicolon separated). For one unrestricted shell use `lintel --exec=native --here`.
 - Use `find windows tool VBoxManage`, then `launch VBoxManage with list vms`. Lintel passes arguments directly. Quote literals with single quotes and double embedded apostrophes. Use `in DIR` for the working directory and `with environment 'NAME=value'` or `inheriting 'A,B'` for the child environment. Windows scripts need their interpreter. Batch files use cmd.exe with restricted quoting.
-- Send a separate `input` with `launch python with '-' with input` or use `with input from FILE`. Use `then pipe to TOOL` for completed stdout, `with output of ID` to reuse it, or `saving output to FILE saving errors to OTHER` for journalled capture. Use `read log ID as bytes` for exact data.
+- Pass stdin as a separate `input` with `launch TOOL with input` or use `with input from FILE`. Use `then pipe to TOOL` for completed stdout, `with output of ID` to reuse it, or `saving output to FILE saving errors to OTHER` for journalled capture. Use `read log ID as bytes` for exact data.
 - Use `behind` for background work, `with open input` for a live pipe or `interactive` for a Windows terminal. `send input to ID` takes `input` without adding a newline. Use `close input of ID`, `interrupt operation ID` or `stop operation ID`. Terminals merge stdout and stderr. `resize terminal ID to 100 by 32` changes the size.
 - Check `session operations`, `read log ID last 20 lines` or `wait for ID`. Auto can return a running ID when another request arrives. Capture allows 32 MiB per job and 64 MiB per session. Disconnect stops managed jobs. `detached` starts an independent process without capture, control or a deadline.
 - Foreground launches default to 60 seconds. Foreground calls and waits allow up to 600 seconds. Native background launches use the configured maximum unless given a shorter timeout. Host-managed MCP allows 32 jobs and up to 24 hours in the background. Restricted MCP defaults to 4 jobs and 600 seconds. Set limits with `lintel --codex --max-jobs=8 --background-seconds=1800` (1–64 jobs, 600–86400 seconds).

@@ -1,7 +1,11 @@
 ---
 name: lintel
-description: Lintel Brick MCP queries, reversible edits and authorised Windows jobs.
+description: Use Lintel for shell commands and explicit Brick requests. Keep Codex's built-in editing, search and other dedicated tools.
 ---
+
+Keep using Codex's dedicated tools for file edits, search, reads and other tasks they support. Use Git directly. Apply the Lintel preference only when a shell is needed or the user asks for Brick.
+
+For shell work, prefer a direct Brick directive or launch the actual executable with literal arguments. Run an existing script by path. Avoid wrapping routine operations in Python, Node or another shell. Use an inline script only for logic the available tools cannot express directly. Keep it focused and explain its purpose briefly.
 
 If the server requests aliases, use the shortest registered alias for each directive, including in chains. Examples include `t`, `ct`, `ot`, `s`, `r`, `od` and `sops`. Keep arguments literal. Otherwise use the usual names.
 
@@ -21,6 +25,6 @@ Codex controls approval on host-managed connections. Check `show MCP capabilitie
 
 Use `tier` only when the working directory is unknown or may have changed. One authorised edit per call. Substitute `expecting N matches` for `at line N` as needed. For long text send `save text to FILE from input` with separate `input`. Keep undo IDs for `show change ID paths only` or `undo change ID`. Check `show last result` before retrying uncertain writes.
 
-Native programs have Windows user rights outside the project and no undo. Use `find windows tool NAME`, `launch NAME with 'ARG'` or `launch python with '-' with input`. Pass literal arguments directly. Use `then pipe to TOOL` for stdout, `saving output to FILE` for a file. `run FILE.py` uses an isolated copy.
+Native programs have Windows user rights outside the project and no undo. Use `find windows tool NAME` or `launch NAME with 'ARG'`. Use `then pipe to TOOL` for stdout, `saving output to FILE` for a file. `run FILE.py` uses an isolated copy. Inline panels save attached input in protected local history. Keep secrets out of attachments.
 
 Use `behind` for background work, `with open input` for a pipe or `interactive` for a terminal. `send input to ID` takes `input` without an added newline. `close input of ID`, `interrupt operation ID`, `stop operation ID`. Follow running IDs with `session operations`, `read log ID last 20 lines` and `wait for ID`. Check exit, stderr and truncation.

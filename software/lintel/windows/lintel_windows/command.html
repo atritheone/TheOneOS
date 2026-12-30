@@ -53,6 +53,10 @@
     padding: 5px 9px 7px 20px; font: 10px/15px 'Cascadia Mono', 'Cascadia Code', ui-monospace, Consolas, monospace;
     font-variant-ligatures: none; tab-size: 4; white-space: pre-wrap; overflow-wrap: anywhere; user-select: text }
   .result > div { min-height: 15px }
+  .attachment { border-bottom: 1px solid var(--line); padding: 2px 8px 4px 20px }
+  .attachment .result { padding: 3px 0; margin: 0 }
+  .attachment button { float: right; margin-left: 6px }
+  .attachment::after { display: block; content: ''; clear: both }
   .result .group { display: flex; align-items: center; gap: 8px; font: 650 10px/16px system-ui }
   .group:not(:first-child) { margin-top: 6px }
   .group::after { content: ''; flex: 1; border-top: 1px solid var(--line) }
@@ -553,13 +557,13 @@
     if (menuRange) restoreSelection(menuRange);
   }
 
-  function openMenu(event, target, entry) {
+  function openMenu(event, target, entry, input) {
     event.preventDefault();
     closeMenu(false);
     feedback.hidden = true;
     const selection = selectedText();
     menuRange = selection ? getSelection().getRangeAt(0).cloneRange() : null;
-    const output = target.classList.contains('result');
+    const output = target.classList.contains('result') && input === undefined;
     const rect = target.getBoundingClientRect();
     anchor = event.clientX || event.clientY ? {x:event.clientX, y:event.clientY} : {x:rect.left, y:rect.top};
     returnFocus = document.activeElement;
@@ -581,8 +585,9 @@
       };
       menu.append(button);
     }
-    item('Copy', () => copyText(selection || (output ? entry.output : entry.directive)), 'Ctrl+C');
-    if (selection || output) item('Copy directive', () => copyText(entry.directive));
+    item('Copy', () => copyText(selection || (input ?? (output ? entry.output : entry.directive))), 'Ctrl+C');
+    if (selection || output || input !== undefined) item('Copy directive', () => copyText(entry.directive));
+    if (selection && input !== undefined) item('Copy input', () => copyText(input));
     if ((selection || !output) && entry.output) item('Copy output', () => copyText(entry.output));
     item('Select all', () => getSelection().selectAllChildren(target), 'Ctrl+A');
     menu.hidden = false;
@@ -628,6 +633,40 @@
   window.addEventListener('blur', () => closeMenu(false));
   panel.addEventListener('scroll', () => closeMenu(false));
 
+  // Attachment reads are independent of history polling. Their replies never
+  // advance the history cursor or go through the model.
+  const inputReads = new Map();
+  function readInput(index) {
+    const id = ++serial, uri = historyURI + '/input/' + index;
+    return new Promise(resolve => {
+      const deadline = setTimeout(() => finish(), 12000);
+      function finish(resource) {
+        clearTimeout(deadline);
+        inputReads.delete(id);
+        resolve(resource?.uri === uri ? resource.text : undefined);
+      }
+      inputReads.set(id, finish);
+      send({id, method: 'resources/read', params: {uri}});
+    });
+  }
+
+  function renderInput(node, text, directive) {
+    node.textContent = text || 'Empty input';
+    if (!text || text.length > 32768) return;
+    const program = /^(?:launch(?: windows)?|run|r)\s+'?(?:.*[\\/])?(python[\d.]*|py|node)(?:\.exe)?'?(?:\s|$)/i.exec(directive);
+    const lang = program ? (/^node$/i.test(program[1]) ? 'js' : 'python') :
+      language(directive.match(/\bin\s+'?([^']+?)'?\s+from input\b/i)?.[1] || '');
+    if (!lang) return;
+    const fragment = document.createDocumentFragment(), lex = {lang};
+    try {
+      for (const line of text.split(/(\r\n|\r|\n)/)) {
+        if (/^[\r\n]/.test(line)) fragment.append(line);
+        else highlight(fragment, line, lex);
+      }
+      if (fragment.textContent === text) node.replaceChildren(fragment);
+    } catch { /* Retain the exact plain text. */ }
+  }
+
   function row(number) {
     const article = element('article'), header = element('header'), code = element('code');
     const status = element('strong'), output = element('div'), copy = element('button', 'Copy');
@@ -645,10 +684,44 @@
     plain.setAttribute('aria-label', 'Show original output for directive ' + number);
     plain.setAttribute('aria-pressed', 'false');
     copyOutput.setAttribute('aria-label', 'Copy original output for directive ' + number);
-    header.append(code, status, copy, copyOutput, plain, taller, toggle);
-    article.append(header, output);
+    const inputToggle = element('button'), inputBox = element('section');
+    const inputText = element('pre'), copyInput = element('button', 'Copy input');
+    inputText.className = 'result';
+    inputText.setAttribute('aria-label', 'Attached input for directive ' + number);
+    inputBox.className = 'attachment';
+    inputBox.id = 'input-' + number;
+    inputBox.hidden = inputToggle.hidden = copyInput.hidden = true;
+    inputToggle.setAttribute('aria-controls', inputBox.id);
+    inputToggle.setAttribute('aria-expanded', 'false');
+    inputToggle.setAttribute('aria-label', 'Input for directive ' + number);
+    copyInput.setAttribute('aria-label', 'Copy input for directive ' + number);
+    inputBox.append(copyInput, inputText);
+    header.append(code, status, copy, copyOutput, plain, taller, inputToggle, toggle);
+    article.append(header, inputBox, output);
     entries.append(article);
-    let current, raw = false, rendered = false;
+    let current, raw = false, rendered = false, inputValue, request = 0;
+
+    async function showInput() {
+      const token = ++request;
+      inputValue = undefined;
+      copyInput.hidden = true;
+      inputText.replaceChildren();
+      if (inputBox.hidden) return;
+      inputText.textContent = 'Loading input…';
+      const value = current.input ?? await readInput(number - 1);
+      if (disposed || token !== request || !article.isConnected) return;
+      if (typeof value === 'string') {
+        inputValue = value;
+        copyInput.hidden = false;
+        renderInput(inputText, value, current.directive);
+      } else {
+        const retry = element('button', 'Retry');
+        retry.onclick = showInput;
+        inputText.replaceChildren('Input unavailable. ', retry);
+      }
+      fit();
+      layout();
+    }
 
     function showResult() {
       if (output.hidden || !current) return;
@@ -686,26 +759,31 @@
 
     copy.onclick = event => { if (event.button === 0) copyText(current.directive); };
     copyOutput.onclick = event => { if (event.button === 0) copyText(current.output); };
+    copyInput.onclick = event => { if (event.button === 0 && inputValue !== undefined) copyText(inputValue); };
     article.oncontextmenu = event => {
-      openMenu(event, current.output && output.contains(event.target) ? output : code, current);
+      if (inputValue !== undefined && inputBox.contains(event.target)) openMenu(event, inputText, current, inputValue);
+      else openMenu(event, current.output && output.contains(event.target) ? output : code, current);
     };
     taller.onclick = () => {
       taller.textContent = article.classList.toggle('tall') ? 'Shorter' : 'Taller';
       layout();
     };
     function fit() {
-      taller.hidden = output.hidden || (article.offsetHeight <= 360 && !article.classList.contains('tall'));
+      taller.hidden = (output.hidden && inputBox.hidden) || (article.offsetHeight <= 360 && !article.classList.contains('tall'));
     }
-    toggle.onclick = () => {
-      const open = output.hidden;
-      output.hidden = !open;
-      article.classList.toggle('open', open);
-      toggle.setAttribute('aria-expanded', String(open));
-      if (open) showResult();
+    function expand(button, section) {
+      const open = section.hidden;
+      section.hidden = !open;
+      article.classList.toggle('open', !output.hidden || !inputBox.hidden);
+      button.setAttribute('aria-expanded', String(open));
+      if (section === inputBox) showInput();
+      else if (open) showResult();
       else {
         plain.hidden = copyOutput.hidden = true;
         rendered = false;
         output.replaceChildren();
+      }
+      if (output.hidden && inputBox.hidden) {
         article.classList.remove('tall');
         taller.textContent = 'Taller';
       }
@@ -719,12 +797,24 @@
       } else {
         panel.onscroll();
       }
-    };
+    }
+    toggle.onclick = () => expand(toggle, output);
+    inputToggle.onclick = () => expand(inputToggle, inputBox);
     return {article, update(entry) {
       renderDirective(code, entry);
       header.dataset.state = entry.state;
       status.textContent = {failed: 'Failed', cancelled: 'Cancelled', running: 'Running'}[entry.state] || '';
+      const bytes = entry.inputBytes ?? (typeof entry.input === 'string' ? new TextEncoder().encode(entry.input).length : null);
+      const reload = current?.directive !== entry.directive || current?.input !== entry.input ||
+        current?.inputBytes !== entry.inputBytes;
       current = entry;
+      inputToggle.hidden = bytes == null;
+      if (!inputToggle.hidden) {
+        inputToggle.textContent = 'Input · ' + bytes.toLocaleString() + ' B';
+        inputToggle.title = 'View attached input';
+      }
+      if (!inputBox.hidden && inputToggle.hidden) expand(inputToggle, inputBox);
+      else if (!inputBox.hidden && reload) showInput();
       rendered = false;
       showResult();
       fit();
@@ -749,7 +839,7 @@
         running ||= preview || row(cursor + 1);
         preview = null;
         running.directive = page.running;
-        running.update({directive: page.running, styles: page.runningStyles, state: 'running'});
+        running.update({directive: page.running, styles: page.runningStyles, inputBytes: page.runningInputBytes, state: 'running'});
       } else if (running) {
         running.article.remove();
         running = null;
@@ -766,7 +856,7 @@
   }
 
   // Poll only while displayed. These are local resource reads, never tool
-  // calls or messages to the model. At most one read can be outstanding.
+  // calls or messages to the model. Only one history poll can be outstanding.
   function schedule(delay) {
     clearTimeout(timer);
     if (!historyURI || closed || disposed || !visible || document.hidden || pending) return;
@@ -821,6 +911,10 @@
       return;
     }
     if (!ready) return;
+    if (!data.method && inputReads.has(data.id)) {
+      inputReads.get(data.id)(data.result?.contents?.[0]);
+      return;
+    }
     if (pending && data.id === pending && !data.method) {
       clearTimeout(timeout);
       pending = null;
@@ -842,6 +936,7 @@
       case 'ui/notifications/tool-input':
         if (typeof params.arguments?.directive === 'string') {
           fallback = {directive: params.arguments.directive, state: 'running'};
+          if (typeof params.arguments.input === 'string') fallback.input = params.arguments.input;
           if (!cursor && !running) {
             preview ||= row(1);
             preview.update(fallback);
@@ -851,7 +946,8 @@
       case 'ui/notifications/tool-result': {
         const uri = params._meta?.['lintel/history'] ?? window.openai?.toolResponseMetadata?.['lintel/history'];
         const output = (params.content || []).filter(item => item.type === 'text').map(item => item.text).join('\n');
-        fallback = {directive: fallback?.directive || 'Brick', state: params.isError ? 'failed' : 'done', output};
+        fallback = {directive: fallback?.directive || 'Brick', input: fallback?.input,
+          state: params.isError ? 'failed' : 'done', output};
         if (typeof uri === 'string' && /^lintel:\/\/history\/[0-9a-f]{48}$/.test(uri)) {
           historyURI = uri;
           if (!cursor && !running) {
@@ -870,6 +966,7 @@
         break;
       case 'ui/resource-teardown':
         disposed = true;
+        for (const finish of inputReads.values()) finish();
         closeMenu(false);
         clearTimeout(feedbackTimer);
         clearTimeout(timer);
@@ -883,7 +980,7 @@
 
   if (window.parent !== window) {
     send({ id: 1, method: 'ui/initialize', params: {
-      protocolVersion: '2026-01-26', appInfo: { name: 'Lintel', version: '2.3.0' }, appCapabilities: {}
+      protocolVersion: '2026-01-26', appInfo: { name: 'Lintel', version: '2.4.0' }, appCapabilities: {}
     } });
   }
 </script>

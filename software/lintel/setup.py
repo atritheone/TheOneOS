@@ -494,7 +494,7 @@ def questions(args, source):
             choices.insert(0, (None, "Keep current access", args.prior_access + "."))
         args.access = ask("What should Codex be able to do?", choices, args.access or (None if args.registered else "host"))
         args.inline_panel = ask("How should Codex show Brick calls?", [
-            (True, "Inline history", "Save directives and outputs locally for reopened chats. Review the plugin hook in Codex to detect tool switches."),
+            (True, "Inline history", "Save directives, attached inputs and outputs in protected local history. These can contain sensitive text. Review the plugin hook in Codex to detect tool switches."),
             (False, "Normal tool calls", "Use the standard Codex display without an extra panel."),
         ], args.inline_panel)
 
@@ -504,7 +504,7 @@ def questions(args, source):
             (None, "Leave AGENTS.md unchanged",
              "Keep your existing instructions. You can still ask Codex to use Lintel."),
             (True, "Prefer Lintel for shell operations",
-             f"Ask Codex to use {integration} across projects. Use Git directly. "
+             f"Use {integration} when a shell is needed. Keep built-in editing, search and other Codex tools. Use Git directly. "
              "Use PowerShell only when Lintel cannot do the work and report why. "
              "Setup adds one section to your global AGENTS.md and keeps your other instructions."),
         ]
