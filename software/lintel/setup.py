@@ -494,7 +494,7 @@ def questions(args, source):
             choices.insert(0, (None, "Keep current access", args.prior_access + "."))
         args.access = ask("What should Codex be able to do?", choices, args.access or (None if args.registered else "host"))
         args.inline_panel = ask("How should Codex show Brick calls?", [
-            (True, "Inline history", "Group consecutive Brick calls. Review the plugin hook in Codex to detect tool switches."),
+            (True, "Inline history", "Save directives and outputs locally for reopened chats. Review the plugin hook in Codex to detect tool switches."),
             (False, "Normal tool calls", "Use the standard Codex display without an extra panel."),
         ], args.inline_panel)
 

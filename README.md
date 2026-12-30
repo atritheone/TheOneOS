@@ -223,7 +223,9 @@ For automatic switching, review the Lintel hook in **Codex Settings > Hooks**. I
 
 Updates preserve your choice. Use `lintel --codex --no-inline-panel` for normal tool calls or `lintel --codex --inline-panel` to restore the panel. Reconnect after changing the setting.
 
-Each panel appears on its first successful call and includes earlier failures in that run. History omits the separate `input` argument and stays local, adding no history to model replies. Lintel keeps the current panel and evicts older panels above 32 panels or 32 MiB compressed. Reconnecting clears history.
+Each panel appears on its first successful call and includes earlier failures in that run. When you reopen a chat, Lintel restores the panel from local history without rerunning directives or adding history to model replies. The 32-panel and 32 MiB limits apply to memory only. If no local copy exists, the panel shows the call saved by Codex.
+
+Lintel saves completed directives, output, formatting and status under `%LOCALAPPDATA%\Lintel\panels`. Windows protects the data for your account. The separate `input` argument is omitted, but directives and output can contain sensitive text. This archive is independent of chat deletion. To clear it, close Lintel MCP connections and delete the panels folder. Normal tool calls do not save panel history.
 
 Codex defaults to `auto`. Short answers stand alone. Longer replies use labels such as `Undo - ID`, tab-separated columns or grouped lines. Quoted cells such as `'001'` and `(text)` column headings preserve string values. Ambiguous data and unfamiliar receipts stay in JSON.
 
@@ -239,7 +241,7 @@ For software parsing replies, request `reply: "compact"` for projected JSON or `
 - Source ranges are inclusive. Search end columns are exclusive. A shared `width` gives the difference between end and start columns for every hit. Caller positions use one-based byte columns. `Members of` supplies the name prefix until `End members`.
 - Apply `- prefix` to listings and `path_prefix` to JSON paths. Pair `columns` with `rows`, restore `affixes` as prefix + cell + suffix, merge `common` and use `field_order` for original ordering.
 - **Inspect uncertain writes before retrying.** Use `show last result` or `show request <id>` for metadata and `show differences for change <id>` for edits. Use short `q` and `c` IDs verbatim. Request `full` for canonical IDs.
-- Journals persist. Reconnecting clears cursors, saved values, MCP undo permissions and session history (128 receipts, 128 inspections within 8 MiB and 32 line baselines within 2 MiB, with a 256 KiB content limit per snapshot).
+- Journals persist. Reconnecting clears cursors, saved values, MCP undo permissions and in-memory session history (128 receipts, 128 inspections within 8 MiB and 32 line baselines within 2 MiB, with a 256 KiB content limit per snapshot).
 
 </details>
 

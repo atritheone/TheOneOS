@@ -610,7 +610,7 @@
       idle++;
     }
     closed = page.closed && cursor === page.total;
-    message('');
+    message(page.unsaved ? 'Some calls could not be saved. They may be unavailable after reconnecting.' : '');
     layout();
     if (cursor < page.total && page.entries.length) schedule(0);
     else schedule(running ? 1000 : Math.min(10000, 400 * 1.5 ** Math.min(idle, 8)));
@@ -644,7 +644,7 @@
       running = null;
     }
     if (expired) {
-      message(cursor ? 'Showing the calls already loaded.' : 'The previous connection ended. Showing the saved call.');
+      message(cursor ? 'Showing the calls already loaded.' : 'Full panel history is unavailable. Showing the saved call.');
     } else {
       message('History refresh failed. Retrying… ');
       const retry = element('button', 'Refresh');
@@ -732,7 +732,7 @@
 
   if (window.parent !== window) {
     send({ id: 1, method: 'ui/initialize', params: {
-      protocolVersion: '2026-01-26', appInfo: { name: 'Lintel', version: '2.1.0' }, appCapabilities: {}
+      protocolVersion: '2026-01-26', appInfo: { name: 'Lintel', version: '2.2.0' }, appCapabilities: {}
     } });
   }
 </script>

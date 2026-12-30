@@ -2,10 +2,13 @@
 
 import base64
 import contextlib
+import ctypes
+import hashlib
 import json
 import math
 import os
 import queue
+import re
 import secrets
 import sys
 import threading
@@ -106,11 +109,115 @@ def command_styles(ctx, directive):
         return []
 
 
+HISTORY_PREFIX = "lintel://history/"
+PAGE_ENTRIES = 64
+PAGE_BYTES = 128 * 1024
+
+
+class _Blob(ctypes.Structure):
+    _fields_ = [("size", ctypes.c_uint32), ("data", ctypes.c_void_p)]
+
+
+def protect_entry(data, uri, index, *, decrypt=False):
+    """Bind each compressed row to the Windows user and its private resource URI."""
+    entropy = f"{uri}/{index}".encode("ascii")
+    source = _Blob(len(data), ctypes.cast(ctypes.c_char_p(data), ctypes.c_void_p))
+    extra = _Blob(len(entropy), ctypes.cast(ctypes.c_char_p(entropy), ctypes.c_void_p))
+    result = _Blob()
+    api = ctypes.windll.crypt32
+    operation = api.CryptUnprotectData if decrypt else api.CryptProtectData
+    # CRYPTPROTECT_UI_FORBIDDEN. Never prompt from a background MCP server.
+    if not operation(ctypes.byref(source), None, ctypes.byref(extra), None, None, 1, ctypes.byref(result)):
+        raise ctypes.WinError()
+    try:
+        return ctypes.string_at(result.data, result.size)
+    finally:
+        ctypes.windll.kernel32.LocalFree(ctypes.c_void_p(result.data))
+
+
+class PanelArchive:
+    """One database per Windows profile. Access is serialized by CommandHistory.lock."""
+
+    def __init__(self):
+        self.db = None
+
+    def connect(self):
+        if self.db is None:
+            import sqlite3
+
+            folder = Path(os.environ["LOCALAPPDATA"]) / "Lintel" / "panels"
+            folder.mkdir(parents=True, exist_ok=True)
+            path = folder / "history.sqlite3"
+            if any(p.is_symlink() or p.is_junction() for p in (folder.parent, folder, path)):
+                raise OSError("Linked history location")
+            db = sqlite3.connect(path, timeout=0.5, check_same_thread=False)
+            try:
+                db.execute("PRAGMA trusted_schema=OFF")
+                # SQLite can return BUSY immediately when two fresh connections
+                # both try to switch a new database to WAL. Wait for the first.
+                deadline = time.monotonic() + 0.5
+                while True:
+                    try:
+                        db.execute("PRAGMA journal_mode=WAL").fetchone()
+                        break
+                    except sqlite3.OperationalError as error:
+                        if error.sqlite_errorcode != sqlite3.SQLITE_BUSY or time.monotonic() >= deadline:
+                            raise
+                        time.sleep(0.02)
+                db.execute("CREATE TABLE IF NOT EXISTS entries ("
+                           "panel BLOB, seq INTEGER, size INTEGER, body BLOB NOT NULL, "
+                           "PRIMARY KEY (panel, seq)) WITHOUT ROWID")
+            except Exception:
+                db.close()
+                raise
+            self.db = db
+        return self.db
+
+    def close(self):
+        if self.db is not None:
+            self.db.close()
+            self.db = None
+
+    def save(self, panel):
+        # Keep the bearer URI out of the database. Retry any unsaved prefix
+        # atomically with the next call, including failures before the first success.
+        key = hashlib.sha256(panel.uri.encode("ascii")).digest()
+        db = self.connect()
+        with db:
+            for index in range(panel.saved, len(panel.entries)):
+                length, packed = panel.entries[index]
+                body = protect_entry(packed, panel.uri, index)
+                db.execute("INSERT INTO entries VALUES (?, ?, ?, ?)", (key, index, length, body))
+        panel.saved = len(panel.entries)
+
+    def page(self, uri, start):
+        key = hashlib.sha256(uri.encode("ascii")).digest()
+        db = self.connect()
+        total = db.execute("SELECT max(seq) + 1 FROM entries WHERE panel=?", (key,)).fetchone()[0]
+        if total is None or start > total:
+            return None
+        rows = db.execute("SELECT seq, size, body FROM entries WHERE panel=? AND seq>=? AND seq<? "
+                          "ORDER BY seq LIMIT ?", (key, start, total, PAGE_ENTRIES))
+        page = []
+        size = 0
+        for index, length, body in rows:
+            if index != start + len(page):
+                raise ValueError("Incomplete panel")
+            if page and size + length > PAGE_BYTES:
+                break
+            page.append(protect_entry(body, uri, index, decrypt=True))
+            size += length
+        if not page and start < total:
+            raise ValueError("Missing panel entries")
+        return total, page
+
+
 class CommandPanel:
     def __init__(self, key):
         self.key = key
         self.switch = Switch(key)
-        self.uri = "lintel://history/" + secrets.token_hex(24)
+        self.uri = HISTORY_PREFIX + secrets.token_hex(24)
+        self.saved = 0
         self.entries = []
         self.running = None
         self.styles = []
@@ -120,10 +227,11 @@ class CommandPanel:
 
 
 class CommandHistory:
-    """Connection-private history. Only the panel gets the unlisted read URI."""
+    """Live panels and durable snapshots. Only the panel gets the unlisted read URI."""
 
     def __init__(self):
         self.panels = {}
+        self.archive = PanelArchive()
         self.lock = threading.Lock()
         self.size = 0
 
@@ -181,6 +289,12 @@ class CommandHistory:
             panel.styles = []
             panel.size += len(packed)
             self.size += len(packed)
+            if panel.announced:
+                try:
+                    self.archive.save(panel)
+                except Exception:
+                    # Keep the command result and live history even if local storage fails.
+                    pass
             # Keep the whole current panel. Evict older panels as units, never
             # individual commands or the beginning of a long active history.
             while len(self.panels) > 1 and (len(self.panels) > 32 or self.size > 32 * 1024 * 1024):
@@ -191,22 +305,37 @@ class CommandHistory:
     def read(self, uri):
         # The cursor counts completed calls. Running work never advances it.
         base, _, cursor = uri.rpartition("/")
-        if not (cursor.isascii() and cursor.isdigit() and len(cursor) <= 10):
+        if not (cursor.isascii() and cursor.isdigit() and len(cursor) <= 10
+                and re.fullmatch(HISTORY_PREFIX + r"[0-9a-f]{48}", base)):
             return None
         start = int(cursor)
         with self.lock:
             panel = self.panels.get(base)
-            if panel is None or start > len(panel.entries):
-                return None
-            page = []
-            size = 0
-            for length, packed in panel.entries[start:start + 64]:
-                if page and size + length > 128 * 1024:
-                    break
-                page.append(packed)
-                size += length
-            data = {"start": start, "total": len(panel.entries), "closed": panel.closed,
-                    "running": panel.running, "runningStyles": panel.styles}
+            if panel is None:
+                try:
+                    snapshot = self.archive.page(base, start)
+                except Exception:
+                    # A corrupt or inaccessible archive must not kill the MCP reader.
+                    raise OSError("Cannot load saved panel") from None
+                if snapshot is None:
+                    return None
+                total, page = snapshot
+                data = {"start": start, "total": total, "closed": True,
+                        "running": None, "runningStyles": []}
+            else:
+                if start > len(panel.entries):
+                    return None
+                page = []
+                size = 0
+                for length, packed in panel.entries[start:start + PAGE_ENTRIES]:
+                    if page and size + length > PAGE_BYTES:
+                        break
+                    page.append(packed)
+                    size += length
+                data = {"start": start, "total": len(panel.entries), "closed": panel.closed,
+                        "running": panel.running, "runningStyles": panel.styles}
+                if panel.announced and panel.saved < len(panel.entries):
+                    data["unsaved"] = True
         data["entries"] = [json.loads(zlib.decompress(row)) for row in page]
         return {"uri": uri, "mimeType": "application/json", "text": brick.encode(data).decode()}
 
@@ -1018,7 +1147,7 @@ class Server:
             return
         try:
             content = command_view(uri) if uri in COMMAND_VIEWS else self.history.read(uri)
-        except (OSError, UnicodeError, zlib.error):
+        except (OSError, ValueError, zlib.error):
             packet["error"] = {"code": -32603, "message": "Brick command display unavailable"}
             return
         if content is None:
@@ -1166,5 +1295,11 @@ class Server:
 
 def serve(engine, reply="brief", *, allow_writes=False, allow_tests=False, execution="off",
           host_managed=False, inline_panel=False):
-    return Server(engine, reply, allow_writes=allow_writes, allow_tests=allow_tests,
-                  execution=execution, host_managed=host_managed, inline_panel=inline_panel).run()
+    server = Server(engine, reply, allow_writes=allow_writes, allow_tests=allow_tests,
+                    execution=execution, host_managed=host_managed, inline_panel=inline_panel)
+    try:
+        return server.run()
+    finally:
+        if server.history:
+            with server.history.lock:
+                server.history.archive.close()
