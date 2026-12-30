@@ -217,9 +217,13 @@ Run `if changed`, `giving updates` and difference queries separately. Explicit d
 <details>
 <summary>MCP replies, pagination and recovery</summary>
 
-New Lintel plugin installations show one inline panel per Codex turn. Each directive has its own **Output** button, and you can keep several results open together. Updates preserve your choice. Use `lintel --codex --no-inline-panel` for normal tool calls or `lintel --codex --inline-panel` to restore the panel. Reconnect after changing the setting.
+The plugin groups consecutive Brick calls in one inline panel by default. Each directive has an **Output** button. When another tool intervenes, the next Brick call starts a new panel and earlier results stay in place.
 
-In Codex, select **Output** to see each Brick directive and its returned output in order. The panel appears on the first successful call and includes earlier failures. It omits the separate `input` argument. History is read locally without adding it to model replies. Lintel keeps the current turn in memory and evicts older turns above 32 turns or 32 MiB compressed. Reconnecting clears history.
+For automatic switching, review the Lintel hook in **Codex Settings > Hooks**. It signals local tool switches in memory and saves no tool inputs or results. For calls the hook misses, the skill instructs Codex to send `newPanel: true` when resuming Brick.
+
+Updates preserve your choice. Use `lintel --codex --no-inline-panel` for normal tool calls or `lintel --codex --inline-panel` to restore the panel. Reconnect after changing the setting.
+
+Each panel appears on its first successful call and includes earlier failures in that run. History omits the separate `input` argument and stays local, adding no history to model replies. Lintel keeps the current panel and evicts older panels above 32 panels or 32 MiB compressed. Reconnecting clears history.
 
 Codex defaults to `auto`. Short answers stand alone. Longer replies use labels such as `Undo - ID`, tab-separated columns or grouped lines. Quoted cells such as `'001'` and `(text)` column headings preserve string values. Ambiguous data and unfamiliar receipts stay in JSON.
 

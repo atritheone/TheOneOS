@@ -18,6 +18,7 @@ import windows_brick as brick
 from windows_brick import ID, LIMITS
 from .execution import CONTROLS, DISCOVERY, LAUNCH, MODES
 from .inspection import BEHAVIOR, SourcePool
+from .panels import Switch
 from .output import PagePlan, execution, native_output, page_rows, project, rejection, render
 
 # ASCII-only JSON can use 12 bytes per directive character (surrogate
@@ -62,7 +63,7 @@ def turn_key(params):
     def first_id(*values):
         return next((v for v in values if isinstance(v, str) and 0 < len(v) <= 256), "")
 
-    # A plain stdio client without a turn id gets one history for its connection.
+    # Clients without metadata can still start another panel with newPanel.
     return (first_id(meta.get("threadId"), turn.get("thread_id"), meta.get("sessionId")),
             first_id(turn.get("turn_id"), meta.get("turnId")))
 
@@ -105,8 +106,10 @@ def command_styles(ctx, directive):
         return []
 
 
-class CommandTurn:
-    def __init__(self):
+class CommandPanel:
+    def __init__(self, key):
+        self.key = key
+        self.switch = Switch(key)
         self.uri = "lintel://history/" + secrets.token_hex(24)
         self.entries = []
         self.running = None
@@ -120,7 +123,7 @@ class CommandHistory:
     """Connection-private history. Only the panel gets the unlisted read URI."""
 
     def __init__(self):
-        self.turns = {}
+        self.panels = {}
         self.lock = threading.Lock()
         self.size = 0
 
@@ -129,18 +132,24 @@ class CommandHistory:
         args = params.get("arguments")
         directive = args.get("directive") if isinstance(args, dict) else None
         styles = command_styles(ctx, directive) if isinstance(directive, str) else []
+        split = isinstance(args, dict) and args.get("newPanel") is True
         with self.lock:
-            turn = self.turns.get(key)
-            if turn is None:
-                for (thread, _), previous in self.turns.items():
-                    if thread == key[0]:
-                        previous.closed = True
-                turn = self.turns[key] = CommandTurn()
-            turn.running = directive if isinstance(directive, str) else "(invalid directive)"
-            turn.styles = styles
-            return turn
+            # A thread can have many saved panels, but only its most recent
+            # run may receive more entries. A resource URI never changes runs.
+            panel = next((p for p in reversed(self.panels.values())
+                          if p.key[0] == key[0] and not p.closed), None)
+            if panel and (panel.key != key or panel.switch.consume() or split):
+                panel.closed = True
+                panel.switch.close()
+                panel = None
+            if panel is None:
+                panel = CommandPanel(key)
+                self.panels[panel.uri] = panel
+            panel.running = directive if isinstance(directive, str) else "(invalid directive)"
+            panel.styles = styles
+            return panel
 
-    def finish(self, turn, packet, cancelled):
+    def finish(self, panel, packet, cancelled):
         result = packet.get("result")
         if result is None:
             error = packet["error"]
@@ -154,22 +163,30 @@ class CommandHistory:
             # Advertising the view on the descriptor creates a new panel at
             # every call start. Codex suppresses views on errors, so anchor
             # on the first success and include any earlier failures in history.
-            if not turn.announced and not result.get("isError"):
-                result["_meta"] = {"ui": {"resourceUri": COMMAND_URI}, "lintel/history": turn.uri}
-                turn.announced = True
-        entry = brick.encode({"directive": turn.running, "styles": turn.styles, "state": state, "output": text})
+            if not panel.announced and not result.get("isError"):
+                # Codex folds completed widgets with the same tool, view and
+                # session into the last one. Give each run a distinct session
+                # without exposing its private history token as an identifier.
+                result["_meta"] = {
+                    "ui": {"resourceUri": COMMAND_URI},
+                    "openai/widgetSessionId": secrets.token_hex(16),
+                    "lintel/history": panel.uri,
+                }
+                panel.announced = True
+        entry = brick.encode({"directive": panel.running, "styles": panel.styles, "state": state, "output": text})
         packed = zlib.compress(entry, 1)
         with self.lock:
-            turn.entries.append((len(entry), packed))
-            turn.running = None
-            turn.styles = []
-            turn.size += len(packed)
+            panel.entries.append((len(entry), packed))
+            panel.running = None
+            panel.styles = []
+            panel.size += len(packed)
             self.size += len(packed)
-            # Keep the whole current turn. Evict older turns as units, never
+            # Keep the whole current panel. Evict older panels as units, never
             # individual commands or the beginning of a long active history.
-            while len(self.turns) > 1 and (len(self.turns) > 32 or self.size > 32 * 1024 * 1024):
-                key = next(k for k, other in self.turns.items() if other is not turn)
-                self.size -= self.turns.pop(key).size
+            while len(self.panels) > 1 and (len(self.panels) > 32 or self.size > 32 * 1024 * 1024):
+                victim = next((p for p in self.panels.values() if p.closed), next(iter(self.panels.values())))
+                victim.switch.close()
+                self.size -= self.panels.pop(victim.uri).size
 
     def read(self, uri):
         # The cursor counts completed calls. Running work never advances it.
@@ -178,18 +195,18 @@ class CommandHistory:
             return None
         start = int(cursor)
         with self.lock:
-            turn = next((t for t in self.turns.values() if t.uri == base), None)
-            if turn is None or start > len(turn.entries):
+            panel = self.panels.get(base)
+            if panel is None or start > len(panel.entries):
                 return None
             page = []
             size = 0
-            for length, packed in turn.entries[start:start + 64]:
+            for length, packed in panel.entries[start:start + 64]:
                 if page and size + length > 128 * 1024:
                     break
                 page.append(packed)
                 size += length
-            data = {"start": start, "total": len(turn.entries), "closed": turn.closed,
-                    "running": turn.running, "runningStyles": turn.styles}
+            data = {"start": start, "total": len(panel.entries), "closed": panel.closed,
+                    "running": panel.running, "runningStyles": panel.styles}
         data["entries"] = [json.loads(zlib.decompress(row)) for row in page]
         return {"uri": uri, "mimeType": "application/json", "text": brick.encode(data).decode()}
 
@@ -420,7 +437,7 @@ WRITES = {
 REPLIES = ("auto", "compact", "brief", "full", "reuse")
 
 
-def tool(allow_writes, allow_tests=False, execution="off", host_managed=False, aliases=None):
+def tool(allow_writes, allow_tests=False, execution="off", host_managed=False, aliases=None, inline=False):
     scope = ("Host-managed Brick. Windows account access outside the project." if host_managed
              else "Project queries and Windows inventory.")
     scope += " Batch reads with also. See show MCP capabilities."
@@ -455,6 +472,8 @@ def tool(allow_writes, allow_tests=False, execution="off", host_managed=False, a
                 "input": {"type": "string", "maxLength": 131072,
                           "description": "UTF-8 (128 KiB) for edits, parse input as FORMAT, recipes, stdin or send input to JOB."},
                 "reply": {"type": "string", "enum": REPLIES},
+                **({"newPanel": {"type": "boolean", "description":
+                    "Set true only on the first Brick call after another tool ran in this turn."}} if inline else {}),
             },
         },
         "annotations": {"readOnlyHint": not (allow_writes or allow_tests or execution != "off"),
@@ -1067,7 +1086,7 @@ class Server:
             method = request.get("method") if request else None
             params = request.get("params", {}) if request else {}
             packet = {"jsonrpc": "2.0", "id": uid}
-            turn = None
+            panel = None
             try:
                 if overlong:
                     packet["error"] = {"code": -32600, "message": "MCP message exceeds 3 MiB."}
@@ -1108,18 +1127,23 @@ class Server:
                     self.resource(params, packet)
                 elif method == "tools/list":
                     packet["result"] = {"tools": [tool(self.allow_writes, self.allow_tests, self.execution,
-                                                       self.host_managed, self.aliases)]}
+                                                       self.host_managed, self.aliases, bool(self.history))]}
                 elif method == "tools/call" and params.get("name") == "brick":
                     with self.control_lock:
                         self.ctx.cancel.clear()
                         self.active = uid
                         cancelled = self.waiting.pop(uid, False)
+                    args = params.get("arguments", {})
                     if self.history:
-                        turn = self.history.begin(params, self.ctx)
+                        if isinstance(args, dict) and "newPanel" in args:
+                            if not isinstance(args["newPanel"], bool):
+                                raise ValueError("Expected a boolean panel switch")
+                            args = {k: v for k, v in args.items() if k != "newPanel"}
+                        panel = self.history.begin(params, self.ctx)
                     if cancelled:
                         packet["error"] = {"code": -32800, "message": "Request cancelled"}
                     else:
-                        packet["result"] = self.call(params.get("arguments", {}))
+                        packet["result"] = self.call(args)
                 else:
                     packet["error"] = {"code": -32601, "message": "Unknown method or tool"}
             except (ValueError, TypeError, KeyError):
@@ -1129,8 +1153,8 @@ class Server:
                     self.active = None
                     if method == "tools/call" and type(uid) in (int, str):
                         self.waiting.pop(uid, None)
-            if turn is not None:
-                self.history.finish(turn, packet, self.ctx.cancel.is_set())
+            if panel is not None:
+                self.history.finish(panel, packet, self.ctx.cancel.is_set())
             self.send(packet)
         return 0
 

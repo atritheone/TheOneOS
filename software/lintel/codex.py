@@ -6,6 +6,7 @@ import hashlib
 import json
 import os
 import subprocess
+import sys
 import tempfile
 import tomllib
 from pathlib import Path
@@ -363,6 +364,27 @@ MCP_FILE = SOURCE + ".mcp.json"
 RECEIPT = ".lintel.sha256"
 
 
+def panel_hook():
+    # Codex uses Rust regexes without lookahead. Exclude the Lintel MCP
+    # namespace at match time so consecutive calls never launch a hook.
+    others = "|".join("lintel"[:i] + "[^" + char + "]" for i, char in enumerate("lintel"))
+    matcher = (r"^(?:Bash|exec_command|apply_patch|Agent|spawn_agent|send_input|wait_agent|close_agent|"
+               r"update_plan|view_image|request_user_input(?:_async)?|send_message_to_user_async|"
+               r"web_search|mcp__(?:" + others + r"|lintel[^_]).*)$")
+    # Use the interpreter that owns this installation, never a PATH lookup
+    # in the project. Codex sets PLUGIN_ROOT to its reviewed plugin copy.
+    python = sys.executable
+    if not all(c.isalnum() or c in r":\._-" for c in python):
+        python = "& '" + python.replace("'", "''") + "'"
+    command = (python + ' -I -B -S -c "import os,runpy;'
+               "runpy.run_path(os.path.join(os.environ['PLUGIN_ROOT'],'hooks','panels.py'),run_name='__main__')"
+               '"')
+    handler = {"type": "command", "command": command, "timeout": 3}
+    config = {"description": "Start a fresh Lintel panel after another tool runs.",
+              "hooks": {"PreToolUse": [{"matcher": matcher, "hooks": [handler]}]}}
+    return (json.dumps(config, indent=2) + "\n").encode()
+
+
 def plugin_files(server):
     """Build the local package from the same skill and settings as standalone mode."""
     files = {MARKET_FILE: (BUNDLE / "marketplace.json").read_bytes(),
@@ -370,6 +392,12 @@ def plugin_files(server):
              SOURCE + "skills/lintel/SKILL.md": SKILL.read_bytes().replace(b"\r\n", b"\n")}
     for name in (".codex-plugin/plugin.json", "assets/t1os-black.png", "assets/t1os-white.png"):
         files[SOURCE + name] = (BUNDLE / name).read_bytes()
+    if "--inline-panel" in server["args"]:
+        script = BUNDLE.parent / "panels.py"
+        if not script.is_file():  # Registration directly from the source checkout.
+            script = BUNDLE.parent / "windows/lintel_windows/panels.py"
+        files[SOURCE + "hooks/panels.py"] = script.read_bytes().replace(b"\r\n", b"\n")
+        files[SOURCE + "hooks/hooks.json"] = panel_hook()
     return files
 
 
