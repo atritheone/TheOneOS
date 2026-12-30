@@ -22,6 +22,7 @@ ROOT = HERE.parents[1]
 INSTALLER = HERE / "dist/LintelSetup.pyz"
 SOURCES = {
     "app/lintel_windows/codex.py": HERE / "codex.py",
+    "app/lintel_windows/command.html": HERE / "windows/lintel_windows/command.html",
     **{"app/lintel_windows/plugin/" + name: HERE / "plugin" / name for name in (
         ".codex-plugin/plugin.json", "marketplace.json", "assets/t1os-black.png", "assets/t1os-white.png",
     )},

@@ -7518,7 +7518,8 @@ def graphicstextselection(commands, x, y, text, selstart, selend, colour, fontpa
         graphicstext(commands, x, y, text, colour, fontpath, clip)
 
 
-def promptstylespans(text):
+def promptstylespans(text, *, language=None, match=None):
+    """Return character ranges using the active shell grammar and path checks."""
 
     text = str(text)
     length = len(text)
@@ -7531,12 +7532,12 @@ def promptstylespans(text):
 
         for segment, offset in segments:
 
-            start, end = directivebounds(segment)
+            start, end = directivebounds(segment, language)
 
             if start is not None and end is not None and end > start:
                 boldspans.append((offset + start, offset + end))
 
-            for start, end in semiboldbounds(segment):
+            for start, end in semiboldbounds(segment, language, match):
 
                 if start is not None and end is not None and end > start:
                     semispans.append((offset + start, offset + end))
@@ -11798,10 +11799,10 @@ def bricksessioncommand():
     return 0
 
 
-def directivebounds(text):
+def directivebounds(text, language=None):
     try:
         words = list(tokens(text, partial=True))
-        spec, count = brickengine().ctx.language.head(words)
+        spec, count = (language or brickengine().ctx.language).head(words)
         if spec:
             return words[0].start, words[count - 1].end
     except Fault:
@@ -11809,11 +11810,11 @@ def directivebounds(text):
     return None, None
 
 
-def directiveinfo(text):
+def directiveinfo(text, language=None):
 
     try:
 
-        b0, b1 = directivebounds(text)
+        b0, b1 = directivebounds(text, language)
 
     except Exception:
         return (None, None, None)
@@ -11932,7 +11933,7 @@ def joinparts(parts):
         return ''
 
 
-def pathargumentsvalid(tokens, want):
+def pathargumentsvalid(tokens, want, match=None):
 
     try:
         parts = [stripquotes(str(token)) for token in tokens if str(token)]
@@ -11946,12 +11947,16 @@ def pathargumentsvalid(tokens, want):
 
     if not any(haswild(part) for part in parts):
 
+        if match is not None:
+            return match(joined, want)
         try:
             return sourcekind(os.path.abspath(resolvepath(joined)), want)
         except Exception:
             return False
 
     def patternvalid(pattern):
+        if match is not None:
+            return match(pattern, want)
 
         try:
             resolved = os.path.abspath(resolvepath(pattern))
@@ -11982,6 +11987,10 @@ def pathargumentsvalid(tokens, want):
         if not patterns or not all(haswild(pattern) for pattern in patterns):
             continue
 
+        if match is not None:
+            if match(base, 'dir') and all(patternvalid(base.rstrip('/') + '/' + p) for p in patterns):
+                return True
+            continue
         try:
             basepath = os.path.abspath(resolvepath(base))
         except Exception:
@@ -11995,13 +12004,13 @@ def pathargumentsvalid(tokens, want):
     return all(patternvalid(part) for part in parts)
 
 
-def findexistingdir(tokens):
+def findexistingdir(tokens, match=None):
 
     try:
 
         for i in range(len(tokens), 0, -1):
 
-            if pathargumentsvalid(tokens[:i], 'dir'):
+            if pathargumentsvalid(tokens[:i], 'dir', match):
                 return i
 
         return None
@@ -12011,7 +12020,7 @@ def findexistingdir(tokens):
         return None
 
 
-def findexistingfile(tokens):
+def findexistingfile(tokens, match=None):
 
     try:
 
@@ -12021,7 +12030,7 @@ def findexistingfile(tokens):
 
         for i in range(len(tokens), 0, -1):
 
-            if pathargumentsvalid(tokens[:i], 'file'):
+            if pathargumentsvalid(tokens[:i], 'file', match):
                 return i
 
         return None
@@ -12030,7 +12039,7 @@ def findexistingfile(tokens):
         return None
 
 
-def findsplitexisting(tokens, want):
+def findsplitexisting(tokens, want, match=None):
 
     try:
 
@@ -12044,7 +12053,7 @@ def findsplitexisting(tokens, want):
 
         for i in range(len(tokens), 0, -1):
 
-            if pathargumentsvalid(tokens[:i], want):
+            if pathargumentsvalid(tokens[:i], want, match):
                 return i
 
         return None
@@ -12053,11 +12062,11 @@ def findsplitexisting(tokens, want):
         return None
 
 
-def semiboldbounds(text):
+def semiboldbounds(text, language=None, match=None):
 
     try:
 
-        directive, b0, b1 = directiveinfo(text)
+        directive, b0, b1 = directiveinfo(text, language)
 
     except Exception:
         return []
@@ -12096,10 +12105,15 @@ def semiboldbounds(text):
     except Exception:
         return []
 
-    if directive not in dmap:
+    name = directive
+    if language is not None:
+        spec = language.by_name.get(' '.join(directive.casefold().split()))
+        if spec:
+            name = spec.name
+    if name not in dmap:
         return []
 
-    want, mode, connectors = dmap[directive]
+    want, mode, connectors = dmap[name]
 
     tb = tokenbounds(text)
 
@@ -12122,11 +12136,11 @@ def semiboldbounds(text):
 
         if want == 'dir':
 
-            n = findexistingdir(args)
+            n = findexistingdir(args, match)
 
         else:
 
-            n = findexistingfile(args)
+            n = findexistingfile(args, match)
 
         if n is None:
             return []
@@ -12139,7 +12153,7 @@ def semiboldbounds(text):
 
     if mode == 'split':
 
-        n = findsplitexisting(args, want)
+        n = findsplitexisting(args, want, match)
 
         if n is None:
             return []
@@ -12166,17 +12180,17 @@ def semiboldbounds(text):
             sources = args[:connectorindex]
             destination = args[connectorindex + 1:]
 
-            if not pathargumentsvalid(sources, want):
+            if not pathargumentsvalid(sources, want, match):
                 continue
 
             spans = [(argtb[0][1], argtb[connectorindex - 1][2])]
 
-            if pathargumentsvalid(destination, 'dir'):
+            if pathargumentsvalid(destination, 'dir', match):
                 spans.append((argtb[connectorindex + 1][1], argtb[-1][2]))
 
             return spans
 
-        n = findsplitexisting(args, want)
+        n = findsplitexisting(args, want, match)
 
         if n is None:
             return []
@@ -12191,7 +12205,7 @@ def semiboldbounds(text):
 
         if n < len(args):
 
-            if pathargumentsvalid(args[n:], 'dir'):
+            if pathargumentsvalid(args[n:], 'dir', match):
 
                 s1 = argtb[n][1]
                 e1 = argtb[-1][2]
@@ -12209,6 +12223,10 @@ def semiboldbounds(text):
             filecand = joinparts(args[i:])
 
             filecand = stripquotes(filecand)
+            if match is not None:
+                if match(filecand, 'file', literal=True):
+                    return [(argtb[i][1], argtb[-1][2])]
+                continue
 
             try:
 
@@ -12230,7 +12248,7 @@ def semiboldbounds(text):
 
     if mode == 'rubbish':
 
-        n = findexistingfile(args)
+        n = findexistingfile(args, match)
 
         if n is None:
             return []
@@ -12238,6 +12256,8 @@ def semiboldbounds(text):
         try:
 
             cand = joinparts(args[:n])
+            if match is not None:
+                return [(argtb[0][1], argtb[n - 1][2])] if match(cand, 'rubbish') else []
 
             ap = os.path.abspath(resolvepath(stripquotes(cand)))
 

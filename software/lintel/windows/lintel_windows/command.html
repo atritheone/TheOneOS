@@ -1,0 +1,328 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; base-uri 'none'; form-action 'none'">
+<title>Brick history</title>
+<style>
+  :root { color-scheme: light dark; font: 10px/15px system-ui, sans-serif; color: CanvasText;
+    --line: color-mix(in srgb, currentColor 16%, transparent);
+    --wash: color-mix(in srgb, currentColor 5%, transparent) }
+  * { box-sizing: border-box }
+  [hidden] { display: none !important }
+  body, pre { margin: 0 }
+  main { overflow: auto; max-height: 140px; scrollbar-width: thin; overflow-anchor: none }
+  main:has(.open) { max-height: 360px }
+  main:has(.tall) { max-height: 540px }
+  article:first-child { min-height: 28px }
+  article + article { border-top: 1px solid var(--line) }
+  header { display: flex; align-items: center; gap: 5px; padding: 3px 7px;
+    background: var(--wash); min-height: 27px }
+  header::before { content: '›'; font: bold 17px/21px monospace; opacity: .65 }
+  pre, code { font: 10px/15px ui-monospace, Consolas, monospace;
+    white-space: pre-wrap; overflow-wrap: anywhere; user-select: text }
+  code { font-family: 'Cascadia Mono', 'Cascadia Code', 'Fira Code', ui-monospace, Consolas, monospace;
+    flex: 1; min-width: 0 }
+  code b { font-weight: 700 }
+  code .argument { font-weight: 600; color: color-mix(in srgb, currentColor 85%, transparent) }
+  article:not(.open) code { white-space: nowrap; overflow: hidden; text-overflow: ellipsis }
+  button { flex: none; padding: 0 5px; color: inherit; background: transparent; border: 1px solid var(--line);
+    border-radius: 5px; font: 10px/18px system-ui; white-space: nowrap; cursor: pointer }
+  button:hover { background: var(--wash) }
+  button[aria-expanded] { border-color: transparent }
+  button[aria-expanded]::after { content: ''; display: inline-block; margin: 0 3px 3px 8px; width: 5px; height: 5px;
+    border: solid currentColor; border-width: 0 1px 1px 0; transform: rotate(45deg) }
+  button[aria-expanded=true]::after { transform: rotate(225deg); margin-bottom: 0 }
+  header strong { flex: none; font-weight: 600 }
+  header strong:empty { display: none }
+  pre { padding: 5px 9px 7px 20px }
+  .empty { opacity: .65; font-style: italic }
+  #notice { padding: 4px 9px }
+  @media (max-width: 340px) {
+    header { gap: 2px; padding-inline: 3px }
+    button { padding-inline: 3px }
+    .open header { flex-wrap: wrap }
+    .open code { flex-basis: calc(100% - 18px) }
+  }
+</style>
+</head>
+<body>
+<main tabindex="0" aria-label="Brick directives in execution order">
+  <div id="entries"></div>
+  <div id="notice" role="status" hidden></div>
+</main>
+<script>
+  const panel = document.querySelector('main');
+  const entries = document.getElementById('entries'), notice = document.getElementById('notice');
+  let ready = false, disposed = false, visible = true, height = 0;
+  let historyURI, cursor = 0, running, closed = false, fallback, preview;
+  let timer, timeout, pending, serial = 1, idle = 0, follow = true;
+
+  function send(message) {
+    window.parent.postMessage({ jsonrpc: '2.0', ...message }, '*');
+  }
+
+  function layout() {
+    if (!ready || disposed) return;
+    const next = panel.offsetHeight;
+    if (next && next !== height) {
+      height = next;
+      send({ method: 'ui/notifications/size-changed', params: { height } });
+    }
+    if (follow) panel.scrollTop = panel.scrollHeight;
+  }
+
+  const size = new ResizeObserver(layout);
+  size.observe(panel);
+  size.observe(entries);
+  panel.onscroll = () => {
+    follow = !entries.querySelector('.open') && panel.scrollHeight - panel.clientHeight - panel.scrollTop < 4;
+  };
+
+  function message(text) {
+    notice.hidden = !text;
+    notice.textContent = text;
+  }
+
+  function element(tag, text) {
+    const node = document.createElement(tag);
+    if (text !== undefined) node.textContent = text;
+    return node;
+  }
+
+  // Brick offsets count Unicode characters, while JS string indices count UTF-16 units.
+  function renderDirective(code, entry) {
+    const chars = Array.from(entry.directive);
+    let pos = 0;
+    code.replaceChildren();
+    for (const [start, end, weight] of entry.styles || []) {
+      if (start < pos || end <= start || end > chars.length) continue;
+      const part = element(weight === 700 ? 'b' : 'span', chars.slice(start, end).join(''));
+      if (weight === 600) part.className = 'argument';
+      code.append(chars.slice(pos, start).join(''), part);
+      pos = end;
+    }
+    code.append(chars.slice(pos).join(''));
+    code.title = entry.directive;
+  }
+
+  function row(number) {
+    const article = element('article'), header = element('header'), code = element('code');
+    const status = element('strong'), output = element('pre'), copy = element('button', 'Copy');
+    const toggle = element('button', 'Output'), taller = element('button', 'Taller');
+    output.id = 'output-' + number;
+    output.hidden = taller.hidden = true;
+    toggle.setAttribute('aria-controls', output.id);
+    toggle.setAttribute('aria-expanded', 'false');
+    toggle.setAttribute('aria-label', 'Output for directive ' + number);
+    copy.setAttribute('aria-label', 'Copy directive ' + number);
+    status.setAttribute('role', 'status');
+    header.append(code, status, copy, taller, toggle);
+    article.append(header, output);
+    entries.append(article);
+
+    let copyTimer;
+    copy.onclick = async () => {
+      try {
+        await navigator.clipboard.writeText(code.textContent);
+        copy.textContent = 'Copied';
+      } catch {
+        window.getSelection().selectAllChildren(code);
+        copy.textContent = 'Selected';
+      }
+      clearTimeout(copyTimer);
+      copyTimer = setTimeout(() => { copy.textContent = 'Copy'; }, 1600);
+    };
+    taller.onclick = () => {
+      taller.textContent = article.classList.toggle('tall') ? 'Shorter' : 'Taller';
+      layout();
+    };
+    function fit() {
+      taller.hidden = output.hidden || (article.offsetHeight <= 360 && !article.classList.contains('tall'));
+    }
+    toggle.onclick = () => {
+      const open = output.hidden;
+      output.hidden = !open;
+      article.classList.toggle('open', open);
+      toggle.setAttribute('aria-expanded', String(open));
+      if (!open) {
+        article.classList.remove('tall');
+        taller.textContent = 'Taller';
+      }
+      fit();
+      follow = false;
+      layout();
+      if (open) {
+        const top = article.getBoundingClientRect().top - panel.getBoundingClientRect().top;
+        panel.scrollTop += Math.max(0, Math.min(top, top + article.offsetHeight - panel.clientHeight));
+        resume();
+      } else {
+        panel.onscroll();
+      }
+    };
+    return {article, update(entry) {
+      renderDirective(code, entry);
+      status.textContent = {failed: 'Failed', cancelled: 'Cancelled', running: 'Running'}[entry.state] || '';
+      output.textContent = entry.output || (entry.state === 'running' ? 'Waiting for output…' : 'No output');
+      output.className = entry.output ? '' : 'empty';
+      fit();
+    }};
+  }
+
+  // Reuse the running row when its result arrives. Preserve each open output,
+  // focus and scroll position as later calls are appended.
+  function apply(page) {
+    if (page.start !== cursor || !Array.isArray(page.entries) || page.total < cursor + page.entries.length) {
+      throw Error('Invalid page');
+    }
+    const changed = page.entries.length || (page.running ?? null) !== (running?.directive ?? null);
+    if (changed) {
+      for (const entry of page.entries) {
+        ++cursor;
+        const item = running || preview || row(cursor);
+        running = preview = null;
+        item.update(entry);
+      }
+      if (page.running && cursor === page.total) {
+        running ||= preview || row(cursor + 1);
+        preview = null;
+        running.directive = page.running;
+        running.update({directive: page.running, styles: page.runningStyles, state: 'running'});
+      } else if (running) {
+        running.article.remove();
+        running = null;
+      }
+      idle = 0;
+    } else {
+      idle++;
+    }
+    closed = page.closed && cursor === page.total;
+    message('');
+    layout();
+    if (cursor < page.total && page.entries.length) schedule(0);
+    else schedule(running ? 1000 : Math.min(10000, 400 * 1.5 ** Math.min(idle, 8)));
+  }
+
+  // Poll only while displayed. These are local resource reads, never tool
+  // calls or messages to the model. At most one read can be outstanding.
+  function schedule(delay) {
+    clearTimeout(timer);
+    if (!historyURI || closed || disposed || !visible || document.hidden || pending) return;
+    timer = setTimeout(() => {
+      pending = ++serial;
+      send({id: pending, method: 'resources/read', params: {uri: historyURI + '/' + cursor}});
+      timeout = setTimeout(() => { pending = null; unavailable(false); }, 12000);
+    }, delay);
+  }
+
+  function resume() { idle = 0; schedule(0); }
+  document.addEventListener('visibilitychange', resume);
+  const visibility = new IntersectionObserver(([entry]) => {
+    visible = entry.isIntersecting;
+    resume();
+  });
+  visibility.observe(panel);
+
+  function unavailable(expired) {
+    closed = expired;
+
+    if (expired && running) {
+      running.article.remove();
+      running = null;
+    }
+    if (expired) {
+      message(cursor ? 'Showing the calls already loaded.' : 'The previous connection ended. Showing the saved call.');
+    } else {
+      message('History refresh failed. Retrying… ');
+      const retry = element('button', 'Refresh');
+      retry.onclick = resume;
+      notice.append(retry);
+    }
+    layout();
+    if (!expired) schedule(10000);
+  }
+
+  function theme(context) {
+    if (context?.theme === 'dark' || context?.theme === 'light') {
+      document.documentElement.style.colorScheme = context.theme;
+    }
+  }
+
+  window.addEventListener('message', event => {
+    const data = event.data;
+    if (disposed || event.source !== window.parent || data?.jsonrpc !== '2.0') return;
+    if (!ready && data.id === 1 && data.result) {
+      ready = true;
+      theme(data.result.hostContext);
+      send({method: 'ui/notifications/initialized', params: {}});
+      layout();
+      return;
+    }
+    if (!ready) return;
+    if (pending && data.id === pending && !data.method) {
+      clearTimeout(timeout);
+      pending = null;
+      if (data.error) {
+        return unavailable(data.error.code === -32002 || /resource not found/i.test(data.error.message));
+      }
+      try {
+        apply(JSON.parse(data.result.contents[0].text));
+      } catch {
+        unavailable(false);
+      }
+      return;
+    }
+    const params = data.params || {};
+    switch (data.method) {
+      case 'ui/notifications/host-context-changed':
+        theme(params);
+        break;
+      case 'ui/notifications/tool-input':
+        if (typeof params.arguments?.directive === 'string') {
+          fallback = {directive: params.arguments.directive, state: 'running'};
+          if (!cursor && !running) {
+            preview ||= row(1);
+            preview.update(fallback);
+          }
+        }
+        break;
+      case 'ui/notifications/tool-result': {
+        const uri = params._meta?.['lintel/history'] ?? window.openai?.toolResponseMetadata?.['lintel/history'];
+        const output = (params.content || []).filter(item => item.type === 'text').map(item => item.text).join('\n');
+        fallback = {directive: fallback?.directive || 'Brick', state: params.isError ? 'failed' : 'done', output};
+        if (typeof uri === 'string' && /^lintel:\/\/history\/[0-9a-f]{48}$/.test(uri)) {
+          historyURI = uri;
+          if (!cursor && !running) {
+            preview ||= row(1);
+            preview.update(fallback);
+          }
+          resume();
+        } else if (!historyURI && !cursor) {
+          // Saved single-command panels have a tool input and result, but no history URI.
+          apply({start: 0, total: 1, entries: [fallback], closed: true});
+        }
+        break;
+      }
+      case 'ui/notifications/tool-cancelled':
+        message(params.reason || 'Cancelled');
+        break;
+      case 'ui/resource-teardown':
+        disposed = true;
+        clearTimeout(timer);
+        clearTimeout(timeout);
+        size.disconnect();
+        visibility.disconnect();
+        send({id: data.id, result: {}});
+        break;
+    }
+  });
+
+  if (window.parent !== window) {
+    send({ id: 1, method: 'ui/initialize', params: {
+      protocolVersion: '2026-01-26', appInfo: { name: 'Lintel', version: '2.0.0' }, appCapabilities: {}
+    } });
+  }
+</script>
+</body>
+</html>

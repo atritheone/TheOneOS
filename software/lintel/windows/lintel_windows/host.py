@@ -631,10 +631,11 @@ HELP = """Lintel    The One OS on Windows
 Use --local first to ignore media containing The One OS, or --usb [D:] to require it.
 Use --here for the caller's current directory. --json is an alias for execute.
   lintel --codex                           Register Brick and the Lintel skill (--help for options)
-  lintel --local --mcp [--auto|--compact] [--host-managed|--allow-writes] [--allow-tests] [--exec=off|granted|native] [--background-seconds=N] [--max-jobs=N] [--aliases]
+  lintel --local --mcp [--auto|--compact] [--host-managed|--allow-writes] [--allow-tests] [--exec=off|granted|native] [--background-seconds=N] [--max-jobs=N] [--aliases] [--inline-panel]
   lintel --aliases help search            Prefer the shortest Brick aliases (normally off)
   lintel --no-aliases                     Use full names for this session
   lintel --codex --aliases                Save aliases for Codex. Use --no-aliases to switch back.
+  lintel --codex --inline-panel           Inline history is the plugin default. Use --no-inline-panel for normal calls.
   --exec=MODE precedes standalone directives. Default granted for local use, off for MCP.
 
 Use with input to read piped stdin as data for one launch. Use from input for a file edit.
@@ -763,10 +764,10 @@ def run(drives, current, args, channel, language=None):
             args.remove(jobs[0])
         allow_writes = host_managed or "--allow-writes" in args
         allow_tests = host_managed or "--allow-tests" in args
-        options = [x for x in args[1:] if x not in ("--allow-writes", "--allow-tests", "--host-managed")]
+        options = [x for x in args[1:] if x not in ("--allow-writes", "--allow-tests", "--host-managed", "--inline-panel")]
         if len(set(args)) != len(args) or options not in ([], ["--compact"], ["--auto"]):
             raise Fault("invalid_arguments", "Use --mcp [--auto|--compact] [--allow-writes] [--allow-tests] "
-                        "[--exec=MODE] [--background-seconds=N] [--max-jobs=N] [--aliases]")
+                        "[--exec=MODE] [--background-seconds=N] [--max-jobs=N] [--aliases] [--inline-panel]")
         mode, start, words = "mcp", translate(drives, current), []
     else:
         mode, start, words = ("status", "1/", []) if args == ["--status"] else configure(args, current, drives)
@@ -799,7 +800,7 @@ def run(drives, current, args, channel, language=None):
 
             return serve(engine, options[0][2:] if options else "brief",
                          allow_writes=allow_writes, allow_tests=allow_tests, execution=execution,
-                         host_managed=host_managed)
+                         host_managed=host_managed, inline_panel="--inline-panel" in args)
         if mode == "session":
             from .mcp import Session
 

@@ -343,6 +343,8 @@ def setup_options(parser):
                         help="leave Codex alone, install the local plugin, or use standalone Brick with or without its skill")
     parser.add_argument("--access", choices=("host", "project"),
                         help="use Codex permissions or limit the tool to project operations")
+    parser.add_argument("--inline-panel", action=argparse.BooleanOptionalAction, default=None,
+                        help="show inline Brick history (default for new plugin installations)")
     parser.add_argument("--prefer-lintel", action=argparse.BooleanOptionalAction, default=None,
                         help="add or remove the Lintel shell preference in AGENTS.md with --codex plugin or both")
     parser.add_argument("--log", type=Path, help=argparse.SUPPRESS)
@@ -369,10 +371,14 @@ def previous_choices(args):
             raw = path.read_text("utf-8-sig")
             config = tomllib.loads(raw)
             current = config.get("mcp_servers", {}).get("lintel")
-            args.plugin_installed = "lintel@the-one-os" in config.get("plugins", {})
+            plugins = config.get("plugins", {})
+            entry = next((plugins[name] for name in (
+                "lintel@The_One_OS", "lintel@the_one_os", "lintel@the-one-os"
+            ) if name in plugins), None)
+            args.plugin_installed = entry is not None
             if args.plugin_installed:
                 plugin = args.config / "lintel-marketplace/plugins/lintel/.mcp.json"
-                args.custom = current is not None or config["plugins"]["lintel@the-one-os"].get("enabled") is False
+                args.custom = current is not None or entry.get("enabled") is False
                 current = json.loads(plugin.read_bytes())["mcpServers"]["lintel"]
             else:
                 args.custom = bool(current is not None and "# BEGIN Lintel managed MCP" not in raw)
@@ -389,6 +395,8 @@ def previous_choices(args):
     if "--host-managed" not in saved:
         args.prior_access += ", tests " + ("on" if "--allow-tests" in saved else "off")
     args.tool_aliases = "--aliases" in saved if args.registered else False
+    if args.inline_panel is None:
+        args.inline_panel = "--inline-panel" in saved if args.registered else args.codex in (None, "plugin")
     args.change_aliases = args.aliases is not None
     if args.aliases is None:
         args.aliases = previous.get("aliases", False)
@@ -485,6 +493,10 @@ def questions(args, source):
         if args.registered:
             choices.insert(0, (None, "Keep current access", args.prior_access + "."))
         args.access = ask("What should Codex be able to do?", choices, args.access or (None if args.registered else "host"))
+        args.inline_panel = ask("How should Codex show Brick calls?", [
+            (True, "Inline history", "Show each directive with its own Output button in one panel per turn."),
+            (False, "Normal tool calls", "Use the standard Codex display without an extra panel."),
+        ], args.inline_panel)
 
     if args.codex in ("both", "plugin"):
         choices = [
@@ -518,6 +530,7 @@ def review(args, source):
         access = {"host": "Codex controls approval", "project": "Project access, programs and tests off"}
         line("Access", access.get(args.access, args.prior_access if args.registered else access["host"]))
         line("Codex directives", "Shortest aliases" if codex_aliases(args) else "Full directives")
+        line("Brick display", "Inline history" if args.inline_panel else "Normal tool calls")
         if args.codex in ("both", "plugin"):
             line("Codex shell", {None: "Leave AGENTS.md unchanged", True: "Prefer Lintel",
                                  False: "Remove the Lintel preference"}[args.prefer_lintel])
@@ -583,7 +596,7 @@ def codex_plan(stage, args):
     spec.loader.exec_module(api)
     config = args.config / "config.toml"
     old = api.contents(config)
-    settings = {"aliases": codex_aliases(args)}
+    settings = {"aliases": codex_aliases(args), "inline_panel": args.inline_panel}
     if args.access == "project":
         settings.update(allow_tests=False, execution="off")
     elif args.access == "host":
@@ -599,7 +612,7 @@ def codex_plan(stage, args):
         changes.extend(api.skill_changes(args.config, False, False))
         changes.extend(api.shell_changes(args.config, args.prefer_lintel))
     with contextlib.redirect_stdout(args.details):
-        api.probe(stage / "bin/lintel.exe", "--host-managed" in flags, "--aliases" in flags)
+        api.probe(stage / "bin/lintel.exe", "--host-managed" in flags, "--aliases" in flags, "--inline-panel" in flags)
 
     def apply():
         if api.contents(config) != old:

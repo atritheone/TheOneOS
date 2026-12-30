@@ -15,7 +15,7 @@ HOST_ARGS = ["--local", "--mcp", "--auto", "--host-managed"]
 SKILL = Path(__file__).resolve().parent / "skills/lintel/SKILL.md"
 
 
-def probe(exe, hosted=False, aliases=False):
+def probe(exe, hosted=False, aliases=False, inline_panel=False):
     with tempfile.TemporaryDirectory(prefix="Lintel-Codex-") as folder:
         work = Path(folder) / "project"
         work.mkdir()
@@ -24,7 +24,8 @@ def probe(exe, hosted=False, aliases=False):
         env = {k: v for k, v in os.environ.items() if not k.upper().startswith("LINTEL_")}
         env["LOCALAPPDATA"] = folder
         proc = subprocess.Popen(
-            [exe, *(HOST_ARGS if hosted else SERVER_ARGS), *(["--aliases"] if aliases else [])], cwd=work, env=env,
+            [exe, *(HOST_ARGS if hosted else SERVER_ARGS), *(["--aliases"] if aliases else []),
+             *(["--inline-panel"] if inline_panel else [])], cwd=work, env=env,
             stdin=subprocess.PIPE, stdout=subprocess.PIPE
         )
         try:
@@ -65,6 +66,19 @@ def probe(exe, hosted=False, aliases=False):
             tools = send("tools/list", {}, 2)["tools"]
             if len(tools) != 1 or tools[0]["name"] != "brick" or tools[0]["annotations"]["readOnlyHint"]:
                 raise RuntimeError("Expected one write-capable Brick tool. Update Lintel first.")
+            if tools[0].get("_meta", {}).get("ui", {}).get("resourceUri"):
+                raise RuntimeError("Expected normal tool discovery. Update Lintel first.")
+            if inline_panel:
+                result = send("tools/call", {"name": "brick", "arguments": {"directive": "tier"}}, 17)
+                meta = result.get("_meta", {})
+                uri = meta.get("ui", {}).get("resourceUri")
+                history = meta.get("lintel/history")
+                if not uri or not history:
+                    raise RuntimeError("Missing Brick history panel. Update Lintel first.")
+                send("resources/read", {"uri": uri}, 18)
+                page = send("resources/read", {"uri": history + "/0"}, 19)
+                if json.loads(page["contents"][0]["text"])["total"] != 1:
+                    raise RuntimeError("Unexpected Brick history.")
             if aliases:
                 names = json.loads(call("check directive 'open tier'", 16, reply="full"))["items"]
                 if names[0]["name"] != "ot":
@@ -134,7 +148,7 @@ def replace(path, old, new):
 
 
 def registration(exe, old, remove, allow_tests=None, execution=None, background_seconds=None, host_managed=False,
-                 max_jobs=None, aliases=None, plugin_args=None):
+                 max_jobs=None, aliases=None, plugin_args=None, inline_panel=None, *, plugin=False):
     body = (old or b"").decode("utf-8-sig")
     before = tomllib.loads(body)
     current = before.get("mcp_servers", {}).get("lintel")
@@ -163,7 +177,8 @@ def registration(exe, old, remove, allow_tests=None, execution=None, background_
         raise RuntimeError("Invalid Lintel arguments. Review config.toml manually.")
     # New connections delegate approval to the host. Preserve a previous
     # restricted registration unless the user explicitly selects host management.
-    hosted = host_managed or (((current is None and plugin_args is None) or "--host-managed" in prior)
+    fresh = current is None and plugin_args is None
+    hosted = host_managed or ((fresh or "--host-managed" in prior)
                               and execution is None and allow_tests is None)
     if allow_tests is None:
         allow_tests = "--allow-tests" in prior
@@ -190,11 +205,17 @@ def registration(exe, old, remove, allow_tests=None, execution=None, background_
         f"--max-jobs={max_jobs}" if max_jobs != (32 if hosted else 4) else "")
     prior_aliases = "--aliases" in prior
     alias_flag = "--aliases" if (prior_aliases if aliases is None else aliases) else ""
-    block = managed(args + [opt for opt in (limit, jobs, alias_flag) if opt], None if hosted else "brick")
+    prior_panel = "--inline-panel" in prior
+    if inline_panel is None:
+        inline_panel = plugin if fresh else prior_panel
+    panel_flag = "--inline-panel" if inline_panel else ""
+    block = managed(args + [opt for opt in (limit, jobs, alias_flag, panel_flag) if opt], None if hosted else "brick")
     settings = tomllib.loads(block)["mcp_servers"]["lintel"]
     legacy = [managed(["--local", "--mcp", *options], "change") for options in ([], ["--compact"], ["--auto"])]
     previous = None
     prior_limits = [opt for opt in (prior_limit, prior_jobs, "--aliases" if prior_aliases else "") if opt]
+    if prior_panel:
+        prior_limits.append("--inline-panel")
     known = [managed(options(tests, mode) + prior_limits, "brick")
              for tests in (False, True) for mode in ("off", "granted", "native")]
     known.append(managed(HOST_ARGS + prior_limits, None))
@@ -332,8 +353,9 @@ def apply_changes(changes):
         raise
 
 
-PLUGIN = "lintel@the-one-os"
-MARKET = "the-one-os"
+MARKET = "The_One_OS"
+LEGACY_MARKETS = ("the_one_os", "the-one-os")
+PLUGIN = f"lintel@{MARKET}"
 BUNDLE = Path(__file__).resolve().parent / "plugin"
 SOURCE = "plugins/lintel/"
 MARKET_FILE = ".agents/plugins/marketplace.json"
@@ -411,14 +433,26 @@ def cli_call(cli, codex, *args):
         return json.loads(result.stdout)
 
 
-def plugin_settings(data):
+def registered_market(data):
     config = tomllib.loads((data or b"").decode("utf-8-sig"))
-    return config.get("marketplaces", {}).get(MARKET), config.get("plugins", {}).get(PLUGIN)
+    plugins = config.get("plugins", {})
+    names = [name for name in (MARKET, *LEGACY_MARKETS)
+             if name in config.get("marketplaces", {}) or f"lintel@{name}" in plugins]
+    if len(names) > 1:
+        raise RuntimeError("Multiple Lintel marketplace identifiers are registered. Preserved all registrations.")
+    return names[0] if names else MARKET
+
+
+def plugin_settings(data, name=None):
+    name = name or registered_market(data)
+    config = tomllib.loads((data or b"").decode("utf-8-sig"))
+    return config.get("marketplaces", {}).get(name), config.get("plugins", {}).get(f"lintel@{name}")
 
 
 def unrelated(data):
     config = tomllib.loads((data or b"").decode("utf-8-sig"))
-    for key, name in (("plugins", PLUGIN), ("marketplaces", MARKET)):
+    market = registered_market(data)
+    for key, name in (("plugins", f"lintel@{market}"), ("marketplaces", market)):
         if key in config:
             config[key].pop(name, None)
             if not config[key]:
@@ -426,22 +460,23 @@ def unrelated(data):
     return config
 
 
-def plugin_cli(cli, codex, root, install, files):
+def plugin_cli(cli, codex, root, install, files, name=MARKET):
+    plugin_id = f"lintel@{name}"
     if install:
         cli_call(cli, codex, "plugin", "marketplace", "add", str(root))
-        result = cli_call(cli, codex, "plugin", "add", PLUGIN, "--json")
+        result = cli_call(cli, codex, "plugin", "add", plugin_id, "--json")
         cached = Path(result["installedPath"])
-        if result["pluginId"] != PLUGIN or not cached.resolve().is_relative_to((codex / "plugins").resolve()):
+        if result["pluginId"] != plugin_id or not cached.resolve().is_relative_to((codex / "plugins").resolve()):
             raise RuntimeError("Unexpected Codex plugin identity or installation path.")
         for name, data in files.items():
             if name.startswith(SOURCE) and contents(cached / name[len(SOURCE):]) != data:
                 raise RuntimeError("Codex did not refresh " + name)
     else:
-        market, entry = plugin_settings(contents(codex / "config.toml"))
+        market, entry = plugin_settings(contents(codex / "config.toml"), name)
         if entry is not None:
-            cli_call(cli, codex, "plugin", "remove", PLUGIN, "--json")
+            cli_call(cli, codex, "plugin", "remove", plugin_id, "--json")
         if market is not None:
-            cli_call(cli, codex, "plugin", "marketplace", "remove", MARKET)
+            cli_call(cli, codex, "plugin", "marketplace", "remove", name)
 
 
 def verify_plugin(cli, codex, server):
@@ -461,7 +496,9 @@ def plugin_plan(codex, exe, target, settings, prefer, *, checking=False, test_ex
     conf = codex / "config.toml"
     old = contents(conf)
     previous = plugin_snapshot(root)
-    market, entry = plugin_settings(old)
+    prior_market = registered_market(old)
+    market, entry = plugin_settings(old, prior_market)
+    migrating = prior_market in LEGACY_MARKETS and target == "plugin"
     if market is not None:
         if (not previous or market.get("source_type") != "local"
                 or Path(market.get("source", "").removeprefix("\\\\?\\")) != root.resolve()):
@@ -470,9 +507,14 @@ def plugin_plan(codex, exe, target, settings, prefer, *, checking=False, test_ex
         raise RuntimeError("Preserved a separate Lintel plugin registration.")
     if entry is not None and entry.get("enabled") is False and target == "plugin":
         raise RuntimeError("Lintel is disabled in Codex. Enable it in Plugins before updating it.")
-    if market and target != "plugin" and set(market) - {"source", "source_type"}:
+    retiring = migrating or target != "plugin"
+    if retiring and market:
+        plugins = tomllib.loads(old.decode("utf-8-sig")).get("plugins", {})
+        if any(key.endswith(f"@{prior_market}") and key != f"lintel@{prior_market}" for key in plugins):
+            raise RuntimeError("Other plugins use this marketplace. Preserved its registration.")
+    if market and retiring and set(market) - {"source", "source_type"}:
         raise RuntimeError("Custom marketplace settings preserved. Review them before removing the plugin.")
-    if previous and target != "plugin" and entry and set(entry) - {"enabled"}:
+    if previous and retiring and entry and set(entry) - {"enabled"}:
         raise RuntimeError("Custom plugin settings preserved. Review them before removing the plugin.")
     prior = json.loads(previous[MCP_FILE])["mcpServers"]["lintel"]["args"] if previous else None
     install = target == "plugin"
@@ -483,10 +525,10 @@ def plugin_plan(codex, exe, target, settings, prefer, *, checking=False, test_ex
     new = clean
     files = {}
     if not removing:
-        direct = registration(exe, old, False, plugin_args=prior, **settings)
+        direct = registration(exe, old, False, plugin_args=prior, plugin=install, **settings)
         server = tomllib.loads(direct.decode("utf-8-sig"))["mcp_servers"]["lintel"]
         active = server["args"]
-        probe(test_exe or exe, "--host-managed" in active, "--aliases" in active)
+        probe(test_exe or exe, "--host-managed" in active, "--aliases" in active, "--inline-panel" in active)
         if install:
             files = plugin_files(server)
             files[RECEIPT] = plugin_stamp(files)
@@ -506,7 +548,7 @@ def plugin_plan(codex, exe, target, settings, prefer, *, checking=False, test_ex
                    for name in sorted(previous.keys() | files.keys()) if previous.get(name) != files.get(name))
     cli = codex_cli()
     if checking:
-        if changes or not entry:
+        if migrating or changes or not entry:
             raise RuntimeError("Lintel plugin is missing or outdated. Run lintel --codex --plugin.")
         verify_plugin(cli, codex, server)
         return
@@ -524,7 +566,9 @@ def plugin_plan(codex, exe, target, settings, prefer, *, checking=False, test_ex
             raise RuntimeError("Codex settings changed during setup. Please run setup again.")
         apply_changes(changes)
         try:
-            plugin_cli(cli, codex, root, install, files)
+            if migrating:
+                plugin_cli(cli, codex, root, False, {}, prior_market)
+            plugin_cli(cli, codex, root, install, files, MARKET if install else prior_market)
             if unrelated(contents(conf)) != unrelated(new):
                 raise RuntimeError("Other Codex settings changed during registration.")
             if install:
@@ -535,7 +579,9 @@ def plugin_plan(codex, exe, target, settings, prefer, *, checking=False, test_ex
                            if path != conf and contents(path) == after])
             try:
                 if entry or not previous:
-                    plugin_cli(cli, codex, root, bool(entry), previous)
+                    if migrating:
+                        plugin_cli(cli, codex, root, False, {}, MARKET)
+                    plugin_cli(cli, codex, root, bool(entry), previous, prior_market)
             finally:
                 current = contents(conf)
                 if current != old and unrelated(current) == unrelated(new):
@@ -559,7 +605,7 @@ def configure(exe, args):
             raise ValueError("The plugin bundles its skill. Run lintel --codex --remove before a tool-only installation.")
         settings = dict(allow_tests=args.allow_tests, execution=args.execution,
                         background_seconds=args.background_seconds, host_managed=args.host_managed,
-                        max_jobs=args.max_jobs, aliases=args.aliases)
+                        max_jobs=args.max_jobs, aliases=args.aliases, inline_panel=args.inline_panel)
         action = plugin_plan(codex, exe, "remove" if args.remove else "plugin", settings,
                              args.prefer_lintel, checking=args.check)
         if args.check:
@@ -573,10 +619,11 @@ def configure(exe, args):
     if not args.remove_skill:
         old = contents(conf)
         new = registration(exe, old, args.remove, args.allow_tests, args.execution,
-                           args.background_seconds, args.host_managed, args.max_jobs, args.aliases)
+                           args.background_seconds, args.host_managed, args.max_jobs, args.aliases,
+                           inline_panel=args.inline_panel)
         if not args.remove:
             active = tomllib.loads(new.decode("utf-8-sig"))["mcp_servers"]["lintel"]["args"]
-            probe(exe, "--host-managed" in active, "--aliases" in active)
+            probe(exe, "--host-managed" in active, "--aliases" in active, "--inline-panel" in active)
             print("Codex directives -", "shortest aliases" if "--aliases" in active else "full directives")
             mode = ("native" if "--host-managed" in active else
                     next((flag.split("=")[1] for flag in active if flag.startswith("--exec=")), "off"))
@@ -627,6 +674,8 @@ def main(argv=None, default_exe=None):
                         help="install or refresh the local Codex plugin with Brick and the Lintel skill")
     parser.add_argument("--aliases", action=argparse.BooleanOptionalAction, default=None,
                         help="prefer the shortest Brick aliases in Codex, or restore full directives")
+    parser.add_argument("--inline-panel", action=argparse.BooleanOptionalAction, default=None,
+                        help="show inline Brick history (default for new plugin installations)")
     parser.add_argument("--prefer-lintel", action=argparse.BooleanOptionalAction, default=None,
                         help="add or remove the Lintel shell preference in the global AGENTS.md")
     parser.add_argument("--background-seconds", type=int, help="MCP background launch maximum (600 to 86400)")
@@ -647,8 +696,9 @@ def main(argv=None, default_exe=None):
         parser.error("Choose a background limit from 600 to 86400 seconds.")
     if args.max_jobs is not None and not 1 <= args.max_jobs <= 64:
         parser.error("Choose a job limit from 1 to 64.")
-    if (args.execution or args.background_seconds or args.max_jobs or args.aliases is not None) and (args.remove or args.remove_skill):
-        parser.error("Cannot configure execution while removing the registration or skill.")
+    if (args.remove or args.remove_skill) and (args.execution or args.background_seconds or args.max_jobs
+                                              or args.aliases is not None or args.inline_panel is not None):
+        parser.error("Cannot configure Brick while removing the registration or skill.")
     exe = args.exe.resolve()
     try:
         configure(exe, args)

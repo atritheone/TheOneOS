@@ -155,7 +155,7 @@ Import preserves history, rubbish, changes, receipts and local edits. Recheck st
 <details>
 <summary>Codex configuration and troubleshooting</summary>
 
-Run `lintel --codex --plugin` to refresh the local plugin. Setup registers a local marketplace under `CODEX_HOME/lintel-marketplace`, using the Codex CLI to install `lintel@the-one-os`. Set `LINTEL_CODEX` to the absolute path of `codex.exe` if detection fails. Migration checks the new package before retiring the managed standalone connection and skill. Custom connections and edited skills are preserved.
+Run `lintel --codex --plugin` to refresh the local plugin. Setup registers a local marketplace under `CODEX_HOME/lintel-marketplace`, using the Codex CLI to install `lintel@The_One_OS`. Updates migrate `the_one_os` and `the-one-os` automatically. Set `LINTEL_CODEX` to the absolute path of `codex.exe` if detection fails. Migration checks the new package before retiring the managed standalone connection and skill. Custom connections and edited skills are preserved.
 
 - `lintel --codex --check` checks the server, registration and installed skill without changing settings.
 - `lintel --codex --aliases` prefers the shortest Brick alias in Codex. Use `--no-aliases` to restore full directives. For one terminal session, use `lintel --aliases` or `lintel --no-aliases`. Both spellings still work.
@@ -216,6 +216,10 @@ Run `if changed`, `giving updates` and difference queries separately. Explicit d
 
 <details>
 <summary>MCP replies, pagination and recovery</summary>
+
+New Lintel plugin installations show one inline panel per Codex turn. Each directive has its own **Output** button, and you can keep several results open together. Updates preserve your choice. Use `lintel --codex --no-inline-panel` for normal tool calls or `lintel --codex --inline-panel` to restore the panel. Reconnect after changing the setting.
+
+In Codex, select **Output** to see each Brick directive and its returned output in order. The panel appears on the first successful call and includes earlier failures. It omits the separate `input` argument. History is read locally without adding it to model replies. Lintel keeps the current turn in memory and evicts older turns above 32 turns or 32 MiB compressed. Reconnecting clears history.
 
 Codex defaults to `auto`. Short answers stand alone. Longer replies use labels such as `Undo - ID`, tab-separated columns or grouped lines. Quoted cells such as `'001'` and `(text)` column headings preserve string values. Ambiguous data and unfamiliar receipts stay in JSON.
 
