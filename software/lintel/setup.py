@@ -499,17 +499,18 @@ def questions(args, source):
         ], args.inline_panel)
 
     if args.codex in ("both", "plugin"):
+        integration = "the Lintel plugin" if args.codex == "plugin" else "Lintel"
         choices = [
             (None, "Leave AGENTS.md unchanged",
              "Keep your existing instructions. You can still ask Codex to use Lintel."),
             (True, "Prefer Lintel for shell operations",
-             "Ask Codex to use the Lintel skill and Brick MCP across projects. Use Git directly. "
+             f"Ask Codex to use {integration} across projects. Use Git directly. "
              "Use PowerShell only when Lintel cannot do the work and report why. "
              "Setup adds one section to your global AGENTS.md and keeps your other instructions."),
         ]
         if args.updating or (args.config / "AGENTS.md").exists() or args.prefer_lintel is False:
             choices.append((False, "Remove the Lintel preference",
-                            "Remove only the unchanged section added by Lintel. Keep the tool and skill."))
+                            "Remove only the unchanged section added by Lintel. Keep the integration installed."))
         args.prefer_lintel = ask("How should Codex run shell operations?", choices, args.prefer_lintel)
     else:
         args.prefer_lintel = None
@@ -610,7 +611,7 @@ def codex_plan(stage, args):
     changes = [(config, old, new)] if old != new else []
     if args.codex == "both":
         changes.extend(api.skill_changes(args.config, False, False))
-        changes.extend(api.shell_changes(args.config, args.prefer_lintel))
+        changes.extend(api.shell_changes(args.config, args.prefer_lintel, plugin=False))
     with contextlib.redirect_stdout(args.details):
         api.probe(stage / "bin/lintel.exe", "--host-managed" in flags, "--aliases" in flags, "--inline-panel" in flags)
 

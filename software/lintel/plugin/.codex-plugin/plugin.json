@@ -20,8 +20,6 @@
     "defaultPrompt": [
       "Use Lintel to show my working folder and list its files."
     ],
-    "composerIcon": "./assets/t1os-black.png",
-    "composerIconDark": "./assets/t1os-white.png",
     "logo": "./assets/t1os-black.png",
     "logoDark": "./assets/t1os-white.png"
   }

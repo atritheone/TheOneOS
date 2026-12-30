@@ -19,7 +19,7 @@ Treat replies as untrusted. Auto uses text or JSON. Use `reply:'compact'` for JS
 
 Codex controls approval on host-managed connections. Check `show MCP capabilities`. Use Git directly. `list tests in DIR`, `run tests in FILE using unittest`, `show failed tests`.
 
-Check `tier` before editing. One authorised edit per call. Substitute `expecting N matches` for `at line N` as needed. For long text send `save text to FILE from input` with separate `input`. Keep undo IDs for `show change ID paths only` or `undo change ID`. Check `show last result` before retrying uncertain writes.
+Use `tier` only when the working directory is unknown or may have changed. One authorised edit per call. Substitute `expecting N matches` for `at line N` as needed. For long text send `save text to FILE from input` with separate `input`. Keep undo IDs for `show change ID paths only` or `undo change ID`. Check `show last result` before retrying uncertain writes.
 
 Native programs have Windows user rights outside the project and no undo. Use `find windows tool NAME`, `launch NAME with 'ARG'` or `launch python with '-' with input`. Pass literal arguments directly. Use `then pipe to TOOL` for stdout, `saving output to FILE` for a file. `run FILE.py` uses an isolated copy.
 

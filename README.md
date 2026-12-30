@@ -121,7 +121,7 @@ lintel --codex --plugin
 
 **Codex-controlled access** lets Brick launch programs, run tests and use files outside the project with your Windows rights. The shell sandbox does not automatically constrain MCP. Choose **Project access** during setup for project queries and edits with program and test launches disabled. Reconnect after changes.
 
-Check `tier` before editing. `brick` handles project queries, selected Windows inventory and reversible edits, including `convert FILE to utf8 with windows line endings`. Use `at line N` to require one match on that line. See `help edit`. Codex may prompt for reads because the tool can write.
+Use `tier` only when the working directory is unknown or may have changed. `brick` handles project queries, selected Windows inventory and reversible edits, including `convert FILE to utf8 with windows line endings`. Use `at line N` to require one match on that line. See `help edit`. Codex may prompt for reads because the tool can write.
 
 Use `show change ID paths only` to page through a change or `undo change ID` on the same connection. MCP accepts 131,072 directive characters. For edits, send `save text to FILE from input` or `replace lines 2 to 4 in FILE from input checking syntax` with a separate `input` string of up to 128 KiB in UTF-8.
 

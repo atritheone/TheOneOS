@@ -7,6 +7,7 @@
 <title>Brick history</title>
 <style>
   :root { color-scheme: light dark; font: 10px/15px system-ui, sans-serif; color: CanvasText;
+    --error-red: light-dark(#dc0000, #ff2020);
     --line: color-mix(in srgb, currentColor 16%, transparent);
     --wash: color-mix(in srgb, currentColor 5%, transparent) }
   * { box-sizing: border-box }
@@ -19,7 +20,9 @@
   article + article { border-top: 1px solid var(--line) }
   header { display: flex; align-items: flex-start; gap: 5px; padding: 3px 7px;
     background: transparent; min-height: 27px }
-  header[data-state="failed"] { background: light-dark(rgb(220 0 0 / 18%), rgb(255 32 32 / 24%)) }
+  header[data-state="failed"] { background: light-dark(
+    color-mix(in srgb, var(--error-red) 18%, transparent),
+    color-mix(in srgb, var(--error-red) 24%, transparent)) }
   header[data-state="cancelled"] { background: light-dark(rgb(224 144 0 / 11%), rgb(255 181 39 / 11%)) }
   header::before { content: '›'; font: bold 17px/21px monospace; color: color-mix(in srgb, CanvasText 65%, Canvas) }
   code { font: 10px/15px 'Cascadia Mono', 'Cascadia Code', 'Fira Code', ui-monospace, Consolas, monospace;
@@ -44,7 +47,7 @@
     --num: light-dark(#9d4110, #ffaf79);
     --fn: light-dark(#075f7b, #6fd4e4);
     --good: light-dark(#146b41, #77d7a1);
-    --bad: light-dark(#b02a34, #ff9299);
+    --removed: light-dark(#b02a34, #ff9299);
     --warn: light-dark(#8a5200, #f6c46c);
     --hit: light-dark(#ffe49a, #695018);
     padding: 5px 9px 7px 20px; font: 10px/15px 'Cascadia Mono', 'Cascadia Code', ui-monospace, Consolas, monospace;
@@ -56,7 +59,7 @@
   .result .meta, .comment, .pos { color: var(--muted) }
   .file { color: var(--path) }
   .result .error, .result .success, .result .warning { font-weight: 600 }
-  .result .error { color: var(--bad) }
+  .result .error { color: var(--error-red) }
   .result .warning { color: var(--warn) }
   .result .success { color: var(--good) }
   .source { display: grid; grid-template-columns: var(--gutter, 4ch) minmax(0, 1fr); align-items: baseline }
@@ -71,7 +74,7 @@
   .result mark { color: CanvasText; background: var(--hit); border-radius: 2px }
   .result .add, .result .remove { padding-left: 5px; border-left: 2px solid currentColor }
   .add { color: var(--good); background: color-mix(in srgb, var(--good) 9%, transparent) }
-  .remove { color: var(--bad); background: color-mix(in srgb, var(--bad) 9%, transparent) }
+  .remove { color: var(--removed); background: color-mix(in srgb, var(--removed) 9%, transparent) }
   .result .scroll { overflow-x: auto; scrollbar-width: thin }
   table { border-collapse: collapse; text-align: left; white-space: pre; font: inherit; min-width: 100% }
   td, th { padding: 1px 10px 1px 5px; vertical-align: top; border-bottom: 1px solid var(--line) }

@@ -1,6 +1,7 @@
 """Register Brick, its optional skill and the shell preference for Codex."""
 
 import argparse
+import base64
 import ctypes
 import hashlib
 import json
@@ -289,16 +290,18 @@ def skill_changes(codex, removing, check):
 
 
 SHELL_RULE = (
-    "Always use the Lintel skill and Brick MCP tool for shell operations. "
+    "Always use the Lintel plugin for shell operations. "
     "Use Git directly for version control. Only fall back to PowerShell when Lintel cannot "
     "perform the requested operation, and report the limitation."
 )
+# Older plugin installs used the standalone wording.
+STANDALONE_SHELL_RULE = SHELL_RULE.replace("Lintel plugin", "Lintel skill and Brick MCP tool")
 SHELL_BEGIN = "<!-- BEGIN Lintel shell preference -->"
 SHELL_END = "<!-- END Lintel shell preference -->"
 
 
-def shell_changes(codex, prefer):
-    """Append one owned section. Never rewrite or adopt user instructions."""
+def shell_changes(codex, prefer, *, plugin=True):
+    """Manage only an intact installer section, preserving surrounding user instructions."""
     if prefer is None:
         return []
     path = codex / "AGENTS.md"
@@ -315,25 +318,32 @@ def shell_changes(codex, prefer):
             raise RuntimeError(f"Unexpected encoding in {path}. Existing instructions preserved.")
         return []
     newline = "\r\n" if "\r\n" in text else "\n"
-    section = newline.join((SHELL_BEGIN, "# Shell operations", "", SHELL_RULE, SHELL_END, "")).encode()
+    def block(rule):
+        return newline.join((SHELL_BEGIN, "# Shell operations", "", rule, SHELL_END, "")).encode()
+
+    rule = SHELL_RULE if plugin else STANDALONE_SHELL_RULE
+    section = block(rule)
     if SHELL_BEGIN in text or SHELL_END in text:
         # A leading line break belongs to us only when we appended to an existing file.
-        offset = data.find(section)
+        current = section if section in data else block(STANDALONE_SHELL_RULE if plugin else SHELL_RULE)
+        offset = data.find(current)
         if (text.count(SHELL_BEGIN) != 1 or text.count(SHELL_END) != 1 or offset < 0
                 or (offset and not data[:offset].endswith(newline.encode()))):
             if prefer:
                 raise RuntimeError(f"Edited or incomplete Lintel section preserved. Review {path}.")
             print(f"Preserved an edited Lintel section in {path}.")
             return []
+        suffix = data[offset + len(current):]
         if prefer:
-            return []
+            if current == section:
+                return []
+            return [(path, old, data[:offset] + section + suffix)]
         start = offset - len(newline) if offset else 0
-        suffix = data[offset + len(section):]
         if suffix and start and not data[:start].endswith(b"\n"):
             start = offset  # Keep later instructions on a separate line.
         remaining = data[:start] + suffix
         return [(path, old, remaining if remaining or offset else None)]
-    if not prefer or SHELL_RULE in text:
+    if not prefer or rule in text:
         return []
     return [(path, old, data + (newline.encode() if old is not None else b"") + section)]
 
@@ -385,13 +395,33 @@ def panel_hook():
     return (json.dumps(config, indent=2) + "\n").encode()
 
 
+def themed_logo(light, dark):
+    """Some Codex chat rows only load the primary icon. Let the image follow its host."""
+    # SVG images cannot load sibling files. Embed the original PNGs unchanged.
+    return (
+        b'<svg xmlns="http://www.w3.org/2000/svg" width="256" height="256" viewBox="0 0 256 256">'
+        b'<style>.dark{display:none}@media (prefers-color-scheme:dark){'
+        b'.light{display:none}.dark{display:inline}}</style>'
+        b'<image class="light" width="256" height="256" href="data:image/png;base64,'
+        + base64.b64encode(light) + b'"/>'
+        b'<image class="dark" width="256" height="256" href="data:image/png;base64,'
+        + base64.b64encode(dark) + b'"/></svg>'
+    )
+
+
 def plugin_files(server):
     """Build the local package from the same skill and settings as standalone mode."""
     files = {MARKET_FILE: (BUNDLE / "marketplace.json").read_bytes(),
              MCP_FILE: (json.dumps({"mcpServers": {"lintel": server}}, indent=2) + "\n").encode(),
              SOURCE + "skills/lintel/SKILL.md": SKILL.read_bytes().replace(b"\r\n", b"\n")}
-    for name in (".codex-plugin/plugin.json", "assets/t1os-black.png", "assets/t1os-white.png"):
-        files[SOURCE + name] = (BUNDLE / name).read_bytes()
+    manifest = json.loads((BUNDLE / ".codex-plugin/plugin.json").read_bytes())
+    icons = manifest["interface"]
+    light = (BUNDLE / icons["logo"]).read_bytes()
+    dark = (BUNDLE / icons["logoDark"]).read_bytes()
+    icons["logo"] = "./assets/t1os.svg"
+    files[SOURCE + ".codex-plugin/plugin.json"] = (json.dumps(manifest, indent=2) + "\n").encode()
+    files[SOURCE + "assets/t1os.svg"] = themed_logo(light, dark)
+    files[SOURCE + icons["logoDark"].removeprefix("./")] = dark
     if "--inline-panel" in server["args"]:
         script = BUNDLE.parent / "panels.py"
         if not script.is_file():  # Registration directly from the source checkout.
@@ -571,7 +601,7 @@ def plugin_plan(codex, exe, target, settings, prefer, *, checking=False, test_ex
         changes.extend(skill_changes(codex, True, False))
     elif target == "both":
         changes.extend(skill_changes(codex, False, False))
-    changes.extend(shell_changes(codex, False if removing else prefer))
+    changes.extend(shell_changes(codex, False if removing else prefer, plugin=install))
     changes.extend((root / name, previous.get(name), files.get(name))
                    for name in sorted(previous.keys() | files.keys()) if previous.get(name) != files.get(name))
     cli = codex_cli()
@@ -665,7 +695,7 @@ def configure(exe, args):
     removing = args.remove or args.remove_skill
     skills = [] if args.mcp_only else skill_changes(codex, removing, args.check)
     changes.extend(skills)
-    changes.extend(shell_changes(codex, False if removing else args.prefer_lintel))
+    changes.extend(shell_changes(codex, False if removing else args.prefer_lintel, plugin=False))
     if args.check:
         if changes:
             raise RuntimeError("Codex integration missing or outdated. Run lintel --codex.")
