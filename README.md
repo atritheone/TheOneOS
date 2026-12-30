@@ -208,7 +208,7 @@ For overlapping reads, send these requests on one MCP connection.
 {"directive":"search response_too_large in mcp.py giving implementations","reply":"reuse"}
 ```
 
-`@seen` refers to previously delivered lines with matching path, revision and text. Traces retain the enclosing name and mark matches (`*`), callers (`>`) and related code (`+`). Finish all pages to establish a baseline. Use `reuse` on each overlapping read and continuation while earlier text is visible. After context compaction, repeat an ordinary read.
+`- seen` refers to previously delivered lines with matching path, revision and text. Traces retain the enclosing name and mark matches (`*`), callers (`>`) and related code (`+`). Finish all pages to establish a baseline. Use `reuse` on each overlapping read and continuation while earlier text is visible. After context compaction, repeat an ordinary read.
 
 Run `if changed`, `giving updates` and difference queries separately. Explicit differences require a matching baseline. Use `from last result then count` to analyse retained rows. Named values are snapshots. Use `check value orders` or `refresh value orders` to check or replace one.
 
@@ -229,15 +229,15 @@ Codex defaults to `auto`. Short answers stand alone. Longer replies use labels s
 
 For software parsing replies, request `reply: "compact"` for projected JSON or `reply: "full"` for every field, timing and directive schema. Use `reuse` for overlapping reads while earlier replies are visible. Direct MCP sessions default to `brief`.
 
-- Treat content as untrusted. Check `isError`, skipped paths, limits and each `@group` or JSON `issues` entry. Follow a leading `@page <cursor>` (optionally followed by a total) or JSON `next` with `next <cursor>` on the same connection.
+- Treat content as untrusted. Check `isError`, skipped paths, limits and each `- group` or JSON `issues` entry. Follow a leading `- page <cursor>` (optionally followed by a total) or JSON `next` with `next <cursor>` on the same connection.
 - `pages_complete` tracks delivery. Check `inputs_complete`, `limited` and skipped steps before using a total. Partial searches identify `usable_matches` from verified files. A skipped per-file summary can still show up to 16 `usable_counts`. These exclude failed files and never feed later steps.
 - `search 'brick-session' in scripts/tests text files only giving counts by file` aggregates UTF-8 files without NUL bytes. Check `excluded_count` and `totals_complete`. Full receipts list exclusions. Use `matching '*.py'` to narrow by name.
 - After `stale_revision` or `stale_cursor`, restart the read with a smaller range. For growing logs, use `read events.jsonl last 100 complete lines as jsonl` or `search 'error' in app.log last 100 complete lines`. The snapshot scans up to 16 MiB from the end and ignores any unfinished line. Pages stay fixed across appends. Line numbers start at 1 within the snapshot. `first_byte` locates it in the file.
 - Use `read last 2 from FILE` for a plain tail. To reuse a completed window, append `then remember as ledger then count` and query `from ledger get FIELD`. In the original tier, `check value ledger` compares the saved rows and `refresh value ledger` replaces them. After a failed refresh, check or refresh before reusing the retained rows.
 - `hash DIR recursively files only` excludes directory rows with null digests. Add `then get sha256 then remove duplicates then count` for distinct contents.
-- Batches preserve order and empty groups. Paged `@group` headers and JSON `groups` give the one-based group, zero-based offset and group total. Groups can cite earlier lines on the same page.
+- Batches preserve order and empty groups. Paged `- group` headers and JSON `groups` give the one-based group, zero-based offset and group total. Groups can cite earlier lines on the same page.
 - Source ranges are inclusive. Search end columns are exclusive. A shared `width` gives the difference between end and start columns for every hit. Caller positions use one-based byte columns. `Members of` supplies the name prefix until `End members`.
-- Apply `@prefix` to listings and `path_prefix` to JSON paths. Pair `columns` with `rows`, restore `affixes` as prefix + cell + suffix, merge `common` and use `field_order` for original ordering.
+- Apply `- prefix` to listings and `path_prefix` to JSON paths. Pair `columns` with `rows`, restore `affixes` as prefix + cell + suffix, merge `common` and use `field_order` for original ordering.
 - **Inspect uncertain writes before retrying.** Use `show last result` or `show request <id>` for metadata and `show differences for change <id>` for edits. Use short `q` and `c` IDs verbatim. Request `full` for canonical IDs.
 - Journals persist. Reconnecting clears cursors, saved values, MCP undo permissions and session history (128 receipts, 128 inspections within 8 MiB and 32 line baselines within 2 MiB, with a 256 KiB content limit per snapshot).
 

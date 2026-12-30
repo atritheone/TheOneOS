@@ -279,8 +279,8 @@ def native_output(result, auto):
             if key + "_encoding" in row:
                 view[key + "_encoding"] = row[key + "_encoding"]
     if (auto and row["state"] == "exited" and not view.keys() - {"id", "state", "exit", "stdout", "next"}
-            and not view.get("stdout", "").startswith(("@page ", "@group ", "@prefix "))):
-        prefix = "@page " + view["next"] + "\n" if result["next"] else ""
+            and not CONTROL.match(view.get("stdout", ""))):
+        prefix = "- page " + view["next"] + "\n" if result["next"] else ""
         return prefix + (view.get("stdout") or "OK")
     return view
 
@@ -595,12 +595,12 @@ def collection(result, parts=None):
 
 
 UNSAFE = re.compile(r"[\x00-\x1f\x7f-\x9f\u2028\u2029\u202a-\u202e\u2066-\u2069]")
-CONTROL = re.compile(r"(?m)^\s*@(?:group|page|prefix|details|change|reuse|seen)\b")
+CONTROL = re.compile(r"(?m)^[ \t]*- (?:group|page|prefix|details|change|reuse|seen)(?=[ \t\r\n]|$)")
 NUMBER = re.compile(r"[+-]?(?:\d+\.?\d*|\.\d+)(?:[eE][+-]?\d+)?")
 
 
 def safe(s):
-    return isinstance(s, str) and s and s == s.strip() and not UNSAFE.search(s) and not s.startswith("@")
+    return isinstance(s, str) and s and s == s.strip() and not UNSAFE.search(s) and not CONTROL.match(s)
 
 
 def cell(value):
@@ -850,12 +850,12 @@ def terminal_text(raw):
 
 def execution(view, result):
     if isinstance(view, str):
-        # Check only the original stdout. The adapter may have added a real @page header.
+        # Check only the original stdout. The adapter may have added a real - page header.
         raw = result["items"][0].get("stdout", "")
         if UNSAFE.search(raw.translate({9: None, 10: None, 13: None})):
             return brick.encode(result["items"][0] | {"next": result.get("next")})
         if CONTROL.search(raw):
-            page = "@page " + result["next"] + "\n" if result.get("next") else ""
+            page = "- page " + result["next"] + "\n" if result.get("next") else ""
             return (page + "stdout\n" + literal_lines(raw)).encode()
         return view.encode()
     if view.keys() - {"id", "state", "exit", "next", "error", "elapsed_ms", "sizes", "stdout", "stderr",
@@ -910,7 +910,7 @@ def execution(view, result):
     if view.get("hint"):
         lines.append(view["hint"])
     if view.get("next"):
-        lines.insert(0, "@page " + view["next"])
+        lines.insert(0, "- page " + view["next"])
     return "\n".join(lines).encode()
 
 
@@ -1064,7 +1064,7 @@ def format_syntax(result):
             return None
         lines.append(f"{relative(row['path'], result['cwd'])} {row['line']}:{row['column']} - {row['message']}")
     if result.get("next"):
-        lines.insert(0, f"@page {result['next']} {result['total_rows']}")
+        lines.insert(0, f"- page {result['next']} {result['total_rows']}")
     return "\n".join(lines).encode()
 
 
@@ -1198,10 +1198,10 @@ def listing(paths):
     if prefix:
         names = [p[len(prefix):] for p in paths]
         if all(map(safe, names)):
-            short = f"@prefix {prefix}\n" + "\n".join(names)
+            short = f"- prefix {prefix}\n" + "\n".join(names)
             if cost(short) < cost(plain):
                 return short
-    return plain if not plain.startswith(("@", "{", "[")) else None
+    return plain if not plain.startswith(("{", "[")) else None
 
 
 def shared_span(rows, title, minimum):
@@ -1291,7 +1291,7 @@ def matches(rows, cwd, seen=None):
     output = [header] if header else []
     for path, group in groupby(rows, key=lambda r: r["path"]):
         label = relative(path, cwd)
-        if not safe(label) or label.startswith("@"):
+        if not safe(label):
             return None
         output.append(label)
         window, hits = {}, {}
@@ -1309,7 +1309,7 @@ def matches(rows, cwd, seen=None):
                     return None
         for n, text in sorted(window.items()):
             if seen and (path, n) in seen:
-                text = "@seen"
+                text = "- seen"
             output.append(f"{n}{hits[n]} - {text}" if n in hits else f"{n} {text}")
     return "\n".join(output)
 
@@ -1411,7 +1411,7 @@ def sites(rows, cwd, trace, step=None, sources=None, seen=None):
         role = r["role"] if trace else "match"
         if not r.get("continuation"):
             if seen and (r["path"], r["line"]) in seen:
-                return role, "@seen"
+                return role, "- seen"
             if sources and (not trace or role in ("context", "related")):
                 source = sources.get((r["path"], r["line"], r["text"]))
                 if source:
@@ -1427,7 +1427,7 @@ def sites(rows, cwd, trace, step=None, sources=None, seen=None):
         out[0] += " (+ continuation)"
     for path, file in groupby(rows, key=lambda r: r["path"]):
         label = relative(path, cwd)
-        if not safe(label) or label.startswith("@"):
+        if not safe(label):
             return None
         out.append(label)
         for owner, block in groupby(file, key=lambda r: r["owner"]):
@@ -1529,7 +1529,7 @@ def partial_text(result, warning):
         return None
     lines = [header]
     if warning.get("next"):
-        lines.insert(0, f"@page {warning['next']} {warning['total']}")
+        lines.insert(0, f"- page {warning['next']} {warning['total']}")
     if "offset" in warning:
         lines.append(f"Rows - offset {warning['offset']} of {warning['total']}")
     if result["items"]:
@@ -1549,11 +1549,11 @@ def problem_batch(result, answers, parts):
               for group, (branch, view) in zip(answers["groups"], parts, strict=True)}
     blocks = [f"{answers['status'].capitalize()} - {answers['code']} - {answers['id']}"]
     if answers.get("next"):
-        blocks.insert(0, f"@page {answers['next']} {answers['total']}")
+        blocks.insert(0, f"- page {answers['next']} {answers['total']}")
     elif answers["pages_complete"]:
         blocks.append(f"Rows returned - {answers['total']} (all pages)")
     for number in sorted(groups.keys() | issues.keys()):
-        label = f"@group {number}"
+        label = f"- group {number}"
         if number in groups:
             group, branch, view = groups[number]
             if result.get("offset") or answers.get("next"):
@@ -1567,7 +1567,7 @@ def problem_batch(result, answers, parts):
             if number not in groups or not branch["items"]:
                 continue
         data = render(branch, view) or brick.encode(view)
-        if any(line.startswith((b"@group", b"@page")) for line in data.splitlines()):
+        if any(line.startswith((b"- group", b"- page")) for line in data.splitlines()):
             data = brick.encode(view)
         blocks.append(data.decode())
     return "\n".join(blocks).encode()
@@ -1611,7 +1611,7 @@ def detail_text(details):
                                       "demand", "deferred", "bare_calls", "digest", "top"}:
             return brick.encode(details).decode()
         lines.append(f"Step {info['step']} - " + ", ".join(words))
-    return "\n@details ".join(lines)
+    return "\n- details ".join(lines)
 
 
 def listing_metadata(rows, cwd):
@@ -1656,6 +1656,8 @@ def body(result, view):
     if last["code"] == "differences":
         if len(rows) == 1 and rows[0].get("diff") and safe(rows[0]["path"]):
             row = rows[0]
+            if CONTROL.search(row["diff"]):
+                return None
             return (f'{row["path"]} starts {row["previous_line"]} -> {row["line"]}\n'
                     + row["diff"].split("\n", 2)[2])
         if all(set(r) == {"state", "row"} and "path" in r["row"] for r in rows):
@@ -1670,9 +1672,9 @@ def body(result, view):
                     data = listing([relative(r["path"], cwd) for r in items])
                 else:
                     return None
-                if not data or any(line.startswith("@change") for line in data.splitlines()):
+                if not data or any(line.startswith("- change") for line in data.splitlines()):
                     return None
-                changes.append(f"@change {state}\n" + data)
+                changes.append(f"- change {state}\n" + data)
             return "\n".join(changes)
         return None
     if last["code"] == "relocated":
@@ -1781,7 +1783,7 @@ def body(result, view):
     if last["code"] == "compared" and all(set(r) - {"revision"} == {"path", "state", "diff"} for r in rows):
         if len(rows) == 1 and rows[0]["state"] == "unchanged":
             return "Unchanged"
-        if all(r["diff"] and safe(r["path"]) for r in rows):
+        if all(r["diff"] and safe(r["path"]) and not CONTROL.search(r["diff"]) for r in rows):
             return "".join(r["state"] + " " + relative(r["path"], cwd) + "\n" +
                            r["diff"].split("\n", 2)[2] for r in rows)
     if result["schema"] == "bytes.v1" and all(set(r) == {"base64", "byte", "length"} for r in rows):
@@ -1862,7 +1864,7 @@ def batch(result, reuse, aliases=None):
     choices = [plain, text]
     # Replacing a few lines in one group can force a later search to
     # repeat them. Compare whole replies using the same evaluated rows.
-    if (reuse and not isinstance(answers, dict) and b"\n@reuse\n" in text
+    if (reuse and not isinstance(answers, dict) and b"\n- reuse\n" in text
             and any(r["code"] in ("sites", "trace", "behavior") for r, _ in parts[1:])):
         standalone = group_text(result, parts, answers, None)
         if standalone:
@@ -1878,7 +1880,7 @@ def group_text(result, parts, answers, reuse):
     sources = {}
     matches = {}
     if result["next"]:
-        blocks.append(f'@page {result["next"]} {result["total_rows"]}'.encode())
+        blocks.append(f'- page {result["next"]} {result["total_rows"]}'.encode())
     for number, (branch, answer) in enumerate(parts, 1):
         saved = history.get(branch["steps"][0]["step"])
         previous = reuse[2] if saved and number == 1 and isinstance(answers, dict) and answers["groups"][0]["offset"] else None
@@ -1886,7 +1888,7 @@ def group_text(result, parts, answers, reuse):
         data = render(branch, answer, local) or brick.encode(answer)
         group_number = answers["groups"][number-1]["group"] if isinstance(answers, dict) else number
         if (branch["schema"] == "line.v1" and branch["code"] == "read" and len(branch["steps"]) == 1
-                and not isinstance(answers, dict) and not data.startswith(b"@reuse")):
+                and not isinstance(answers, dict) and not data.startswith(b"- reuse")):
             path = branch["steps"][0]["path"]
             for row in branch["items"]:
                 sources[path, row["line"], row["text"]] = group_number
@@ -1894,7 +1896,7 @@ def group_text(result, parts, answers, reuse):
                 and not isinstance(answers, dict) and branch["schema"] == "context.v1"):
             # Only refer to labelled matches visible in this very reply.
             # Preserve the new search's file count even when its hits coincide.
-            body = data.partition(b"\n")[2] if data.startswith(b"@details ") else data
+            body = data.partition(b"\n")[2] if data.startswith(b"- details ") else data
             if body.startswith((b"Lexical excerpts (", b"Lexical matches")):
                 hits = tuple((r["path"], r["line"], r["owner"], r["text"], tuple(r.get("continuation", ())))
                              for r in branch["items"] if r["role"] == "match")
@@ -1930,13 +1932,13 @@ def group_text(result, parts, answers, reuse):
                 for row in lines:
                     sources[(row["path"], row["line"], row["text"])] = group_number
         # User content must never forge a group boundary.
-        if any(line.startswith((b"@group", b"@page")) for line in data.splitlines()):
+        if any(line.startswith((b"- group", b"- page")) for line in data.splitlines()):
             return None
         if isinstance(answers, dict):
             group = answers["groups"][number - 1]
-            header = f'@group {group["group"]} {group["offset"]} {group["total"]}'
+            header = f'- group {group["group"]} {group["offset"]} {group["total"]}'
         else:
-            header = f"@group {number}"
+            header = f"- group {number}"
         blocks.append(header.encode() + b"\n" + data)
     return b"\n".join(blocks)
 
@@ -1959,8 +1961,7 @@ def reused(result, inspections, current, previous, cache):
         hits = [h for h in current["hits"] if (h["path"], h["line"]) in here]
     elif result["schema"] == "match.v1":
         hits = result["items"]
-    if any(not safe(relative(r["path"], cwd)) or relative(r["path"], cwd).startswith("@")
-           or r.get("text", "").startswith(("@seen", "@page", "@reuse", "@group"))
+    if any(not safe(relative(r["path"], cwd))
            or UNSAFE.search(r.get("text", "").replace("\t", "")) for r in rows):
         return None
     key = id(current)
@@ -1977,7 +1978,7 @@ def reused(result, inspections, current, previous, cache):
         return None
     if result["code"] in ("trace", "sites"):
         text = sites(result["items"], cwd, result["code"] == "trace", result["steps"][-1], seen=seen)
-        return "@reuse\n" + text if text else None
+        return "- reuse\n" + text if text else None
     alternative = None
     if result["schema"] == "match.v1" and hits and all("before" in r and "after" in r for r in hits):
         # The positions belong to the new query. Only the source text can
@@ -1985,24 +1986,24 @@ def reused(result, inspections, current, previous, cache):
         if len(seen) == len(rows) and all(not r["before"] and not r["after"] for r in hits):
             positions = locations(hits, cwd)
             if positions:
-                alternative = "@reuse\n@seen text for listed matches\n" + positions
+                alternative = "- reuse\n- seen text for listed matches\n" + positions
         elif len(seen) < len(rows):
             window = matches(hits, cwd, seen)
             if window:
-                alternative = "@reuse\n" + window
+                alternative = "- reuse\n" + window
     if result["schema"] == "line.v1" and len(seen) < len(rows):
         # A range read after a search often alternates fresh and known
         # lines. Name the file once and mark each gap in its original place.
         path, start = rows[0]["path"], rows[0]["line"]
         if all(r["path"] == path and r["line"] == start + i for i, r in enumerate(rows)):
-            block = ["@reuse", f'{relative(path, cwd)} {start}-{rows[-1]["line"]}']
+            block = ["- reuse", f'{relative(path, cwd)} {start}-{rows[-1]["line"]}']
             for known, group in groupby(rows, key=lambda r: (path, r["line"]) in seen):
                 if known:
-                    block.append("@seen " + ranges(r["line"] for r in group))
+                    block.append("- seen " + ranges(r["line"] for r in group))
                 else:
                     block.extend(r["text"] for r in group)
             return "\n".join(block)
-    out = ["@reuse"]
+    out = ["- reuse"]
     if result["schema"] == "context.v1":
         out.append("Lexical")
     if hits:
@@ -2025,10 +2026,10 @@ def reused(result, inspections, current, previous, cache):
             label = relative(path, cwd)
             numbers = (row["line"] for row in group)
             if result["schema"] == "match.v1":
-                out.append(f"@seen {label} " + ranges(numbers))
+                out.append(f"- seen {label} " + ranges(numbers))
             else:
                 # Source and definition blocks retain one header per excerpt.
-                out.extend(f"@seen {label} {a}-{b}" for a, b in line_runs(numbers))
+                out.extend(f"- seen {label} {a}-{b}" for a, b in line_runs(numbers))
         else:
             block = context_rows(group, cwd, "signatures")
             if not block:
@@ -2127,9 +2128,9 @@ def render(result, view, reuse=None, aliases=None):
         # interpret page/control markers supplied by the data itself.
         text = "".join(r["text"] for r in result["items"])
         if text and not CONTROL.search(text) and not UNSAFE.search(text.translate({9: None, 10: None, 13: None})):
-            prefix = f'@page {result["next"]} {result["total_rows"]}\n' if result["next"] else ""
+            prefix = f'- page {result["next"]} {result["total_rows"]}\n' if result["next"] else ""
             if extra:
-                prefix += "@details " + detail_text(extra) + "\n"
+                prefix += "- details " + detail_text(extra) + "\n"
             return (prefix + text).encode("utf8")
     if (result["code"] in ("trace", "sites") and not result["items"] and len(extra) == 1
             and extra[0].keys() == {"step", "suggestions"}):
@@ -2162,7 +2163,7 @@ def render(result, view, reuse=None, aliases=None):
             continue
         if (result["steps"] and result["steps"][0]["code"] == "catalogue" and "digest" in detail
                 and not detail.keys() - {"step", "digest", "demand", "deferred", "exhausted"}):
-            continue  # Retain the catalogue digest in the @details header.
+            continue  # Retain the catalogue digest in the - details header.
         if (detail.keys() - {"step", "exhausted", "demand", "deferred", "top"} or detail.get("exhausted", False) is not False
                 or type(detail.get("demand", 0)) is not int or type(detail.get("deferred", 0)) is not int):
             return None
@@ -2171,8 +2172,8 @@ def render(result, view, reuse=None, aliases=None):
         text = listing(names)
     else:
         text = body(result, view)
-        change_header = text and result["code"] == "differences" and text.startswith("@change ")
-        if not text or (not change_header and text.startswith(("@", "{", "["))):
+        change_header = text and result["code"] == "differences" and text.startswith("- change ")
+        if not text or (not change_header and (CONTROL.match(text) or text.startswith(("{", "[")))):
             text = None
     if (text and reuse and not result["steps"][0].get("numbered")
             and all(detail.keys() == {"step", "bare_calls"} for detail in extra)):
@@ -2181,9 +2182,9 @@ def render(result, view, reuse=None, aliases=None):
             # Cross-referencing a short guard or call can cost a follow-up.
             text = preferred(text, candidate, 48 if result["code"] in ("trace", "sites") else 4)
     if text and extra:
-        text = "@details " + detail_text(extra) + "\n" + text
+        text = "- details " + detail_text(extra) + "\n" + text
     if text and result["next"]:
-        text = f'@page {result["next"]} {result["total_rows"]}\n' + text
+        text = f'- page {result["next"]} {result["total_rows"]}\n' + text
     if "rows" in view or extra:
         # A short table can cost more with a header. Compare only safe alternatives.
         choices = [brick.encode(view).decode()]

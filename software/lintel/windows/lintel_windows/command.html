@@ -11,22 +11,21 @@
     --wash: color-mix(in srgb, currentColor 5%, transparent) }
   * { box-sizing: border-box }
   [hidden] { display: none !important }
-  body, pre { margin: 0 }
+  body { margin: 0 }
   main { overflow: auto; max-height: 140px; scrollbar-width: thin; overflow-anchor: none }
   main:has(.open) { max-height: 360px }
   main:has(.tall) { max-height: 540px }
   article:first-child { min-height: 28px }
   article + article { border-top: 1px solid var(--line) }
-  header { display: flex; align-items: center; gap: 5px; padding: 3px 7px;
-    background: var(--wash); min-height: 27px }
-  header::before { content: '›'; font: bold 17px/21px monospace; opacity: .65 }
-  pre, code { font: 10px/15px ui-monospace, Consolas, monospace;
-    white-space: pre-wrap; overflow-wrap: anywhere; user-select: text }
-  code { font-family: 'Cascadia Mono', 'Cascadia Code', 'Fira Code', ui-monospace, Consolas, monospace;
-    flex: 1; min-width: 0 }
+  header { display: flex; align-items: flex-start; gap: 5px; padding: 3px 7px;
+    background: transparent; min-height: 27px }
+  header[data-state="failed"] { background: light-dark(rgb(220 0 0 / 18%), rgb(255 32 32 / 24%)) }
+  header[data-state="cancelled"] { background: light-dark(rgb(224 144 0 / 11%), rgb(255 181 39 / 11%)) }
+  header::before { content: '›'; font: bold 17px/21px monospace; color: color-mix(in srgb, CanvasText 65%, Canvas) }
+  code { font: 10px/15px 'Cascadia Mono', 'Cascadia Code', 'Fira Code', ui-monospace, Consolas, monospace;
+    flex: 1; min-width: 0; padding-block: 3px; white-space: pre-wrap; overflow-wrap: anywhere; user-select: text }
   code b { font-weight: 700 }
-  code .argument { font-weight: 600; color: color-mix(in srgb, currentColor 85%, transparent) }
-  article:not(.open) code { white-space: nowrap; overflow: hidden; text-overflow: ellipsis }
+  code .argument { font-weight: 600 }
   button { flex: none; padding: 0 5px; color: inherit; background: transparent; border: 1px solid var(--line);
     border-radius: 5px; font: 10px/18px system-ui; white-space: nowrap; cursor: pointer }
   button:hover { background: var(--wash) }
@@ -34,16 +33,64 @@
   button[aria-expanded]::after { content: ''; display: inline-block; margin: 0 3px 3px 8px; width: 5px; height: 5px;
     border: solid currentColor; border-width: 0 1px 1px 0; transform: rotate(45deg) }
   button[aria-expanded=true]::after { transform: rotate(225deg); margin-bottom: 0 }
-  header strong { flex: none; font-weight: 600 }
+  header strong { flex: none; font-weight: 600; line-height: 21px }
   header strong:empty { display: none }
-  pre { padding: 5px 9px 7px 20px }
+  /* Only output inherits the syntax and diagnostic colours. */
+  .result {
+    --muted: light-dark(#656973, #a1a8b4);
+    --path: light-dark(#155e97, #88c9fb);
+    --key: light-dark(#7041a9, #c8a6ff);
+    --str: light-dark(#116742, #92d8a8);
+    --num: light-dark(#9d4110, #ffaf79);
+    --fn: light-dark(#075f7b, #6fd4e4);
+    --good: light-dark(#146b41, #77d7a1);
+    --bad: light-dark(#b02a34, #ff9299);
+    --warn: light-dark(#8a5200, #f6c46c);
+    --hit: light-dark(#ffe49a, #695018);
+    padding: 5px 9px 7px 20px; font: 10px/15px 'Cascadia Mono', 'Cascadia Code', ui-monospace, Consolas, monospace;
+    font-variant-ligatures: none; tab-size: 4; white-space: pre-wrap; overflow-wrap: anywhere; user-select: text }
+  .result > div { min-height: 15px }
+  .result .group { display: flex; align-items: center; gap: 8px; font: 650 10px/16px system-ui }
+  .group:not(:first-child) { margin-top: 6px }
+  .group::after { content: ''; flex: 1; border-top: 1px solid var(--line) }
+  .result .meta, .comment, .pos { color: var(--muted) }
+  .file { color: var(--path) }
+  .result .error, .result .success, .result .warning { font-weight: 600 }
+  .result .error { color: var(--bad) }
+  .result .warning { color: var(--warn) }
+  .result .success { color: var(--good) }
+  .source { display: grid; grid-template-columns: var(--gutter, 4ch) minmax(0, 1fr); align-items: baseline }
+  .source::before { content: attr(data-line); color: var(--muted); text-align: right; font-variant-numeric: tabular-nums;
+    padding-right: 1ch; border-right: 1px solid var(--line); user-select: none; white-space: nowrap }
+  .source > span { padding-left: 1ch }
+  .source:hover { background: var(--wash) }
+  .kw, .literal { color: var(--key); font-weight: 600 }
+  .string { color: var(--str) }
+  .number { color: var(--num) }
+  .function, .property { color: var(--fn) }
+  .result mark { color: CanvasText; background: var(--hit); border-radius: 2px }
+  .result .add, .result .remove { padding-left: 5px; border-left: 2px solid currentColor }
+  .add { color: var(--good); background: color-mix(in srgb, var(--good) 9%, transparent) }
+  .remove { color: var(--bad); background: color-mix(in srgb, var(--bad) 9%, transparent) }
+  .result .scroll { overflow-x: auto; scrollbar-width: thin }
+  table { border-collapse: collapse; text-align: left; white-space: pre; font: inherit; min-width: 100% }
+  td, th { padding: 1px 10px 1px 5px; vertical-align: top; border-bottom: 1px solid var(--line) }
+  th { background: var(--wash); font-weight: 600 }
+  td.number { text-align: right }
+  button:focus-visible { outline: 1px solid currentColor; outline-offset: 1px }
+  .result .source .content { min-width: 0 }
+  .result .file b { font-weight: 600 }
+  @media (max-width: 510px) {
+    .open header { flex-wrap: wrap; row-gap: 2px }
+    .open code { flex-basis: calc(100% - 22px) }
+  }
   .empty { opacity: .65; font-style: italic }
   #notice { padding: 4px 9px }
   @media (max-width: 340px) {
     header { gap: 2px; padding-inline: 3px }
     button { padding-inline: 3px }
-    .open header { flex-wrap: wrap }
-    .open code { flex-basis: calc(100% - 18px) }
+    header { flex-wrap: wrap }
+    code { flex-basis: calc(100% - 18px) }
   }
 </style>
 </head>
@@ -107,9 +154,318 @@
     code.title = entry.directive;
   }
 
+  // Use only text nodes for tool data, including HTML, source, paths and diagnostics.
+  function paint(parent, kind, text) {
+    const node = element('span', text);
+    node.className = kind;
+    parent.append(node);
+    return node;
+  }
+
+  const languages = {
+    py: 'python', pyw: 'python', pyi: 'python', ps1: 'powershell', psm1: 'powershell', psd1: 'powershell',
+    js: 'js', jsx: 'js', mjs: 'js', cjs: 'js', ts: 'js', tsx: 'js', java: 'c', c: 'c', h: 'c',
+    cpp: 'c', hpp: 'c', cs: 'c', rs: 'c', go: 'c', kt: 'c', swift: 'c', css: 'css', scss: 'css',
+    sh: 'shell', bash: 'shell', zsh: 'shell', sql: 'sql', toml: 'config', yaml: 'config', yml: 'config',
+    ini: 'config', json: 'json', jsonc: 'json', jsonl: 'json', html: 'html', htm: 'html', svg: 'html',
+    xml: 'html', diff: 'diff', patch: 'diff'
+  };
+  function language(path) {
+    const ext = path.split('.').pop().toLowerCase();
+    return Object.hasOwn(languages, ext) ? languages[ext] : '';
+  }
+  const common = 'if else for while do in break continue return import from as try catch finally throw class new switch case default public private static async await yield';
+  const words = {
+    python: 'and as assert async await break case class continue def del elif else except finally for from global if import in is lambda match nonlocal not or pass raise return try while with yield',
+    js: common + ' function const let var export interface type extends implements this typeof instanceof of delete void super get set',
+    c: common + ' const auto unsigned int long short char void bool string enum namespace using struct typedef template include float double virtual override protected final package func fn let var mut match impl trait pub mod use defer',
+    powershell: 'param begin process end function filter if elseif else switch foreach for in while do until return break continue try catch finally throw class enum using',
+    shell: 'if then elif else fi case esac for do done in while until function export local return break continue source',
+    sql: 'select distinct insert into values delete update set create alter table from where group order by limit join inner left right outer full on as having union all and or not in is like case when then else end with primary key drop index asc desc'
+  };
+  const keywords = new Map(Object.entries(words).map(([key, value]) => [key, new Set(value.split(' '))]));
+
+  function highlight(node, line, lex) {
+    const lang = lex.lang;
+    if (!lang || line.length > 4096) { node.append(line); lex.end = ''; return; }
+    const hash = ['python', 'powershell', 'shell', 'config'].includes(lang);
+    const slash = ['c', 'js', 'css', 'json'].includes(lang);
+    const token = /[A-Za-z_$][\w$]*|0[xX][\da-fA-F]+|\d+(?:\.\d+)?(?:[eE][+-]?\d+)?|\s+|./gy;
+    let pos = 0, plain = 0;
+    while (pos < line.length) {
+      const start = pos;
+      let kind = '';
+      let close = lex.end;
+      if (!close) {
+        token.lastIndex = pos;
+        const word = token.exec(line)[0];
+        pos = token.lastIndex;
+        const key = lang === 'sql' || lang === 'powershell' ? word.toLowerCase() : word;
+        if ((hash && word === '#') || (slash && line.startsWith('//', start)) ||
+            (lang === 'sql' && line.startsWith('--', start))) {
+          pos = line.length; kind = 'comment';
+        } else if ((slash || lang === 'sql') && line.startsWith('/*', start)) {
+          close = '*/'; pos++; kind = 'comment';
+        } else if (lang === 'html' && line.startsWith('<!--', start)) {
+          close = '-->'; pos += 3; kind = 'comment';
+        } else if (word === '"' || word === "'" || (lang === 'js' && word === '\x60')) {
+          close = word;
+          if (lang === 'python' && line.startsWith(word.repeat(3), start)) {
+            close = word.repeat(3); pos += 2;
+          }
+          kind = 'string';
+        } else if (lang === 'powershell' && /^[a-z]+$/i.test(word) && /^-[a-z]/i.test(line.slice(pos, pos+2))) {
+          while (pos < line.length && /[\w-]/.test(line[pos])) pos++;
+          kind = 'function';
+        } else if (/^\d/.test(word)) kind = 'number';
+        else if (/^[A-Za-z_$]/.test(word)) {
+          if (keywords.get(lang)?.has(key)) kind = 'kw';
+          else if (/^(true|false|null|None|True|False|undefined|nil|\$true|\$false|\$null)$/.test(key)) kind = 'literal';
+          else if (word[0] === '$' || (lang === 'html' && /[</]/.test(line[start-1]))) kind = 'property';
+          else if (/^\s*\(/.test(line.slice(pos))) kind = 'function';
+          else if (['css','config','js','html'].includes(lang) && /^\s*[:=]/.test(line.slice(pos))) kind = 'property';
+        }
+      }
+      if (close) {
+        kind ||= lex.kind;
+        const multiline = close.length > 1 || close === '\x60';
+        while (pos < line.length && !line.startsWith(close, pos)) {
+          pos += kind === 'string' && line[pos] === '\\' ? 2 : 1;
+        }
+        lex.end = pos >= line.length && multiline ? close : '';
+        lex.kind = kind;
+        pos = Math.min(line.length, pos + close.length);
+        if (lang === 'json' && kind === 'string' && /^\s*:/.test(line.slice(pos))) kind = 'property';
+      }
+      if (kind) {
+        if (start > plain) node.append(line.slice(plain, start));
+        paint(node, kind, line.slice(start, pos));
+        plain = pos;
+      }
+    }
+    if (plain < line.length) node.append(line.slice(plain));
+  }
+
+  // Validate JSON, but lay out the original tokens so duplicate keys, large
+  // integers, numeric precision and escapes survive the display transformation.
+  function jsonLines(text) {
+    if (!/^\s*[\[{]/.test(text)) return null;
+    try { JSON.parse(text); } catch { return null; }
+    const lines = [];
+    let depth = 0, line = '', last = '';
+    for (const [part] of text.matchAll(/"(?:\\.|[^"\\])*"|[{}\[\],:]|[^\s{}\[\],:"]+/g)) {
+      const closing = part === '}' || part === ']';
+      const opening = last === '{' || last === '[';
+      if (closing) depth--;
+      if ((opening || closing || last === ',') && !(opening && closing)) {
+        lines.push(line);
+        line = '  '.repeat(depth);
+      }
+      line += part === ':' ? ': ' : part;
+      if (part === '{' || part === '[') depth++;
+      if (depth > 32 || lines.length > 1500) return null;
+      last = part;
+    }
+    lines.push(line);
+    return lines;
+  }
+
+  function fileName(node, path) {
+    const at = Math.max(path.lastIndexOf('/'), path.lastIndexOf('\\')) + 1;
+    const file = paint(node, 'file', path.slice(0, at));
+    if (at < path.length) file.append(element('b', path.slice(at)));
+  }
+
+  function lineNode(parent, kind, text) {
+    const node = element('div', text);
+    node.className = kind;
+    parent.append(node);
+    return node;
+  }
+
+  function sourceLine(parent, index, width) {
+    const row = lineNode(parent, 'source');
+    row.dataset.line = index;
+    row.style.setProperty('--gutter', (width + 1.5) + 'ch');
+    return paint(row, 'content');
+  }
+
+  // Search columns count Unicode code points and use an exclusive end.
+  function markMatches(node, text, spans) {
+    const chars = Array.from(text);
+    let pos = 0;
+    for (const [a,b] of spans) {
+      if (!Number.isInteger(b) || a <= pos || b <= a || b > chars.length + 1) continue;
+      node.append(chars.slice(pos, a-1).join(''), element('mark', chars.slice(a-1, b-1).join('')));
+      pos = b-1;
+    }
+    node.append(chars.slice(pos).join(''));
+  }
+
+  const pathLike = /^(?:[A-Za-z]:[\\/]|\.{0,2}\/|\d+\/|[\w.-]+[\\/])|^[^:\t<>|]+[.][\w+-]{1,12}$/;
+  function tableBlock(parent, lines, start) {
+    const keys = lines[start].split('\t');
+    if (keys.length > 32 || !keys.every(k => k.trim())) return start;
+    let end = start + 1;
+    while (end < lines.length && lines[end].split('\t').length === keys.length) end++;
+    if (end === start + 1) return start;
+    const table = element('table');
+    const head = table.createTHead().insertRow();
+    for (const key of keys) head.append(element('th', key));
+    const body = table.createTBody();
+    for (let i = start + 1; i < end; i++) {
+      const row = body.insertRow();
+      for (const [j, value] of lines[i].split('\t').entries()) {
+        const cell = row.insertCell();
+        if (/^(path|file|directory|tier)$/i.test(keys[j])) fileName(cell, value);
+        else {
+          cell.textContent = value;
+          if (/^-?\d+(?:\.\d+)?$/.test(value)) cell.className = 'number';
+        }
+      }
+    }
+    lineNode(parent, 'scroll').append(table);
+    return end;
+  }
+
+  function renderResult(parent, entry) {
+    const text = entry.output;
+    // Bound work on untrusted output. The full text is always available.
+    if (text.length > 131072) return false;
+    const lines = text.split(/\r?\n/);
+    if (lines.length > 2000) return false;
+    const fragment = document.createDocumentFragment();
+    const json = jsonLines(text);
+    if (json) {
+      for (const part of json) highlight(lineNode(fragment, ''), part, {lang:'json'});
+      parent.replaceChildren(fragment);
+      return true;
+    }
+    const commands = entry.directive.split(/\s+also\s+/i);
+    let group = 0, span, diff = false, prefix = false, failed = entry.state === 'failed';
+    const lex = {lang: ''};
+    for (let i = 0; i < lines.length; i++) {
+      const line = lines[i];
+      const next = lines[i+1] || '';
+      if (!line && i === lines.length - 1) break;
+      let m;
+      if ((m = /^- (group|page|prefix|details|reuse|seen|change)\b/.exec(line))) {
+        if (m[1] === 'group') {
+          group = Number(line.split(' ')[2]) - 1;
+          span = null; diff = prefix = failed = false;
+          lex.lang = ''; lex.end = '';
+          lineNode(fragment, 'group', line);
+        } else if (m[1] === 'prefix') {
+          prefix = true;
+          fileName(lineNode(fragment, 'meta', '- prefix '), line.slice(9));
+        } else if (m[1] === 'change') {
+          lineNode(fragment, line.includes('added') ? 'add' : line.includes('removed') ? 'remove' : 'meta', line);
+        } else lineNode(fragment, 'meta', line);
+        continue;
+      }
+      if (fragment.childElementCount > 2500) return false;
+      if (line.length > 4096) { lineNode(fragment, '', line); continue; }
+      if ((m = /^(.+) (\d{1,9})-(\d{1,9})$/.exec(line)) &&
+          +m[2] > 0 && +m[3] >= +m[2] && +m[3] - +m[2] < lines.length - i - 1) {
+        const [_, path, first, last] = m;
+        const title = lineNode(fragment, 'file');
+        fileName(title, path);
+        paint(title, 'pos', ' ' + first + '-' + last);
+        const src = {lang: language(path)};
+        const numbered = /\bnumbered\b/i.test(commands[group] || '');
+        if (src.lang === 'json' && first === last && !numbered) {
+          const pretty = jsonLines(next);
+          if (pretty) {
+            for (const part of pretty) highlight(lineNode(fragment, ''), part, src);
+            i++;
+            continue;
+          }
+        }
+        for (let n = +first; n <= +last; n++) {
+          const raw = lines[++i];
+          const value = numbered && raw.startsWith(n + ' - ')
+            ? raw.slice(String(n).length + 3) : raw;
+          if (raw.startsWith('- seen ')) {
+            lineNode(fragment, 'meta', raw);
+            const end = Number(raw.split(/[-,]/).at(-1));
+            if (Number.isInteger(end) && end >= n && end <= +last) n = end;
+            continue;
+          }
+          const code = sourceLine(fragment, n, last.length);
+          if (src.lang === 'diff') code.className = diffClass(value);
+          else highlight(code, value, src);
+        }
+        continue;
+      }
+      if (/^\s*[\[{]/.test(line) && line.trim()) {
+        const formatted = jsonLines(line);
+        if (formatted) {
+          for (const part of formatted) highlight(lineNode(fragment, ''), part, {lang:'json'});
+          continue;
+        }
+      }
+      if (line.includes('\t') && next.includes('\t')) {
+        const end = tableBlock(fragment, lines, i);
+        if (end > i) { i = end-1; continue; }
+      }
+      if ((m = /^Matches (?:lines at column (\d+)|line:column) width (\d+)$/.exec(line))) {
+        span = {column: Number(m[1]), width: Number(m[2])};
+        lineNode(fragment, 'meta', line);
+        continue;
+      }
+      if (/^@@ |^--- |^\+\+\+ |^diff --git /.test(line)) diff = true;
+      if (diff) {
+        lineNode(fragment, diffClass(line), line);
+        continue;
+      }
+      if ((m = /^(\d+)(?::([\d,-]+))? - (.*)$/.exec(line))) {
+        const code = sourceLine(fragment, m[1], 5);
+        const columns = m[2];
+        if (columns) paint(code, 'pos', ':' + columns + ' - ');
+        const spans = columns ? columns.split(',').map(range => {
+          const [a,b] = range.split('-').map(Number);
+          return [a, b ?? a + span?.width];
+        }) : span?.column ? [[span.column, span.column+span.width]] : [];
+        if (spans.length) markMatches(code, m[3], spans);
+        else highlight(code, m[3], lex);
+        continue;
+      }
+      if ((m = /^(\d+) (.*)$/.exec(line)) && (span || lex.lang)) {
+        highlight(sourceLine(fragment, m[1], 5), m[2], lex);
+        continue;
+      }
+      if ((m = /^(Created|Replaced|Restored|Removed|Copied|Unpacked) - (.+)$/.exec(line))) {
+        const info = lineNode(fragment, '');
+        paint(info, 'success', m[1] + ' - ');
+        fileName(info, m[2]);
+      } else if ((m = /^(Failed|Denied|Invalid|Error|Timed out|Cancelled|Partial|Limited|Warning|Skipped|Truncated|Incomplete)\b/i.exec(line)) ||
+          /^(?:WIN\w+ - (?:failed|timed_out)|stderr\b|Traceback\b|\w+Error:)/.test(line)) {
+        const warning = /^(Partial|Limited|Warning|Skipped|Truncated|Incomplete|Cancelled)\b/i.test(line);
+        failed = !warning;
+        lineNode(fragment, warning ? 'warning' : 'error', line);
+      } else if (/^(?:OK\b|Passed\b|Success\b|Unchanged\b|Syntax - ok|WIN\w+ - exited - exit 0\b)/i.test(line)) {
+        lineNode(fragment, 'success', line);
+      } else if (prefix || pathLike.test(line) || /^\d+:\d+/.test(next) && !line.includes(' ')) {
+        fileName(lineNode(fragment, ''), line);
+        lex.lang = language(line);
+        lex.end = '';
+      } else {
+        lineNode(fragment, failed && line ? 'error' : '', line);
+        if (line) failed = false;
+      }
+    }
+    parent.replaceChildren(fragment);
+    return true;
+  }
+
+  function diffClass(line) {
+    if (/^@@|^--- |^\+\+\+ |^diff --git /.test(line)) return 'meta';
+    return line.startsWith('+') ? 'add' : line.startsWith('-') ? 'remove' : '';
+  }
+
   function row(number) {
     const article = element('article'), header = element('header'), code = element('code');
-    const status = element('strong'), output = element('pre'), copy = element('button', 'Copy');
+    const status = element('strong'), output = element('div'), copy = element('button', 'Copy');
     const toggle = element('button', 'Output'), taller = element('button', 'Taller');
     output.id = 'output-' + number;
     output.hidden = taller.hidden = true;
@@ -118,22 +474,69 @@
     toggle.setAttribute('aria-label', 'Output for directive ' + number);
     copy.setAttribute('aria-label', 'Copy directive ' + number);
     status.setAttribute('role', 'status');
-    header.append(code, status, copy, taller, toggle);
+    copy.title = 'Copy directive';
+    const plain = element('button', 'Raw'), copyOutput = element('button', 'Copy output');
+    plain.hidden = copyOutput.hidden = true;
+    plain.setAttribute('aria-label', 'Show original output for directive ' + number);
+    plain.setAttribute('aria-pressed', 'false');
+    copyOutput.setAttribute('aria-label', 'Copy original output for directive ' + number);
+    header.append(code, status, copy, copyOutput, plain, taller, toggle);
     article.append(header, output);
     entries.append(article);
+    let current, raw = false, rendered = false;
 
-    let copyTimer;
-    copy.onclick = async () => {
-      try {
-        await navigator.clipboard.writeText(code.textContent);
-        copy.textContent = 'Copied';
-      } catch {
-        window.getSelection().selectAllChildren(code);
-        copy.textContent = 'Selected';
+    function showResult() {
+      if (output.hidden || !current) return;
+      copyOutput.hidden = !current.output;
+      plain.hidden = !current.output;
+      if (rendered) return;
+      output.className = 'result';
+      if (!current.output) {
+        output.textContent = current.state === 'running' ? 'Waiting for output…' : 'No output';
+        output.classList.add('empty');
+      } else {
+        let formatted = false;
+        if (!raw) {
+          try { formatted = renderResult(output, current); }
+          catch { /* Always retain the original output if a format is unfamiliar. */ }
+        }
+        if (!formatted) {
+          output.textContent = current.output;
+          output.classList.add('raw');
+          plain.hidden = !raw;
+        }
       }
-      clearTimeout(copyTimer);
-      copyTimer = setTimeout(() => { copy.textContent = 'Copy'; }, 1600);
+      rendered = true;
+    }
+    plain.onclick = () => {
+      raw = !raw;
+      plain.textContent = raw ? 'Styled' : 'Raw';
+      plain.setAttribute('aria-pressed', String(raw));
+      plain.setAttribute('aria-label', (raw ? 'Show styled' : 'Show original') + ' output for directive ' + number);
+      rendered = false;
+      showResult();
+      fit();
+      layout();
     };
+
+    function copyControl(button, target, value) {
+      const label = button.textContent;
+      let timer;
+      button.onclick = async () => {
+        try {
+          await navigator.clipboard.writeText(value());
+          button.textContent = 'Copied';
+        } catch {
+          if (target === output && !raw && !plain.hidden) plain.click();
+          window.getSelection().selectAllChildren(target);
+          button.textContent = 'Selected';
+        }
+        clearTimeout(timer);
+        timer = setTimeout(() => { button.textContent = label; }, 1600);
+      };
+    }
+    copyControl(copy, code, () => code.textContent);
+    copyControl(copyOutput, output, () => current.output);
     taller.onclick = () => {
       taller.textContent = article.classList.toggle('tall') ? 'Shorter' : 'Taller';
       layout();
@@ -146,7 +549,11 @@
       output.hidden = !open;
       article.classList.toggle('open', open);
       toggle.setAttribute('aria-expanded', String(open));
-      if (!open) {
+      if (open) showResult();
+      else {
+        plain.hidden = copyOutput.hidden = true;
+        rendered = false;
+        output.replaceChildren();
         article.classList.remove('tall');
         taller.textContent = 'Taller';
       }
@@ -163,9 +570,11 @@
     };
     return {article, update(entry) {
       renderDirective(code, entry);
+      header.dataset.state = entry.state;
       status.textContent = {failed: 'Failed', cancelled: 'Cancelled', running: 'Running'}[entry.state] || '';
-      output.textContent = entry.output || (entry.state === 'running' ? 'Waiting for output…' : 'No output');
-      output.className = entry.output ? '' : 'empty';
+      current = entry;
+      rendered = false;
+      showResult();
       fit();
     }};
   }
@@ -320,7 +729,7 @@
 
   if (window.parent !== window) {
     send({ id: 1, method: 'ui/initialize', params: {
-      protocolVersion: '2026-01-26', appInfo: { name: 'Lintel', version: '2.0.0' }, appCapabilities: {}
+      protocolVersion: '2026-01-26', appInfo: { name: 'Lintel', version: '2.1.0' }, appCapabilities: {}
     } });
   }
 </script>
