@@ -83,15 +83,15 @@ Related builds include [RootHealth](scripts/build/build%20roothealth.ps1) (engin
 
 ## Brick on Windows
 
-**Lintel** is an optional way to run the Brick shell on Windows without booting T1OS. It requires Windows x64 and CPython 3.13 or 3.14.
+**Lintel** is an optional way to run the Brick shell on Windows without booting T1OS. It requires Windows x64 and CPython 3.13, 3.14 or 3.15.
 
 <details>
 <summary>Install Lintel and optionally connect it to Codex</summary>
 
-From a fresh clone, run the [setup script](scripts/update%20lintel.ps1) under your regular Windows account. **Moving from WSL?** Read the [migration steps](#lintel-reference) first.
+From a fresh clone, run the [setup script](scripts/install%20lintel.ps1) under your regular Windows account. **Moving from WSL?** Read the [migration steps](#lintel-reference) first.
 
 ```powershell
-& '.\scripts\update lintel.ps1'
+& '.\scripts\install lintel.ps1'
 ```
 
 If scripts are disabled, use `python -I software/lintel/setup.py` from the repository root. Both open the same guide. Fresh installs default to **Lintel with the local Codex plugin**. Choose **Lintel only** to use the executable without Codex. This leaves existing Codex settings untouched. Review the choices, then press **Y** to install, **V** to verify only or **Q** to quit.
@@ -136,7 +136,7 @@ The build downloads hash-locked wheels from PyPI. For offline builds, pass `--of
 
 For updates, disconnect the MCP and close Lintel sessions. Run setup again and press **E** to change the saved choices. Reconnect afterwards.
 
-The PowerShell script offers access repair and logs to `%TEMP%\Lintel-update.log`. Use `-CheckOnly` to verify, `-Offline` for cached packages or `-Yes` for unattended setup. The Python equivalents are `python -I software/lintel/build.py update` with `--check-only`, `--offline` or `--yes`. For Lintel without the plugin, use `-LintelOnly` or `--codex skip`. Use `--codex plugin` to select the plugin explicitly. Unattended fresh installs include the plugin with Codex-controlled access.
+The PowerShell script offers access repair and logs to `%TEMP%\Lintel-install.log`. Use `-CheckOnly` to verify, `-Offline` for cached packages or `-Yes` for unattended setup. The Python equivalents are `python -I software/lintel/build.py install` with `--check-only`, `--offline` or `--yes`. For Lintel without the plugin, use `-LintelOnly` or `--codex skip`. Use `--codex plugin` to select the plugin explicitly. Unattended fresh installs include the plugin with Codex-controlled access.
 
 Run `python -I software/lintel/build.py release` to check the installer against the checkout without running it. The `verify` command includes this check.
 

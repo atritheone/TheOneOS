@@ -53,9 +53,9 @@ def digest(data):
 
 
 def check_python():
-    if (sys.version_info[:2] not in ((3, 13), (3, 14)) or sys.implementation.name != "cpython"
+    if (sys.version_info[:2] not in ((3, 13), (3, 14), (3, 15)) or sys.implementation.name != "cpython"
             or sysconfig.get_platform() != "win-amd64" or sysconfig.get_config_var("Py_GIL_DISABLED")):
-        raise RuntimeError("Choose 64-bit CPython 3.13 or 3.14 for Windows x64. Current interpreter - " + sys.executable)
+        raise RuntimeError("Choose 64-bit CPython 3.13, 3.14 or 3.15 for Windows x64. Current interpreter - " + sys.executable)
 
 
 def assemble(archive, folder):

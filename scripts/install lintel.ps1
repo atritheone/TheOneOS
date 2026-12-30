@@ -3,7 +3,7 @@
 .SYNOPSIS
 Install or update Lintel for this Windows account from a local checkout.
 .DESCRIPTION
-Run from any directory. Setup locates 64-bit CPython 3.13 or 3.14 and uses
+Run from any directory. Setup locates 64-bit CPython 3.13, 3.14 or 3.15 and uses
 the checked-out files, including local edits. No Git, pip or Lintel command
 is required. Choose the Terminal profile, Brick directives and Codex options.
 A new installation includes the local Codex plugin by default. Setup leaves
@@ -32,11 +32,11 @@ param(
 )
 
 $ErrorActionPreference = 'Stop'
-$logFile = Join-Path ([IO.Path]::GetTempPath()) 'Lintel-update.log'
+$logFile = Join-Path ([IO.Path]::GetTempPath()) 'Lintel-install.log'
 $interactive = -not ($NoPause -or $Yes -or $CheckOnly) -and
     $Host.Name -eq 'ConsoleHost' -and -not [Console]::IsInputRedirected
 
-function Write-LintelUpdate {
+function Write-LintelSetup {
     param([string] $Message)
     Write-Host $Message
     [IO.File]::AppendAllText($logFile, $Message + [Environment]::NewLine)
@@ -51,7 +51,7 @@ function Get-LintelPython {
         $candidates += @(Get-Command python.exe -CommandType Application -All -ErrorAction SilentlyContinue |
             Where-Object { $_.Source -notlike '*\Microsoft\WindowsApps\python.exe' } |
             ForEach-Object { $_.Source })
-        foreach ($version in @('3.14', '3.13')) {
+        foreach ($version in @('3.15', '3.14', '3.13')) {
             foreach ($hive in @('HKCU:', 'HKLM:')) {
                 $key = Get-Item -LiteralPath "$hive\Software\Python\PythonCore\$version\InstallPath" -ErrorAction SilentlyContinue
                 if ($key) { $candidates += $key.GetValue('ExecutablePath') }
@@ -70,7 +70,7 @@ function Get-LintelPython {
             } catch { }
         }
     }
-    $probe = "import sys,sysconfig; sys.exit(0 if sys.implementation.name=='cpython' and sys.version_info[:2] in ((3,13),(3,14)) and sysconfig.get_platform()=='win-amd64' and not sysconfig.get_config_var('Py_GIL_DISABLED') else 1)"
+    $probe = "import sys,sysconfig; sys.exit(0 if sys.implementation.name=='cpython' and sys.version_info[:2] in ((3,13),(3,14),(3,15)) and sysconfig.get_platform()=='win-amd64' and not sysconfig.get_config_var('Py_GIL_DISABLED') else 1)"
     foreach ($candidate in ($candidates | Select-Object -Unique)) {
         if (-not $candidate -or -not [IO.Path]::IsPathRooted($candidate) -or
             -not [IO.File]::Exists($candidate) -or [IO.Path]::GetFileName($candidate) -ne 'python.exe') { continue }
@@ -79,7 +79,7 @@ function Get-LintelPython {
             if ($LASTEXITCODE -eq 0) { return $candidate }
         } catch { }
     }
-    throw 'Select 64-bit CPython 3.13 or 3.14. Set LINTEL_PYTHON to the full path of its python.exe and run this script again.'
+    throw 'Select 64-bit CPython 3.13, 3.14 or 3.15. Set LINTEL_PYTHON to the full path of its python.exe and run this script again.'
 }
 
 function Confirm-LintelAccess {
@@ -90,7 +90,7 @@ function Confirm-LintelAccess {
         [IO.File]::OpenRead($manifest).Dispose()
         return
     } catch [UnauthorizedAccessException] {
-        Write-LintelUpdate "Windows denied access to $manifest"
+        Write-LintelSetup "Windows denied access to $manifest"
     }
 
     # Only offer this for the actual per-user application, never a redirected
@@ -111,8 +111,8 @@ function Confirm-LintelAccess {
     }
 
     $user = [Security.Principal.WindowsIdentity]::GetCurrent()
-    Write-LintelUpdate "Windows can grant $($user.Name) Modify access to $folder and its contents."
-    Write-LintelUpdate 'Only the Windows permissions tool will request administrator approval.'
+    Write-LintelSetup "Windows can grant $($user.Name) Modify access to $folder and its contents."
+    Write-LintelSetup 'Only the Windows permissions tool will request administrator approval.'
     if ((Read-Host 'Repair this installation folder and continue? [y/N]') -notmatch '^(y|yes)$') {
         throw 'Access repair declined. Lintel was not installed.'
     }
@@ -122,7 +122,7 @@ function Confirm-LintelAccess {
     if ($repair.ExitCode -ne 0) { throw "Windows access repair failed (exit $($repair.ExitCode))." }
     [IO.File]::OpenRead($manifest).Dispose()
     [IO.File]::OpenRead($launcher).Dispose()
-    Write-LintelUpdate 'Access to the installed application verified.'
+    Write-LintelSetup 'Access to the installed application verified.'
 }
 
 try {
@@ -134,7 +134,7 @@ try {
     $launcher = Join-Path $env:LOCALAPPDATA 'Programs\Lintel\bin\lintel.exe'
     $python = Get-LintelPython
     Confirm-LintelAccess
-    $arguments = @('-I', '-B', '-X', 'utf8', $source, 'update', '--log', $logFile)
+    $arguments = @('-I', '-B', '-X', 'utf8', $source, 'install', '--log', $logFile)
     if ($Offline) { $arguments += '--offline' }
     if ($LintelOnly) { $arguments += @('--codex', 'skip') }
     if ($CheckOnly) { $arguments += '--check-only' }
