@@ -31,6 +31,8 @@ OVERLONG = object()
 
 # Cache only the static panel. Turn data is fetched separately over MCP.
 COMMAND_URI = "ui://lintel/history-v1.html"
+PANEL_RULE = ("When resuming Brick after a visible assistant reply, progress update or another tool, "
+              "set newPanel=true on the next call only.")
 # Codex reopens saved calls by their original URI. Advertise only the
 # current panel, but keep serving every previously shipped address.
 COMMAND_VIEWS = {COMMAND_URI, *(f"ui://lintel/command-v{v}.html" for v in range(1, 6))}
@@ -605,8 +607,7 @@ def tool(allow_writes, allow_tests=False, execution="off", host_managed=False, a
                 "input": {"type": "string", "maxLength": 131072,
                           "description": "UTF-8 (128 KiB) for edits, parse input as FORMAT, recipes, stdin or send input to JOB."},
                 "reply": {"type": "string", "enum": REPLIES},
-                **({"newPanel": {"type": "boolean", "description":
-                    "Set true only on the first Brick call after another tool ran in this turn."}} if inline else {}),
+                **({"newPanel": {"type": "boolean", "description": PANEL_RULE}} if inline else {}),
             },
         },
         "annotations": {"readOnlyHint": not (allow_writes or allow_tests or execution != "off"),
@@ -1242,6 +1243,7 @@ class Server:
                     }
                     if self.history:
                         packet["result"]["capabilities"]["resources"] = {}
+                        packet["result"]["instructions"] += " " + PANEL_RULE
                     if self.aliases:
                         packet["result"]["instructions"] = (
                             packet["result"]["instructions"].replace("'tier'", repr(self.aliases.name("tier")))

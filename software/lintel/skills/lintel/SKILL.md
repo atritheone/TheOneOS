@@ -5,7 +5,7 @@ description: Lintel Brick MCP queries, reversible edits and authorised Windows j
 
 If the server requests aliases, use the shortest registered alias for each directive, including in chains. Examples include `t`, `ct`, `ot`, `s`, `r`, `od` and `sops`. Keep arguments literal. Otherwise use the usual names.
 
-When the tool exposes `newPanel`, set `newPanel: true` only on the first Brick call after a different tool ran in the same turn. Omit it for consecutive Brick calls, including calls in separate code-mode blocks.
+When inline panels are enabled, set `newPanel: true` on the first Brick call after a visible assistant reply, progress update or another tool. This includes commentary within the same turn. Omit it for consecutive Brick calls, even across code-mode blocks. Private reasoning does not split a panel.
 
 Quote whole paths with single quotes. Double apostrophes (`'O''Brien'`). Batch reads in Codex code mode.
 `text((await tools.mcp__lintel__brick({directive:'read FILE lines 5-8 also read OTHER'})).content[0].text)`

@@ -217,9 +217,9 @@ Run `if changed`, `giving updates` and difference queries separately. Explicit d
 <details>
 <summary>MCP replies, pagination and recovery</summary>
 
-The plugin groups consecutive Brick calls in one inline panel by default. Each directive has an **Output** button. When another tool intervenes, the next Brick call starts a new panel and earlier results stay in place.
+The plugin groups consecutive Brick calls in one inline panel by default. Each directive has an **Output** button. After a Codex reply, progress update or another tool call, the next Brick directive starts a new panel. Earlier results stay in place.
 
-For automatic switching, review the Lintel hook in **Codex Settings > Hooks**. It signals local tool switches in memory and saves no tool inputs or results. For calls the hook misses, the skill instructs Codex to send `newPanel: true` when resuming Brick.
+For automatic switching, review the Lintel hook in **Codex Settings > Hooks**. It signals local tool switches in memory and saves no tool inputs or results. For replies, progress updates and tool switches the hook misses, Lintel instructs Codex to send `newPanel: true` when resuming Brick.
 
 Updates preserve your choice. Use `lintel --codex --no-inline-panel` for normal tool calls or `lintel --codex --inline-panel` to restore the panel. Reconnect after changing the setting.
 

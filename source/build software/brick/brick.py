@@ -7518,55 +7518,52 @@ def graphicstextselection(commands, x, y, text, selstart, selend, colour, fontpa
         graphicstext(commands, x, y, text, colour, fontpath, clip)
 
 
-def promptstylespans(text, *, language=None, match=None):
-    """Return character ranges using the active shell grammar and path checks."""
-
+def promptstylespans(text, *, language=None, match=None, paths=True):
+    """Style directive heads and chain connectors, optionally checking paths."""
     text = str(text)
-    length = len(text)
-    boldspans = []
-    semispans = []
+    output = []
+    cursor = 0
+
+    def add(start, end, *, bold=False, semibold=False):
+        nonlocal cursor
+        if cursor < start:
+            output.append((cursor, start, False, False))
+        output.append((start, end, bold, semibold))
+        cursor = end
 
     try:
+        previous = 0
+        for segment, offset in splitchainpos(text):
+            # The gap is exactly one unquoted link token. Leave newlines plain.
+            if previous < offset and text[previous:offset] != '\n':
+                add(previous, offset, semibold=True)
+            previous = offset + len(segment)
+            if not segment.strip():
+                continue
 
-        segments = splitchainpos(text)
+            words = list(tokens(segment, partial=True, comparisons=True))
+            active = language or brickengine().ctx.language
+            spec, count = active.head(words)
+            if not spec:
+                continue
+            add(offset + words[0].start, offset + words[count - 1].end, bold=True)
+            rest = words[count:]
+            if not rest:
+                continue
 
-        for segment, offset in segments:
-
-            start, end = directivebounds(segment, language)
-
-            if start is not None and end is not None and end > start:
-                boldspans.append((offset + start, offset + end))
-
-            for start, end in semiboldbounds(segment, language, match):
-
-                if start is not None and end is not None and end > start:
-                    semispans.append((offset + start, offset + end))
-
-    except Exception:
+            spec = active.argument_spec(spec, rest)
+            ranges = syntaxbounds(spec, rest)
+            if paths:
+                ranges.extend(semiboldbounds(segment, language, match))
+            for left, right in sorted(ranges):
+                if cursor <= offset + left < offset + right <= previous:
+                    add(offset + left, offset + right, semibold=True)
+    except Fault:
+        # While editing, the rest of the input may be incomplete.
         pass
 
-    cuts = {0, length}
-
-    for start, end in boldspans + semispans:
-
-        cuts.add(max(0, min(length, int(start))))
-        cuts.add(max(0, min(length, int(end))))
-
-    cuts = sorted(cuts)
-    output = []
-
-    for index in range(len(cuts) - 1):
-
-        start = cuts[index]
-        end = cuts[index + 1]
-
-        if end <= start:
-            continue
-
-        bold = any(start >= left and end <= right for left, right in boldspans)
-        semibold = not bold and any(start >= left and end <= right for left, right in semispans)
-        output.append((start, end, bold, semibold))
-
+    if cursor < len(text):
+        output.append((cursor, len(text), False, False))
     return output
 
 
@@ -9365,184 +9362,10 @@ def drawpromptinputstyled(x, y, text, selstart=None, selend=None):
 
     try:
 
-        boldspans = []
-        semispans = []
-
-        try:
-
-            if text:
-
-                try:
-
-                    segs = splitchainpos(text)
-
-                except Exception:
-
-                    segs = None
-
-                if segs:
-
-                    for seg, off in segs:
-
-                        b0, b1 = directivebounds(seg)
-
-                        if b0 is not None and b1 is not None and b1 > b0:
-                            boldspans.append((off + b0, off + b1))
-
-                        sb = semiboldbounds(seg)
-
-                        for s, e in sb:
-
-                            try:
-
-                                if s is None or e is None:
-                                    continue
-
-                                if e <= s:
-                                    continue
-
-                                semispans.append((off + s, off + e))
-
-                            except Exception:
-                                continue
-
-                else:
-
-                    b0, b1 = directivebounds(text)
-
-                    if b0 is not None and b1 is not None and b1 > b0:
-                        boldspans.append((b0, b1))
-
-                    try:
-
-                        semispans = semiboldbounds(text)
-
-                    except Exception:
-
-                        semispans = []
-
-            else:
-
-                b0, b1 = directivebounds(text)
-
-                if b0 is not None and b1 is not None and b1 > b0:
-                    boldspans.append((b0, b1))
-
-                try:
-
-                    semispans = semiboldbounds(text)
-
-                except Exception:
-
-                    semispans = []
-
-        except Exception:
-
-            b0, b1 = directivebounds(text)
-
-            if b0 is not None and b1 is not None and b1 > b0:
-                
-                boldspans.append((b0, b1))
-
-            try:
-
-                semispans = semiboldbounds(text)
-
-            except Exception:
-
-                semispans = []
-
-    except Exception:
-
-        boldspans = []
-        semispans = []
-
-    try:
-
-        cuts = set([0, n])
-
-        for s, e in boldspans:
-
-            if s is None or e is None:
-                continue
-            if e <= s:
-                continue
-
-            if s < 0:
-                s = 0
-
-            if e > n:
-                e = n
-
-            cuts.add(s)
-            cuts.add(e)
-
-        for s, e in semispans:
-
-            if s is None or e is None:
-                continue
-            if e <= s:
-                continue
-
-            if s < 0:
-                s = 0
-
-            if e > n:
-                e = n
-
-            cuts.add(s)
-            cuts.add(e)
-
-        cuts = sorted(list(cuts))
-
-    except Exception:
-
-        cuts = [0, n]
-
-    try:
-
         cx = x
 
-        for i in range(len(cuts) - 1):
-
-            a = cuts[i]
-            b = cuts[i + 1]
-
-            if b <= a:
-                continue
-
+        for a, b, segbold, segsemi in promptstylespans(text):
             seg = text[a:b]
-
-            if not seg:
-                continue
-
-            # resolve style for this segment
-            segbold = False
-            segsemi = False
-
-            try:
-
-                for s, e in boldspans:
-
-                    if a >= s and b <= e:
-                        segbold = True
-                        break
-            except Exception:
-
-                segbold = False
-
-            if not segbold:
-
-                try:
-
-                    for s, e in semispans:
-
-                        if a >= s and b <= e:
-                            segsemi = True
-                            break
-                except Exception:
-
-                    segsemi = False
 
             # resolve selection overlap for this segment
             if selstart is not None and selend is not None:
@@ -11581,7 +11404,7 @@ def directiveresult(value=None, directive='', code=None, message=''):
 def splitchainpos(line):
     """Use the same unquoted connectors for highlighting and execution."""
     start = 0
-    for word in tokens(line, partial=True):
+    for word in tokens(line, partial=True, comparisons=True):
         if word.key in LINKS:
             yield line[start:word.start], start
             start = word.end
@@ -11801,7 +11624,7 @@ def bricksessioncommand():
 
 def directivebounds(text, language=None):
     try:
-        words = list(tokens(text, partial=True))
+        words = list(tokens(text, partial=True, comparisons=True))
         spec, count = (language or brickengine().ctx.language).head(words)
         if spec:
             return words[0].start, words[count - 1].end
@@ -12060,6 +11883,23 @@ def findsplitexisting(tokens, want, match=None):
 
     except Exception:
         return None
+
+
+def syntaxbounds(spec, rest):
+    """Use grammar positions, never a keyword search through literal arguments."""
+    spans = []
+    if spec.name in ("launch windows", "pipe to", "run", "find windows tool"):
+        spans.append((rest[0].start, rest[0].end))
+    marks = []
+    try:
+        parse_args(spec, rest, syntax=marks)
+    except Fault:
+        # Keep the program visible while its argument list is being typed.
+        if len(rest) == 2 and rest[1].key == "with" and spec.name in ("launch windows", "pipe to"):
+            spans.append((rest[1].start, rest[1].end))
+    else:
+        spans.extend((word.start, word.end) for word in marks)
+    return spans
 
 
 def semiboldbounds(text, language=None, match=None):
@@ -24783,13 +24623,13 @@ def file_words(rules, clauses):
     ) | frozenset(parts(c)[0] for c in clauses if c and isinstance(parts(c)[0], str))
 
 
-def match(rule, words, reserved=(), *, whole_source=False):
+def match(rule, words, reserved=(), *, whole_source=False, syntax=None):
     """Bounded backtracking only at a declared connective. Never ask the disk."""
     pattern = parts(rule)
     answers = []
     budget = 1024
 
-    def walk(index, offset, fields):
+    def walk(index, offset, fields, marks=()):
         nonlocal budget
         budget -= 1
         if budget < 0:
@@ -24797,13 +24637,17 @@ def match(rule, words, reserved=(), *, whole_source=False):
         if index == len(pattern):
             if offset == len(words):
                 answers.append(fields)
+                if syntax is not None:
+                    syntax.extend(marks)
             return
         p = pattern[index]
         if isinstance(p, str):
             if p.startswith("@"):
-                walk(index + 1, offset, {**fields, p[1:]: True})
+                walk(index + 1, offset, {**fields, p[1:]: True}, marks)
             elif offset < len(words) and p == words[offset].key:
-                walk(index + 1, offset + 1, fields)
+                if syntax is not None:
+                    marks += (words[offset],)
+                walk(index + 1, offset + 1, fields, marks)
             return
         if offset >= len(words):
             return
@@ -24895,7 +24739,13 @@ def match(rule, words, reserved=(), *, whole_source=False):
                 extra["quoted_value"] = True
             if key in ("target", "path") and chunk[0].key == "it" and len(chunk) == 1:
                 extra["it"] = True
-            walk(index + 1, end, {**fields, key: val, **extra})
+            next_marks = marks
+            if syntax is not None:
+                if kind == "operator":
+                    next_marks += tuple(chunk)
+                elif kind in ("fields", "paths"):
+                    next_marks += tuple(w for w in chunk if w.key == "and")
+            walk(index + 1, end, {**fields, key: val, **extra}, next_marks)
             if len(answers) > 1:
                 raise Fault("ambiguous_arguments", "Quote each operand containing connector words.")
             if kind == "operator" and answers:
@@ -25079,7 +24929,8 @@ def bind(spec, args):
     return args
 
 
-def parse_args(spec, rest):
+def parse_args(spec, rest, *, syntax=None):
+    """Optionally collect the syntax tokens of the winning rules for display."""
     # A retired branch command must never fall through to file creation.
     if spec.name == "create" and rest and rest[0].key == "branch":
         raise Fault("unknown_directive", "Use Git for branches. To create a file, quote the full path.")
@@ -25098,12 +24949,15 @@ def parse_args(spec, rest):
         for index, clause in enumerate(spec.clauses):
             length = sum(not isinstance(p, str) or not p.startswith("@") for p in parts(clause))
             if length <= len(rest):
-                value = match(clause, rest[-length:])
+                marks = [] if syntax is not None else None
+                value = match(clause, rest[-length:], syntax=marks)
                 if value is not None:
-                    options.append((length, -index, value))
+                    options.append((length, -index, value, marks))
         if not options:
             break
-        length, negative, value = max(options)
+        length, negative, value, marks = max(options)
+        if syntax is not None:
+            syntax.extend(marks)
         if value.keys() & args.keys():
             raise Fault("conflicting_clauses", "Use each clause only once.")
         if not (spec.name in ("read", "search") and "encoding" in value
@@ -25115,7 +24969,8 @@ def parse_args(spec, rest):
         rest = rest[:-length]
     reserved = file_words(spec.rules, spec.clauses)
     for rule in spec.rules:
-        fields = match(rule, rest, reserved, whole_source=spec.name == "copy" and rule == "{source:glob}")
+        fields = match(rule, rest, reserved, syntax=syntax,
+                       whole_source=spec.name == "copy" and rule == "{source:glob}")
         if fields is None:
             continue
         if fields.keys() & args.keys():
@@ -25457,6 +25312,14 @@ class Language:
                 answer = node[""], i + 1
         return answer
 
+    def argument_spec(self, spec, rest):
+        # On Windows, run FILE.py stays on the isolated Runner. A
+        # program name or executable uses exactly the launch policy.
+        if (spec.name == "run" and "launch windows" in self.by_name and rest and not rest[0].parameter
+                and Path(rest[0].text).suffix.casefold() in ("", ".exe", ".com", ".cmd", ".bat", ".js", ".cjs", ".mjs")):
+            return self.by_name["launch windows"]
+        return spec
+
     def complete(self, text):
         words = list(tokens(text, partial=True))
         last = max((i for i, w in enumerate(words) if w.key in LINKS), default=-1)
@@ -25587,11 +25450,7 @@ class Language:
                 rest = words[n:]
                 if parameters:
                     rest = parameter_tokens(rest, parameters)
-                # On Windows, run FILE.py stays on the isolated Runner. A
-                # program name or executable uses exactly the launch policy.
-                if (windows and spec.name == "run" and rest and not rest[0].parameter
-                        and Path(rest[0].text).suffix.casefold() in ("", ".exe", ".com", ".cmd", ".bat", ".js", ".cjs", ".mjs")):
-                    spec = self.by_name["launch windows"]
+                spec = self.argument_spec(spec, rest)
                 args = parse_args(spec, rest)
             except Fault as error:
                 error.fields.setdefault("span", span)

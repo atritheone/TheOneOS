@@ -21,6 +21,8 @@ from .screen import ENTER, ERASE, ESC, LEAVE, RESET, SCROLL, TEXT, Screen, safe,
 HINT = ESC + "[38;2;106;106;106m"
 RED = ESC + "[38;2;255;0;0m"
 BOLD = ESC + "[1m"
+# VT has no intermediate font weight. Soften bold for connectors.
+SEMIBOLD = BOLD + ESC + "[38;2;200;200;200m"
 NORMAL = ESC + "[22m"
 KEYS = {
     "[A": "up",
@@ -312,17 +314,6 @@ class Console:
                 return left[: token.start] + common, []
         return left, sorted(paths, key=str.casefold)
 
-    def heads(self, text):
-        language = self.ctx.language
-        words = list(tokens(text, partial=True))
-        start = 0
-        for i in range(len(words) + 1):
-            if i == len(words) or words[i].key in language.links:
-                spec, count = language.head(words[start:i])
-                if spec:
-                    yield words[start].start, words[start + count - 1].end
-                start = i + 1
-
     def draw(self, text, pos, *, final=False):
         # Horizontally scroll only the input while editing. Show the entire
         # original line in scrollback on Enter, even after a terminal resize.
@@ -345,12 +336,17 @@ class Console:
             hint = hint[:room]
             while width(hint) > room:
                 hint = hint[:-1]
-        styled = text[start:end]
-        with contextlib.suppress(Fault):
-            for a, b in reversed(list(self.heads(text))):
-                if a < end and b > start:
-                    a, b = max(a - start, 0), min(b, end) - start
-                    styled = styled[:a] + BOLD + styled[a:b] + NORMAL + styled[b:]
+        parts = []
+        for left, right, bold, semi in brick.promptstylespans(text, language=self.ctx.language, paths=False):
+            if right <= start or left >= end:
+                continue
+            part = text[max(start, left):min(end, right)]
+            if bold:
+                part = BOLD + part + NORMAL
+            elif semi:
+                part = SEMIBOLD + part + NORMAL + TEXT
+            parts.append(part)
+        styled = "".join(parts)
         line = ERASE + TEXT + "> " + styled + HINT + hint + RESET
         if final:
             self.output(line + "\r\n")
