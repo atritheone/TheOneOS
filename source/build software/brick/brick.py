@@ -7519,7 +7519,7 @@ def graphicstextselection(commands, x, y, text, selstart, selend, colour, fontpa
 
 
 def promptstylespans(text, *, language=None, match=None, paths=True):
-    """Style directive heads and chain connectors, optionally checking paths."""
+    """Style heads, grammar words and references. Keep literal data regular."""
     text = str(text)
     output = []
     cursor = 0
@@ -7535,29 +7535,17 @@ def promptstylespans(text, *, language=None, match=None, paths=True):
         previous = 0
         for segment, offset in splitchainpos(text):
             # The gap is exactly one unquoted link token. Leave newlines plain.
-            if previous < offset and text[previous:offset] != '\n':
+            link = text[previous:offset].casefold()
+            if link and link != '\n':
                 add(previous, offset, semibold=True)
             previous = offset + len(segment)
             if not segment.strip():
                 continue
 
-            words = list(tokens(segment, partial=True, comparisons=True))
             active = language or brickengine().ctx.language
-            spec, count = active.head(words)
-            if not spec:
-                continue
-            add(offset + words[0].start, offset + words[count - 1].end, bold=True)
-            rest = words[count:]
-            if not rest:
-                continue
-
-            spec = active.argument_spec(spec, rest)
-            ranges = syntaxbounds(spec, rest)
-            if paths:
-                ranges.extend(semiboldbounds(segment, language, match))
-            for left, right in sorted(ranges):
+            for left, right, bold in segmentstyles(segment, active, link, match, paths):
                 if cursor <= offset + left < offset + right <= previous:
-                    add(offset + left, offset + right, semibold=True)
+                    add(offset + left, offset + right, bold=bold, semibold=not bold)
     except Fault:
         # While editing, the rest of the input may be incomplete.
         pass
@@ -7565,6 +7553,64 @@ def promptstylespans(text, *, language=None, match=None, paths=True):
     if cursor < len(text):
         output.append((cursor, len(text), False, False))
     return output
+
+
+def segmentstyles(segment, language, link, match, paths):
+    """Map the parsed roles back to the user's spelling, including aliases."""
+    source = list(tokens(segment, partial=True, comparisons=True))
+    windows = "read context for" in language.by_name
+    words = source
+    suffix = []
+    if windows:
+        # Compound projections replace a trailing phrase with generated steps.
+        # Style the original clause, never the generated words or their spans.
+        expanded = compound_words(source)
+        if expanded is not source and expanded and expanded[0] is source[0]:
+            prefix = 0
+            for original, replacement in zip(source, expanded):
+                if original is not replacement:
+                    break
+                prefix += 1
+            words = source[:prefix]
+            suffix = source[prefix:]
+        words = inspection_words(words)
+    if language.value_prefix(words):
+        yield words[0].start, words[0].end, True
+        yield words[1].start, words[1].end, False
+        words = words[2:]
+        link = "then"
+    if not words:
+        return
+    if link == "then":
+        if words[0].key == "show" and len(words) > 1 and not language.head(words)[0]:
+            words = [Token("keep", words[0].start, words[0].end), *words[1:]]
+        words = query_words(words, windows=windows)
+    spec, count = language.head(words)
+    if not spec:
+        return
+
+    # A shorthand may move a keyword into the head. Keep intervening data
+    # outside bold text, e.g. "summarize count by department".
+    start, end = words[0].start, words[0].end
+    ranges = []
+    for word in words[1:count]:
+        if word.start >= end and segment[end:word.start].strip():
+            ranges.append((word.start, word.end))
+        else:
+            end = max(end, word.end)
+    yield start, end, True
+    rest = words[count:]
+    if rest:
+        spec = language.argument_spec(spec, rest)
+        marked = syntaxbounds(spec, rest)
+        if marked is None:
+            marked = partialbounds(spec, rest)
+            if paths:
+                marked.extend(semiboldbounds(segment, language, match))
+        ranges.extend(marked)
+    ranges.extend((w.start, w.end) for w in suffix if w.key)
+    for left, right in sorted(ranges):
+        yield left, right, False
 
 
 def graphicspromptspans(text):
@@ -11885,20 +11931,94 @@ def findsplitexisting(tokens, want, match=None):
         return None
 
 
+# The slot, not the spelling of an operand, determines its emphasis.
+# A numeric process ID is a reference. A timeout or line number is data.
+REFERENCE_KINDS = frozenset(("path", "glob", "paths", "name", "field", "column", "operator"))
+REFERENCE_SLOTS = frozenset("""
+    target source_job pid drive event tool cwd path child destination left right input output errors
+    field fields names symbol symbols module software recipe driver service channel provider namespace
+    key variable url kind zone category
+""".split())
+LEGACY_REFERENCES = frozenset("""
+    component file software id name target pid|name|%order host interface area/city
+""".split()) | {"media file", "image file", "original tier"}
+
+
+def reference_slot(pattern, key, kind):
+    if key == "new":
+        # New field names identify columns. Replacement text is literal.
+        return ["old", "word"] not in pattern
+    if key == "value":
+        # A registry value selector names a resource. Assigned values are data.
+        return pattern[0] == "value"
+    return kind in REFERENCE_KINDS or key in REFERENCE_SLOTS
+
+
+def metric_marks(words):
+    """Mark aggregate names and fields without promoting predicate values."""
+    start = 0
+    conditional = False
+    for i in range(len(words) + 1):
+        if i < len(words) and words[i].key != "and":
+            continue
+        group = words[start:i]
+        if i < len(words):
+            yield words[i]
+        start = i + 1
+        if not group:
+            continue
+        if group[0].key == "count" or group[0].key in MEASURE_OPS:
+            conditional = [w.key for w in group[:2]] == ["count", "where"]
+            if conditional:
+                yield from group[:2]
+                group = group[2:]
+        if conditional:
+            marks = []
+            match("{field:field} {operator:operator} {value:text}", group, syntax=marks)
+            yield from marks
+        else:
+            yield from group
+
+
+def argument_marks(pattern, key, kind, chunk):
+    if key == "metrics":
+        yield from metric_marks(chunk)
+    elif reference_slot(pattern, key, kind):
+        yield from chunk
+    elif kind == "fields":
+        # Separators in lists of positions or literal group values.
+        yield from (word for word in chunk if word.key == "and")
+
+
 def syntaxbounds(spec, rest):
-    """Use grammar positions, never a keyword search through literal arguments."""
-    spans = []
-    if spec.name in ("launch windows", "pipe to", "run", "find windows tool"):
-        spans.append((rest[0].start, rest[0].end))
+    """Return ranges from the matched grammar, or None for incomplete input."""
+    if spec.legacy:
+        form = legacy_form(spec.legacy, [w.text for w in rest])
+        if form is None:
+            return None
+        return [(w.start, w.end) for slot, w in zip(form, rest)
+                if not slot.startswith("<") or choices(slot) or slot[1:-1] in LEGACY_REFERENCES]
     marks = []
     try:
         parse_args(spec, rest, syntax=marks)
     except Fault:
-        # Keep the program visible while its argument list is being typed.
-        if len(rest) == 2 and rest[1].key == "with" and spec.name in ("launch windows", "pipe to"):
-            spans.append((rest[1].start, rest[1].end))
-    else:
-        spans.extend((word.start, word.end) for word in marks)
+        return None
+    # A shorthand can map multiple tokens onto one source range. If a
+    # literal shares it (e.g. 1-2 expands to 1 to 2), the literal wins.
+    marked = set(marks)
+    plain = {(w.start, w.end) for w in rest if w not in marked}
+    return [(w.start, w.end) for w in marks if (w.start, w.end) not in plain]
+
+
+def partialbounds(spec, rest):
+    """Keep unambiguous references visible while the next clause is unfinished."""
+    rules = [parts(rule) for rule in spec.rules if rule]
+    if not rules or not all(isinstance(rule[0], list) and reference_slot(rule, *rule[0])
+                            for rule in rules):
+        return []
+    spans = [(rest[0].start, rest[0].end)]
+    if len(rest) == 2 and any(len(rule) > 1 and rule[1] == rest[1].key for rule in rules):
+        spans.append((rest[1].start, rest[1].end))
     return spans
 
 
@@ -23128,7 +23248,7 @@ def choices(label):
     return label[1:-1].split(" or ") if label.startswith("<") and " or " in label else []
 
 
-def legacy_accepts(spec, args):
+def legacy_form(spec, args):
     for form in legacy_forms(spec):
         if len(form) != len(args):
             continue
@@ -23145,8 +23265,12 @@ def legacy_accepts(spec, args):
             ):
                 break
         else:
-            return True
-    return False
+            return form
+    return None
+
+
+def legacy_accepts(spec, args):
+    return legacy_form(spec, args) is not None
 
 
 def examples(spec):
@@ -24741,10 +24865,7 @@ def match(rule, words, reserved=(), *, whole_source=False, syntax=None):
                 extra["it"] = True
             next_marks = marks
             if syntax is not None:
-                if kind == "operator":
-                    next_marks += tuple(chunk)
-                elif kind in ("fields", "paths"):
-                    next_marks += tuple(w for w in chunk if w.key == "and")
+                next_marks += tuple(argument_marks(pattern, key, kind, chunk))
             walk(index + 1, end, {**fields, key: val, **extra}, next_marks)
             if len(answers) > 1:
                 raise Fault("ambiguous_arguments", "Quote each operand containing connector words.")
@@ -25312,6 +25433,16 @@ class Language:
                 answer = node[""], i + 1
         return answer
 
+    def value_prefix(self, words):
+        """A saved value can precede a second directive without a chain link."""
+        if len(words) < 2 or words[0].key != "from":
+            return False
+        if "from" in self.by_name and len(words) >= 3 and (
+                [w.key for w in words[1:3]] == ["last", "result"] or words[1].key == "request"
+                or [w.key for w in words[2:4]] == ["if", "current"]):
+            return False
+        return len(words) >= 3 or words[1].key not in ("last", "request")
+
     def argument_spec(self, spec, rest):
         # On Windows, run FILE.py stays on the isolated Runner. A
         # program name or executable uses exactly the launch policy.
@@ -25405,11 +25536,7 @@ class Language:
                 words = inspection_words(words)
             if link == "then" and words[0].key == "show" and len(words) > 1 and not self.head(words)[0]:
                 words = [Token("keep", words[0].start, words[0].end), *words[1:]]
-            reuse = ("from" in self.by_name and len(words) >= 3 and (
-                [w.key for w in words[1:3]] == ["last", "result"] or words[1].key == "request"
-                or [w.key for w in words[2:4]] == ["if", "current"]))
-            if (words[0].key == "from" and not reuse
-                    and (len(words) >= 3 or len(words) == 2 and words[1].key not in ("last", "request"))):
+            if self.value_prefix(words):
                 if link not in ("start", "also", ";") or words[1].parameter:
                     raise Fault("invalid_arguments")
                 source = self.by_name["show value"]
