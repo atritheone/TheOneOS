@@ -30,13 +30,18 @@ MCP_LINE = 3 * 1024 * 1024
 OVERLONG = object()
 
 # Cache only the static panel. Turn data is fetched separately over MCP.
-COMMAND_URI = "ui://lintel/history-v1.html"
+COMMAND_URI = "ui://lintel/history-v2.html"
 PANEL_RULE = ("When resuming Brick after a visible assistant reply, progress update or another tool, "
               "set newPanel=true on the next call only.")
 # Codex reopens saved calls by their original URI. Advertise only the
 # current panel, but keep serving every previously shipped address.
-COMMAND_VIEWS = {COMMAND_URI, *(f"ui://lintel/command-v{v}.html" for v in range(1, 6))}
+COMMAND_VIEWS = {COMMAND_URI, "ui://lintel/history-v1.html", *(f"ui://lintel/command-v{v}.html" for v in range(1, 6))}
 COMMAND_MIME = "text/html;profile=mcp-app"
+COMMAND_UI = {
+    "prefersBorder": False,
+    "permissions": {"clipboardWrite": {}},
+    "csp": {"connectDomains": [], "resourceDomains": []},
+}
 
 
 def command_view(uri):
@@ -46,7 +51,7 @@ def command_view(uri):
         "text": Path(__file__).with_name("command.html").read_text(encoding="utf-8"),
         "_meta": {
             "openai/widgetHeightHint": 28,  # Match the collapsed row before the app initializes.
-            "ui": {"prefersBorder": False, "csp": {"connectDomains": [], "resourceDomains": []}},
+            "ui": COMMAND_UI,
         },
     }
 
@@ -1255,7 +1260,8 @@ class Server:
                     packet["error"] = {"code": -32600, "message": "Initialize first"}
                 elif self.history and method == "resources/list":
                     packet["result"] = {"resources": [
-                        {"uri": COMMAND_URI, "name": "Brick command history", "mimeType": COMMAND_MIME}
+                        {"uri": COMMAND_URI, "name": "Brick command history", "mimeType": COMMAND_MIME,
+                         "_meta": {"ui": COMMAND_UI}}
                     ]}
                 elif self.history and method == "resources/templates/list":
                     packet["result"] = {"resourceTemplates": []}

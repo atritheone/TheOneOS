@@ -29,7 +29,7 @@
     flex: 1; min-width: 0; padding-block: 3px; white-space: pre-wrap; overflow-wrap: anywhere; user-select: text }
   code b { font-weight: 700 }
   code .argument { font-weight: 600 }
-  button { flex: none; padding: 0 5px; color: inherit; background: transparent; border: 1px solid var(--line);
+  button { user-select: none; flex: none; padding: 0 5px; color: inherit; background: transparent; border: 1px solid var(--line);
     border-radius: 5px; font: 10px/18px system-ui; white-space: nowrap; cursor: pointer }
   button:hover { background: var(--wash) }
   button[aria-expanded] { border-color: transparent }
@@ -95,6 +95,16 @@
     header { flex-wrap: wrap }
     code { flex-basis: calc(100% - 18px) }
   }
+  #context, #feedback { position: fixed; z-index: 2; margin: 0; background: Canvas; color: CanvasText;
+    border: 1px solid var(--line); border-radius: 6px; box-shadow: 0 3px 12px #0003; user-select: none }
+  #feedback { top: 2px; right: 5px; padding: 2px 8px; pointer-events: none }
+  #context { padding: 3px; width: min(168px, 100vw); max-height: 100vh; overflow: auto }
+  #context button { display: flex; justify-content: space-between; align-items: center; width: 100%;
+    font-size: 11px; line-height: 23px; padding: 0 8px; border: none; border-radius: 3px }
+  #context button:is(:hover,:focus) { background: var(--wash); outline: none }
+  #context button:focus-visible { outline: 1px solid currentColor; outline-offset: -1px }
+  #context kbd { font: 10px system-ui; opacity: .7 }
+  .transfer { position: fixed; left: 0; top: 0; width: 1px; height: 1px; opacity: 0; pointer-events: none }
 </style>
 </head>
 <body>
@@ -102,6 +112,8 @@
   <div id="entries"></div>
   <div id="notice" role="status" hidden></div>
 </main>
+<menu id="context" role="menu" aria-label="Copy and selection" hidden></menu>
+<div id="feedback" role="status" hidden></div>
 <script>
   const panel = document.querySelector('main');
   const entries = document.getElementById('entries'), notice = document.getElementById('notice');
@@ -115,7 +127,8 @@
 
   function layout() {
     if (!ready || disposed) return;
-    const next = panel.offsetHeight;
+    // A collapsed row only needs extra space while its menu is open.
+    const next = Math.max(panel.offsetHeight, menu.hidden ? 0 : menu.scrollHeight + 2);
     if (next && next !== height) {
       height = next;
       send({ method: 'ui/notifications/size-changed', params: { height } });
@@ -466,6 +479,155 @@
     return line.startsWith('+') ? 'add' : line.startsWith('-') ? 'remove' : '';
   }
 
+  const menu = document.getElementById('context');
+  const feedback = document.getElementById('feedback');
+  let feedbackTimer, returnFocus, anchor, menuRange;
+
+  function restoreSelection(range) {
+    const selection = getSelection();
+    selection.removeAllRanges();
+    if (range) selection.addRange(range);
+  }
+
+  // Some embedded hosts expose Clipboard but decline writes. Use the browser's
+  // copy action during the gesture, preserving the selection and scroll position.
+  function copyAction(text) {
+    const focus = document.activeElement, selection = getSelection();
+    const range = selection.rangeCount ? selection.getRangeAt(0).cloneRange() : null;
+    const field = element('textarea');
+    field.readOnly = true;
+    field.className = 'transfer';
+    field.value = text;
+    document.body.append(field);
+    try {
+      field.focus({preventScroll:true});
+      field.select();
+      return document.execCommand('copy');
+    } finally {
+      field.remove();
+      focus?.focus({preventScroll:true});
+      restoreSelection(range);
+    }
+  }
+
+  async function copyText(text) {
+    let copied = false;
+    try {
+      await navigator.clipboard.writeText(text);
+      copied = true;
+    } catch {
+      try { copied = copyAction(text); } catch { /* Host blocked both methods. */ }
+    }
+    clearTimeout(feedbackTimer);
+    feedback.textContent = copied ? 'Copied' : 'Copy blocked by host';
+    feedback.hidden = false;
+    feedbackTimer = setTimeout(() => { feedback.hidden = true; }, copied ? 1100 : 2500);
+  }
+
+  function selectedText() {
+    const selection = getSelection();
+    if (selection && !selection.isCollapsed && entries.contains(selection.anchorNode) &&
+        entries.contains(selection.focusNode)) return selection.toString();
+    return '';
+  }
+
+  function closeMenu(restore = true) {
+    if (menu.hidden) return;
+    menu.hidden = true;
+    menu.replaceChildren();
+    if (restore) returnFocus?.focus({preventScroll:true});
+    if (restore && menuRange) restoreSelection(menuRange);
+    returnFocus = anchor = menuRange = null;
+    layout();
+  }
+
+  function positionMenu() {
+    if (menu.hidden) return;
+    menu.style.left = Math.max(0, Math.min(anchor.x, innerWidth - menu.offsetWidth)) + 'px';
+    menu.style.top = Math.max(0, Math.min(anchor.y, innerHeight - menu.offsetHeight)) + 'px';
+  }
+
+  function focusItem(item) {
+    item.focus({preventScroll:true});
+    item.scrollIntoView?.({block:'nearest'});
+    if (menuRange) restoreSelection(menuRange);
+  }
+
+  function openMenu(event, target, entry) {
+    event.preventDefault();
+    closeMenu(false);
+    feedback.hidden = true;
+    const selection = selectedText();
+    menuRange = selection ? getSelection().getRangeAt(0).cloneRange() : null;
+    const output = target.classList.contains('result');
+    const rect = target.getBoundingClientRect();
+    anchor = event.clientX || event.clientY ? {x:event.clientX, y:event.clientY} : {x:rect.left, y:rect.top};
+    returnFocus = document.activeElement;
+    function item(label, action, shortcut) {
+      const button = element('button', label);
+      button.type = 'button';
+      button.tabIndex = -1;
+      button.setAttribute('role', 'menuitem');
+      if (shortcut) {
+        const key = element('kbd', shortcut);
+        key.setAttribute('aria-hidden', 'true');
+        button.append(key);
+      }
+      button.onclick = click => {
+        // The secondary click that opened the menu must never activate it.
+        if (click.button !== 0) return;
+        closeMenu();
+        action();
+      };
+      menu.append(button);
+    }
+    item('Copy', () => copyText(selection || (output ? entry.output : entry.directive)), 'Ctrl+C');
+    if (selection || output) item('Copy directive', () => copyText(entry.directive));
+    if ((selection || !output) && entry.output) item('Copy output', () => copyText(entry.output));
+    item('Select all', () => getSelection().selectAllChildren(target), 'Ctrl+A');
+    menu.hidden = false;
+    layout();
+    positionMenu();
+    focusItem(menu.firstElementChild);
+    // The host applies size notifications asynchronously.
+    requestAnimationFrame(positionMenu);
+  }
+
+  document.addEventListener('keydown', event => {
+    const key = event.key;
+    const shortcut = (event.ctrlKey || event.metaKey) && !event.altKey && !event.shiftKey;
+    if (!menu.hidden) {
+      const items = Array.from(menu.children), i = items.indexOf(document.activeElement);
+      if (key === 'Escape' || key === 'Tab') closeMenu();
+      else if (shortcut && key.toLowerCase() === 'c') items[0].click();
+      else if (shortcut && key.toLowerCase() === 'a') items.at(-1).click();
+      else if (key === 'ArrowUp' || key === 'ArrowDown' || key === 'Home' || key === 'End') {
+        const next = key === 'Home' ? 0 : key === 'End' ? -1 :
+          (i + (key === 'ArrowDown' ? 1 : -1) + items.length) % items.length;
+        focusItem(items.at(next));
+      } else return;
+    } else if (key === 'ContextMenu' || (event.shiftKey && key === 'F10')) {
+      const target = getSelection()?.anchorNode?.parentElement?.closest('code,.result') ||
+        document.activeElement?.closest('article')?.querySelector('code');
+      if (!target) return;
+      target.dispatchEvent(new MouseEvent('contextmenu', {bubbles:true, cancelable:true}));
+    } else if (shortcut && (key.toLowerCase() === 'c' || key === 'Insert')) {
+      const text = selectedText();
+      if (!text) return;
+      copyText(text);
+    } else return;
+    event.preventDefault();
+    event.stopPropagation();
+  }, true);
+  menu.onmousedown = event => event.preventDefault();
+  menu.oncontextmenu = event => event.preventDefault();
+  document.addEventListener('pointerdown', event => {
+    if (!menu.contains(event.target)) closeMenu(false);
+  }, true);
+  window.addEventListener('resize', positionMenu);
+  window.addEventListener('blur', () => closeMenu(false));
+  panel.addEventListener('scroll', () => closeMenu(false));
+
   function row(number) {
     const article = element('article'), header = element('header'), code = element('code');
     const status = element('strong'), output = element('div'), copy = element('button', 'Copy');
@@ -522,24 +684,11 @@
       layout();
     };
 
-    function copyControl(button, target, value) {
-      const label = button.textContent;
-      let timer;
-      button.onclick = async () => {
-        try {
-          await navigator.clipboard.writeText(value());
-          button.textContent = 'Copied';
-        } catch {
-          if (target === output && !raw && !plain.hidden) plain.click();
-          window.getSelection().selectAllChildren(target);
-          button.textContent = 'Selected';
-        }
-        clearTimeout(timer);
-        timer = setTimeout(() => { button.textContent = label; }, 1600);
-      };
-    }
-    copyControl(copy, code, () => code.textContent);
-    copyControl(copyOutput, output, () => current.output);
+    copy.onclick = event => { if (event.button === 0) copyText(current.directive); };
+    copyOutput.onclick = event => { if (event.button === 0) copyText(current.output); };
+    article.oncontextmenu = event => {
+      openMenu(event, current.output && output.contains(event.target) ? output : code, current);
+    };
     taller.onclick = () => {
       taller.textContent = article.classList.toggle('tall') ? 'Shorter' : 'Taller';
       layout();
@@ -721,6 +870,8 @@
         break;
       case 'ui/resource-teardown':
         disposed = true;
+        closeMenu(false);
+        clearTimeout(feedbackTimer);
         clearTimeout(timer);
         clearTimeout(timeout);
         size.disconnect();
@@ -732,7 +883,7 @@
 
   if (window.parent !== window) {
     send({ id: 1, method: 'ui/initialize', params: {
-      protocolVersion: '2026-01-26', appInfo: { name: 'Lintel', version: '2.2.0' }, appCapabilities: {}
+      protocolVersion: '2026-01-26', appInfo: { name: 'Lintel', version: '2.3.0' }, appCapabilities: {}
     } });
   }
 </script>
