@@ -5,6 +5,8 @@ description: Use Lintel for shell commands and explicit Brick requests. Keep Cod
 
 Keep using Codex's dedicated tools for file edits, search, reads and other tasks they support. Use Git directly. Apply the Lintel preference only when a shell is needed or the user asks for Brick.
 
+When asked to open or change Lintel plugin settings, call `settings` with no arguments if available. Let the user review and save in the panel.
+
 For shell work, prefer a direct Brick directive or launch the actual executable with literal arguments. Run an existing script by path. Avoid wrapping routine operations in Python, Node or another shell. Use an inline script only for logic the available tools cannot express directly. Keep it focused and explain its purpose briefly.
 
 If the server requests aliases, use the shortest registered alias for each directive, including in chains. Examples include `t`, `ct`, `ot`, `s`, `r`, `od` and `sops`. Keep arguments literal. Otherwise use the usual names.

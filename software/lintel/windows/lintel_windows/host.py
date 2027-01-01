@@ -764,7 +764,8 @@ def run(drives, current, args, channel, language=None):
             args.remove(jobs[0])
         allow_writes = host_managed or "--allow-writes" in args
         allow_tests = host_managed or "--allow-tests" in args
-        options = [x for x in args[1:] if x not in ("--allow-writes", "--allow-tests", "--host-managed", "--inline-panel")]
+        options = [x for x in args[1:] if x not in ("--allow-writes", "--allow-tests", "--host-managed",
+                                                    "--inline-panel", "--plugin-settings")]
         if len(set(args)) != len(args) or options not in ([], ["--compact"], ["--auto"]):
             raise Fault("invalid_arguments", "Use --mcp [--auto|--compact] [--allow-writes] [--allow-tests] "
                         "[--exec=MODE] [--background-seconds=N] [--max-jobs=N] [--aliases] [--inline-panel]")
@@ -800,7 +801,8 @@ def run(drives, current, args, channel, language=None):
 
             return serve(engine, options[0][2:] if options else "brief",
                          allow_writes=allow_writes, allow_tests=allow_tests, execution=execution,
-                         host_managed=host_managed, inline_panel="--inline-panel" in args)
+                         host_managed=host_managed, inline_panel="--inline-panel" in args,
+                         plugin_settings="--plugin-settings" in args)
         if mode == "session":
             from .mcp import Session
 

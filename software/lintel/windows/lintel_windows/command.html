@@ -109,6 +109,48 @@
   #context button:focus-visible { outline: 1px solid currentColor; outline-offset: -1px }
   #context kbd { font: 10px system-ui; opacity: .7 }
   .transfer { position: fixed; left: 0; top: 0; width: 1px; height: 1px; opacity: 0; pointer-events: none }
+  .gear { padding: 3px; border: none; line-height: 0; opacity: .75 }
+  .gear:hover, .gear:focus-visible { opacity: 1 }
+  article:not(:last-child) .gear { display: none }
+  #prefs { padding: 12px 14px; font: 12px/1.45 system-ui, sans-serif; max-height: 510px;
+    overflow: auto; scrollbar-width: thin; border: 1px solid var(--line); border-radius: 12px }
+  #prefs h2 { margin: 0; font-size: 14px; font-weight: 650 }
+  #prefs fieldset { padding: 0; margin: 0; min-width: 0; border: none }
+  #prefs label, #prefs footer, #prefs .title { display: flex; gap: 10px; justify-content: space-between;
+    align-items: center; padding-block: 9px }
+  #prefs .title { padding: 0 0 8px }
+  #prefs label, #prefs details, #prefs footer { border-top: 1px solid var(--line) }
+  #prefs label { font-weight: 550 }
+  #prefs small { display: block; font-size: 11px; font-weight: 400; opacity: .75; margin-top: 1px }
+  #prefs select, #prefs input[type=number], #prefs button { color: inherit; background: transparent;
+    font: inherit; border: 1px solid var(--line); border-radius: 7px; padding: 5px 8px }
+  #prefs select, #prefs input[type=number] { max-width: 100%; font-weight: 400; background: Canvas }
+  #prefs input[type=number] { width: 90px }
+  #prefs input[role=switch] { appearance: none; flex: none; margin: 0; border-radius: 12px;
+    padding: 2px; width: 31px; height: 18px; background: color-mix(in srgb, CanvasText 35%, Canvas); cursor: pointer }
+  #prefs input[role=switch]::before { content: ''; display: block; background: Canvas; border-radius: 50%;
+    width: 14px; height: 14px }
+  #prefs input[role=switch]:checked { background: CanvasText }
+  #prefs input[role=switch]:checked::before { transform: translateX(13px) }
+  #prefs :disabled { opacity: .45; cursor: default }
+  #prefs summary { padding-block: 9px; font-weight: 550; cursor: pointer }
+  #prefs footer { justify-content: flex-end; flex-wrap: wrap; gap: 6px; padding-bottom: 0 }
+  #prefs button:hover:enabled { background: var(--wash) }
+  #prefs #defaults, #prefs #reload { border: none }
+  #prefs #defaults { margin-right: auto }
+  #prefs #save { background: CanvasText; color: Canvas; font-weight: 600; padding-inline: 15px }
+  #prefs #save:hover:enabled { opacity: .85 }
+  #prefs-note { margin: 0; padding: 5px 0 10px; overflow-wrap: anywhere }
+  #prefs-note[data-error=true] { color: var(--error-red) }
+  @media (max-width: 400px) {
+    #prefs { padding: 9px }
+    #prefs label:has(select) { flex-wrap: wrap; gap: 5px }
+    #prefs select { width: 100% }
+  }
+  @media (forced-colors: active) {
+    #prefs input[role=switch] { appearance: auto }
+    #prefs input[role=switch]::before { display: none }
+  }
 </style>
 </head>
 <body>
@@ -116,10 +158,47 @@
   <div id="entries"></div>
   <div id="notice" role="status" hidden></div>
 </main>
+<template id="gear">
+  <button type="button" class="gear" title="Lintel settings" aria-label="Open Lintel settings">
+    <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor"
+         stroke-width="1.8" stroke-linejoin="round" aria-hidden="true">
+      <path d="M10 2h4l.6 2.6 1.8.8 2.3-1.4 2.8 2.8-1.4 2.3.7 1.7 2.2.5v3.4l-2.2.5-.7 1.7 1.4 2.3-2.8 2.8-2.3-1.4-1.8.8L14 24h-4l-.6-2.6-1.8-.8L5.3 22l-2.8-2.8 1.4-2.3-.7-1.7L1 14.7v-3.4l2.2-.5.7-1.7-1.4-2.3L5.3 4l2.3 1.4 1.8-.8Z" transform="translate(1.2 .3) scale(.9)"/>
+      <circle cx="12" cy="12" r="3.6"/>
+    </svg>
+  </button>
+</template>
+<form id="prefs" aria-labelledby="prefs-title" hidden>
+  <div class="title"><h2 id="prefs-title" tabindex="-1">Lintel settings</h2>
+    <button id="reload" type="button">Reload</button></div>
+  <fieldset id="options" disabled hidden>
+    <label><span>Brick directives<small>How Codex writes shell commands.</small></span>
+      <select name="aliases"><option value="false">Full directives</option><option value="true">Shortest aliases</option></select>
+    </label>
+    <label><span>Inline history<small>Keep directives, inputs and outputs in protected local history. They can contain sensitive data.</small></span>
+      <input name="inline_panel" type="checkbox" role="switch"></label>
+    <label><span>Prefer Lintel for shell operations<small id="shell-note">Update the Lintel section in AGENTS.md. Keep built-in tools and use Git directly.</small></span>
+      <input name="prefer_lintel" type="checkbox" role="switch"></label>
+    <details><summary>Advanced</summary>
+      <label><span>Background time limit<small>600 to 86,400 seconds per job</small></span>
+        <input name="background_seconds" type="number" required min="600" max="86400"></label>
+      <label><span>Concurrent jobs<small>1 to 64 per connection</small></span>
+        <input name="max_jobs" type="number" required min="1" max="64"></label>
+    </details>
+  </fieldset>
+  <p id="prefs-note" role="status"></p>
+  <footer>
+    <button id="defaults" type="button" disabled>Restore defaults</button>
+    <button id="cancel" type="button">Cancel</button>
+    <button id="save" type="submit" disabled>Save</button>
+  </footer>
+</form>
 <menu id="context" role="menu" aria-label="Copy and selection" hidden></menu>
 <div id="feedback" role="status" hidden></div>
 <script>
   const panel = document.querySelector('main');
+  const prefs = document.getElementById('prefs');
+  const standalone = document.body.dataset.view === 'settings';
+  if (standalone) panel.hidden = true;
   const entries = document.getElementById('entries'), notice = document.getElementById('notice');
   let ready = false, disposed = false, visible = true, height = 0;
   let historyURI, cursor = 0, running, closed = false, fallback, preview;
@@ -132,7 +211,7 @@
   function layout() {
     if (!ready || disposed) return;
     // A collapsed row only needs extra space while its menu is open.
-    const next = Math.max(panel.offsetHeight, menu.hidden ? 0 : menu.scrollHeight + 2);
+    const next = Math.max(panel.offsetHeight, prefs.offsetHeight, menu.hidden ? 0 : menu.scrollHeight + 2);
     if (next && next !== height) {
       height = next;
       send({ method: 'ui/notifications/size-changed', params: { height } });
@@ -143,6 +222,7 @@
   const size = new ResizeObserver(layout);
   size.observe(panel);
   size.observe(entries);
+  size.observe(prefs);
   panel.onscroll = () => {
     follow = !entries.querySelector('.open') && panel.scrollHeight - panel.clientHeight - panel.scrollTop < 4;
   };
@@ -697,6 +777,11 @@
     copyInput.setAttribute('aria-label', 'Copy input for directive ' + number);
     inputBox.append(copyInput, inputText);
     header.append(code, status, copy, copyOutput, plain, taller, inputToggle, toggle);
+    if (document.body.dataset.view === 'history') {
+      const gear = document.getElementById('gear').content.firstElementChild.cloneNode(true);
+      gear.onclick = () => openSettings();
+      header.append(gear);
+    }
     article.append(header, inputBox, output);
     entries.append(article);
     let current, raw = false, rendered = false, inputValue, request = 0;
@@ -868,6 +953,145 @@
   }
 
   function resume() { idle = 0; schedule(0); }
+
+  // Read only on demand. Keep drafts in this panel until the user submits.
+  const options = document.getElementById('options'), note = document.getElementById('prefs-note');
+  const save = document.getElementById('save'), cancel = document.getElementById('cancel');
+  const reload = document.getElementById('reload'), defaults = document.getElementById('defaults');
+  const shellNote = document.getElementById('shell-note'), originalNote = shellNote.textContent;
+  const fields = prefs.elements;
+  let saved, requestPrefs, busy = false;
+
+  function settingsRequest(method, params) {
+    return new Promise((resolve, reject) => {
+      const id = ++serial;
+      const deadline = setTimeout(() => requestPrefs?.finish(), method === 'tools/call' ? 120000 : 15000);
+      requestPrefs = {id, finish(result) {
+        clearTimeout(deadline);
+        requestPrefs = null;
+        if (result) resolve(result);
+        else reject(Error('Lintel did not respond.'));
+      }};
+      send({id, method, params});
+    });
+  }
+
+  function draft() {
+    return {aliases: fields.aliases.value === 'true', inline_panel: fields.inline_panel.checked,
+      prefer_lintel: fields.prefer_lintel.checked, background_seconds: fields.background_seconds.valueAsNumber,
+      max_jobs: fields.max_jobs.valueAsNumber};
+  }
+
+  function fill(values) {
+    fields.aliases.value = String(values.aliases);
+    fields.inline_panel.checked = values.inline_panel;
+    fields.prefer_lintel.checked = saved.locked ? saved.values.prefer_lintel : values.prefer_lintel;
+    fields.background_seconds.value = values.background_seconds;
+    fields.max_jobs.value = values.max_jobs;
+  }
+
+  function controls() {
+    const dirty = saved && Object.entries(draft()).some(([key, value]) => saved.values[key] !== value);
+    options.disabled = defaults.disabled = busy || !saved;
+    save.disabled = busy || !dirty;
+    reload.disabled = busy;
+    cancel.disabled = busy && !options.hidden;
+    cancel.textContent = dirty ? 'Cancel' : standalone ? 'Done' : 'Back';
+    prefs.setAttribute('aria-busy', String(busy));
+  }
+
+  function report(text, error = false) {
+    note.textContent = text;
+    note.hidden = !text;
+    note.dataset.error = String(error);
+    controls();
+    layout();
+  }
+
+  async function openSettings(message = '') {
+    if (busy) return;
+    const opening = prefs.hidden;
+    prefs.hidden = false;
+    panel.hidden = true;
+    busy = true;
+    saved = null;
+    report('Loading settings…');
+    if (opening && !standalone) document.getElementById('prefs-title').focus({preventScroll:true});
+    try {
+      const result = await settingsRequest('resources/read', {uri: 'lintel://settings/current'});
+      const state = JSON.parse(result.contents[0].text);
+      if (!state.revision || !state.values || !state.defaults) throw Error();
+      saved = state;
+      fill(state.values);
+      fields.prefer_lintel.disabled = state.locked;
+      shellNote.textContent = state.locked ? 'Custom instructions preserved. Review AGENTS.md to change this preference.'
+        : state.override ? 'AGENTS.override.md may override your global AGENTS.md.' : originalNote;
+      options.hidden = false;
+      busy = false;
+      report(message);
+    } catch {
+      busy = false;
+      if (prefs.hidden || disposed) return;
+      options.hidden = true;
+      report((message ? message + ' ' : '') + 'Settings unavailable. Reconnect Lintel and reload, or run lintel --codex --check.', true);
+    }
+  }
+
+  function closeSettings() {
+    if (cancel.disabled) return;
+    prefs.hidden = true;
+    requestPrefs?.finish();
+    saved = null;
+    options.hidden = true;
+    prefs.querySelector('details').open = false;
+    panel.hidden = false;
+    if (standalone) {
+      const reopen = element('button', 'Open Lintel settings');
+      reopen.onclick = () => openSettings();
+      notice.replaceChildren(reopen);
+      notice.hidden = false;
+      reopen.focus({preventScroll:true});
+    } else {
+      entries.querySelector('article:last-child .gear')?.focus({preventScroll:true});
+      resume();
+    }
+    layout();
+  }
+
+  reload.onclick = () => openSettings();
+  cancel.onclick = closeSettings;
+  prefs.onkeydown = event => { if (event.key === 'Escape') closeSettings(); };
+  prefs.oninput = () => report('');
+  prefs.addEventListener('invalid', () => { prefs.querySelector('details').open = true; }, true);
+  defaults.onclick = () => {
+    fill(saved.defaults);
+    report('Defaults selected. Review the changes and save to apply.');
+  };
+  prefs.onsubmit = async event => {
+    event.preventDefault();
+    if (save.disabled || !saved) return;
+    const values = draft();
+    const reconnect = Object.keys(values).some(k => k !== 'prefer_lintel' && values[k] !== saved.values[k]);
+    const hook = values.inline_panel && !saved.values.inline_panel;
+    busy = true;
+    report('Saving settings…');
+    try {
+      const result = await settingsRequest('tools/call',
+        {name: 'save_settings', arguments: {revision: saved.revision, values}});
+      busy = false;
+      if (result.isError || result.content?.[0]?.text !== 'Saved') {
+        report(result.content?.[0]?.text || 'Changes were declined. Reload to check your settings.', true);
+        return;
+      }
+      await openSettings((reconnect ? 'Saved. Restart Codex to apply the changes.' :
+        'Saved. Start a new chat to use the updated instructions.') +
+        (hook ? ' Review the Lintel hook in Codex for automatic panel breaks.' : ''));
+    } catch {
+      busy = false;
+      report('Save could not be confirmed. Reload to check your settings before trying again.', true);
+    }
+  };
+
   document.addEventListener('visibilitychange', resume);
   const visibility = new IntersectionObserver(([entry]) => {
     visible = entry.isIntersecting;
@@ -907,10 +1131,15 @@
       ready = true;
       theme(data.result.hostContext);
       send({method: 'ui/notifications/initialized', params: {}});
+      if (standalone) openSettings();
       layout();
       return;
     }
     if (!ready) return;
+    if (!data.method && requestPrefs && data.id === requestPrefs.id) {
+      requestPrefs.finish(data.result);
+      return;
+    }
     if (!data.method && inputReads.has(data.id)) {
       inputReads.get(data.id)(data.result?.contents?.[0]);
       return;
@@ -944,6 +1173,7 @@
         }
         break;
       case 'ui/notifications/tool-result': {
+        if (standalone) break;
         const uri = params._meta?.['lintel/history'] ?? window.openai?.toolResponseMetadata?.['lintel/history'];
         const output = (params.content || []).filter(item => item.type === 'text').map(item => item.text).join('\n');
         fallback = {directive: fallback?.directive || 'Brick', input: fallback?.input,
@@ -966,6 +1196,7 @@
         break;
       case 'ui/resource-teardown':
         disposed = true;
+        requestPrefs?.finish();
         for (const finish of inputReads.values()) finish();
         closeMenu(false);
         clearTimeout(feedbackTimer);

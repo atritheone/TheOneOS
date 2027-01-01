@@ -18,7 +18,9 @@
       "Write"
     ],
     "defaultPrompt": [
-      "Use Lintel to show my working folder and list its files."
+      "Open Lintel settings.",
+      "Show me how to use Lintel.",
+      "Explore available Brick directives with Lintel."
     ],
     "logo": "./assets/t1os-black.png",
     "logoDark": "./assets/t1os-white.png"

@@ -155,6 +155,10 @@ Import preserves history, rubbish, changes, receipts and local edits. Recheck st
 <details>
 <summary>Codex configuration and troubleshooting</summary>
 
+Ask **Open Lintel settings** or click the cog beside the latest directive in an inline panel. The same prompt is available on clients that show plugin suggestions. You can still ask for settings with inline history off.
+
+Choose full directives or aliases, turn inline history on or off, manage the Lintel section in `AGENTS.md`, or adjust job limits under **Advanced**. **Restore defaults** stages changes for review. Click **Save** to apply them. Restart Codex for connection changes or start a new chat for updated shell instructions. Access permissions stay unchanged.
+
 Run `lintel --codex --plugin` to refresh the local plugin. Setup registers a local marketplace under `CODEX_HOME/lintel-marketplace`, using the Codex CLI to install `lintel@The_One_OS`. Updates migrate `the_one_os` and `the-one-os` automatically. Set `LINTEL_CODEX` to the absolute path of `codex.exe` if detection fails. Migration checks the new package before retiring the managed standalone connection and skill. Custom connections and edited skills are preserved.
 
 - `lintel --codex --check` checks the server, registration and installed skill without changing settings.

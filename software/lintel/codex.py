@@ -17,7 +17,7 @@ HOST_ARGS = ["--local", "--mcp", "--auto", "--host-managed"]
 SKILL = Path(__file__).resolve().parent / "skills/lintel/SKILL.md"
 
 
-def probe(exe, hosted=False, aliases=False, inline_panel=False):
+def probe(exe, hosted=False, aliases=False, inline_panel=False, *, plugin=False):
     with tempfile.TemporaryDirectory(prefix="Lintel-Codex-") as folder:
         work = Path(folder) / "project"
         work.mkdir()
@@ -27,7 +27,8 @@ def probe(exe, hosted=False, aliases=False, inline_panel=False):
         env["LOCALAPPDATA"] = folder
         proc = subprocess.Popen(
             [exe, *(HOST_ARGS if hosted else SERVER_ARGS), *(["--aliases"] if aliases else []),
-             *(["--inline-panel"] if inline_panel else [])], cwd=work, env=env,
+             *(["--inline-panel"] if inline_panel else []), *(["--plugin-settings"] if plugin else [])],
+            cwd=work, env=env,
             stdin=subprocess.PIPE, stdout=subprocess.PIPE
         )
         try:
@@ -66,8 +67,14 @@ def probe(exe, hosted=False, aliases=False, inline_panel=False):
             )
             send("notifications/initialized", {}, None)
             tools = send("tools/list", {}, 2)["tools"]
-            if len(tools) != 1 or tools[0]["name"] != "brick" or tools[0]["annotations"]["readOnlyHint"]:
-                raise RuntimeError("Expected one write-capable Brick tool. Update Lintel first.")
+            expected = ["brick", "settings", "save_settings"] if plugin else ["brick"]
+            if [t["name"] for t in tools] != expected or tools[0]["annotations"]["readOnlyHint"]:
+                raise RuntimeError("Unexpected Lintel tools. Update Lintel first.")
+            if plugin:
+                if tools[2]["_meta"]["ui"]["visibility"] != ["app"]:
+                    raise RuntimeError("Settings writes must be panel-only.")
+                view = send("tools/call", {"name": "settings", "arguments": {}}, 20)
+                send("resources/read", {"uri": view["_meta"]["ui"]["resourceUri"]}, 21)
             if tools[0].get("_meta", {}).get("ui", {}).get("resourceUri"):
                 raise RuntimeError("Expected normal tool discovery. Update Lintel first.")
             if inline_panel:
@@ -595,7 +602,10 @@ def plugin_plan(codex, exe, target, settings, prefer, *, checking=False, test_ex
         direct = registration(exe, old, False, plugin_args=prior, plugin=install, **settings)
         server = tomllib.loads(direct.decode("utf-8-sig"))["mcp_servers"]["lintel"]
         active = server["args"]
-        probe(test_exe or exe, "--host-managed" in active, "--aliases" in active, "--inline-panel" in active)
+        if install:
+            active.append("--plugin-settings")
+        probe(test_exe or exe, "--host-managed" in active, "--aliases" in active, "--inline-panel" in active,
+              plugin=install)
         if install:
             files = plugin_files(server)
             files[RECEIPT] = plugin_stamp(files)
@@ -661,6 +671,74 @@ def plugin_plan(codex, exe, target, settings, prefer, *, checking=False, test_ex
                 except OSError:
                     pass
     return apply
+
+
+class PanelSettings:
+    """Read and update only this installed plugin's managed preferences."""
+
+    def __init__(self):
+        self.home = Path(os.environ.get("CODEX_HOME") or Path.home() / ".codex").resolve()
+        self.exe = Path(__file__).resolve().parents[2] / "bin/lintel.exe"
+        self.key = os.urandom(32)
+
+    def read(self):
+        config = contents(self.home / "config.toml")
+        market, entry = plugin_settings(config, MARKET)
+        root = self.home / "lintel-marketplace"
+        if (not market or not entry or entry.get("enabled") is False or market.get("source_type") != "local"
+                or Path(market.get("source", "").removeprefix("\\\\?\\")) != root.resolve()):
+            raise RuntimeError("Missing managed plugin")
+        files = plugin_snapshot(root)
+        server = json.loads(files[MCP_FILE])["mcpServers"]["lintel"]
+        flags = server["args"]
+        if Path(server["command"]) != self.exe or "--plugin-settings" not in flags:
+            raise RuntimeError("Different plugin installation")
+        hosted = "--host-managed" in flags
+        agents = contents(self.home / "AGENTS.md") or b""
+        try:
+            prefer = bool(shell_changes(self.home, False))
+            locked = not prefer and not shell_changes(self.home, True)
+        except (RuntimeError, ValueError):
+            prefer, locked = False, True
+        defaults = dict(aliases=False, inline_panel=True, prefer_lintel=False,
+                        background_seconds=86400 if hosted else 600, max_jobs=32 if hosted else 4)
+        values = dict(defaults, aliases="--aliases" in flags, inline_panel="--inline-panel" in flags,
+                      prefer_lintel=prefer)
+        for flag, field in (("--background-seconds=", "background_seconds"), ("--max-jobs=", "max_jobs")):
+            for arg in flags:
+                if arg.startswith(flag):
+                    values[field] = int(arg[len(flag):])
+        # Bind saves to this connection and the files this panel actually saw.
+        digest = hashlib.blake2s(key=self.key)
+        digest.update(files[RECEIPT] + stamp(config) + stamp(agents))
+        return dict(values=values, defaults=defaults, revision=digest.hexdigest(), locked=locked,
+                    override=(self.home / "AGENTS.override.md").is_file())
+
+    def save(self, revision, values):
+        state = self.read()
+        if state["revision"] != revision:
+            return "Settings changed or Lintel reconnected. Reload before saving."
+        if (not isinstance(values, dict) or values.keys() != state["values"].keys()
+                or any(type(values[k]) is not type(v) for k, v in state["values"].items())
+                or not 600 <= values["background_seconds"] <= 86400 or not 1 <= values["max_jobs"] <= 64):
+            raise ValueError("Invalid preferences")
+        changes = {k: v for k, v in values.items() if state["values"][k] != v}
+        prefer = changes.pop("prefer_lintel", None)
+        if prefer is not None and state["locked"]:
+            return "Review the custom Lintel section in AGENTS.md first."
+        if changes:
+            apply = plugin_plan(self.home, self.exe, "plugin", changes, prefer)
+            if self.read()["revision"] != revision:
+                return "Settings changed. Reload before saving."
+            apply()
+        elif prefer is not None:
+            edits = shell_changes(self.home, prefer)
+            if self.read()["revision"] != revision:
+                return "Settings changed. Reload before saving."
+            apply_changes(edits)
+        if self.read()["values"] != values:
+            return "Could not verify saved settings. Reload to check them."
+        return None
 
 
 def configure(exe, args):
