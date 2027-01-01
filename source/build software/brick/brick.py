@@ -23184,8 +23184,8 @@ SAMPLES = {
     "save bytes to": "save bytes to image.bin from input",
     "append bytes to": "append bytes to image.bin from input",
     "delete tier": "delete tier drafts as a preview",
-    "destroy": "destroy old.log permanently",
-    "destroy tier": "destroy tier drafts permanently",
+    "destroy": "destroy old.log",
+    "destroy tier": "destroy tier drafts",
     "empty": "empty permanently",
     "where": "list files then where size exceeds 10 megabytes",
     "omit": "list files then omit revision",
@@ -23769,6 +23769,9 @@ def usage(rule):
     )
 
 
+DESTROY = ("destroy", "destroy tier")
+
+
 @dataclass
 class Spec:
     name: str
@@ -23788,6 +23791,10 @@ class Spec:
     @property
     def id(self):
         return self.family + "." + self.name.replace(" ", "_")
+
+    @property
+    def requires_confirmation(self):
+        return self.effect == "irreversible" and self.name not in DESTROY
 
     def describe(self):
         def describe_rule(rule):
@@ -23815,7 +23822,7 @@ class Spec:
             errors.extend(("already_exists", "stale_revision", "recovery_required"))
         if self.name == "replace":
             errors.extend(("selection_required", "match_count", "syntax_error"))
-        if self.effect == "irreversible":
+        if self.requires_confirmation:
             requires.append("confirmation")
             errors.append("confirmation_required")
         if self.effect in ("write", "irreversible"):
@@ -24137,8 +24144,8 @@ def entries(original=(), *, windows=False):
         change(name, "{path:glob}")
     add("restore last deletion", effect="write")
     add("restore id", TARGET, ("to {destination:path}",), effect="write")
-    for name in ("destroy", "destroy tier"):
-        add(name, "{path:glob}", ("permanently @confirmed",), effect="irreversible")
+    for name in DESTROY:
+        add(name, "{path:glob}", effect="irreversible")
     add("empty", ("", "permanently @confirmed"), effect="irreversible")
     add("show changes in plan", TARGET)
     add("apply plan", TARGET, effect="write")
@@ -24894,6 +24901,9 @@ def shape(rule):
 def bind(spec, args):
     if not isinstance(args, dict):
         raise Fault("invalid_arguments")
+    if spec.name in DESTROY and args.get("confirmed") is True:
+        # Normalise typed calls saved with the former confirmation clause.
+        args = {key: value for key, value in args.items() if key != "confirmed"}
     if spec.legacy and "arguments" in args and not validate_syntax("words", args["arguments"]):
         raise Fault("invalid_arguments")
     if spec.legacy and not legacy_accepts(spec.legacy, args.get("arguments", [])):
@@ -25057,6 +25067,13 @@ def bind(spec, args):
 
 def parse_args(spec, rest, *, syntax=None, references=True):
     """Optionally collect the syntax tokens of the winning rules for display."""
+    if spec.name in DESTROY:
+        # Never reinterpret the old suffix as part of a multiword target.
+        # A literal path ending in 'permanently' must be quoted as a whole.
+        if rest and rest[-1].key == "permanently":
+            rest = rest[:-1]
+        if any(word.key == "permanently" for word in rest):
+            raise Fault("invalid_arguments", "Quote the full path.")
     # A retired branch command must never fall through to file creation.
     if spec.name == "create" and rest and rest[0].key == "branch":
         raise Fault("unknown_directive", "Use Git for branches. To create a file, quote the full path.")
@@ -31701,9 +31718,9 @@ def change_rubbish(ctx, name, a):
 
 
 def irreversible(ctx, name, a):
-    if not a.get("confirmed"):
-        raise Fault("confirmation_required", "Confirm with permanently.", status="needs_approval")
     if name == "empty":
+        if not a.get("confirmed"):
+            raise Fault("confirmation_required", "Confirm with permanently.", status="needs_approval")
         if not ctx.host:
             raise Fault("provider_unavailable")
         if any(row["user"] != ctx.principal[0] for row in ctx.host.rubbishrecords()):
@@ -33071,7 +33088,7 @@ def validate(ctx, steps):
             except Fault as exc:
                 exc.fields["span"] = step.span
                 raise
-        if step.spec.effect == "irreversible" and not step.args.get("confirmed"):
+        if step.spec.requires_confirmation and not step.args.get("confirmed"):
             raise Fault("confirmation_required", status="needs_approval", span=step.span)
         if step.name in ("read", "search") and "encoding" in step.args:
             file_codec(ctx, step.args["encoding"])
