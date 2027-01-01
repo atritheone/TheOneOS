@@ -80,37 +80,12 @@ def turn_key(params):
 
 
 def command_styles(ctx, directive):
-    """Compute only UI weights, before the command can move or delete its inputs."""
-    if ctx is None or len(directive) > 16384:
+    """Emphasise directive heads and connectors only, without probing paths."""
+    if ctx is None or not isinstance(directive, str) or len(directive) > 16384:
         return []
-    budget = 128
-
-    def match(name, want, *, literal=False):
-        nonlocal budget
-        budget -= 1
-        if budget < 0 or len(name) > 4096:
-            return False
-        try:
-            if not literal and brick.haswild(name):
-                folder, slash, pattern = name.replace("\\", "/").rpartition("/")
-                if brick.haswild(folder):
-                    return False
-                root = ctx.resolve(folder + slash if slash else ".", links=False)
-                for index, path in enumerate(root.iterdir()):
-                    if index >= 2048:
-                        break
-                    if path.match(pattern) and brick.sourcekind(ctx.authorize(path), want):
-                        return True
-                return False
-            path = ctx.resolve(name, links=False)
-            if want == "rubbish":
-                return path.is_relative_to(ctx.rubbish_root) and path.is_file()
-            return brick.sourcekind(path, want)
-        except (brick.Fault, OSError, ValueError):
-            return False
 
     try:
-        spans = brick.promptstylespans(directive, language=ctx.language, match=match)
+        spans = brick.promptstylespans(directive, language=ctx.language, references=False)
         return [[start, end, 700 if bold else 600] for start, end, bold, semi in spans if bold or semi]
     except Exception:
         # A display failure must never change the result of a tool call.
@@ -262,7 +237,7 @@ class CommandHistory:
         args = params.get("arguments")
         directive = args.get("directive") if isinstance(args, dict) else None
         attachment = args.get("input") if isinstance(args, dict) else None
-        styles = command_styles(ctx, directive) if isinstance(directive, str) else []
+        styles = command_styles(ctx, directive)
         split = isinstance(args, dict) and args.get("newPanel") is True
         with self.lock:
             # A thread can have many saved panels, but only its most recent
@@ -331,7 +306,7 @@ class CommandHistory:
                 victim.switch.close()
                 self.size -= self.panels.pop(victim.uri).size
 
-    def read(self, uri):
+    def read(self, uri, ctx=None):
         # The cursor counts completed calls. Running work never advances it.
         base, _, cursor = uri.rpartition("/")
         attachment = base.endswith("/input")
@@ -385,6 +360,9 @@ class CommandHistory:
         for packed in page:
             row = json.loads(zlib.decompress(packed))
             row.pop("input", None)
+            if panel is None and ctx is not None:
+                # Older archives used the same weight for arguments and connectors.
+                row["styles"] = command_styles(ctx, row.get("directive"))
             data["entries"].append(row)
         return {"uri": uri, "mimeType": "application/json", "text": brick.encode(data).decode()}
 
@@ -1196,7 +1174,7 @@ class Server:
             packet["error"] = {"code": -32602, "message": "Expected a resource URI"}
             return
         try:
-            content = command_view(uri) if uri in COMMAND_VIEWS else self.history.read(uri)
+            content = command_view(uri) if uri in COMMAND_VIEWS else self.history.read(uri, self.ctx)
         except (OSError, ValueError, zlib.error):
             packet["error"] = {"code": -32603, "message": "Brick command display unavailable"}
             return

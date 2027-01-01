@@ -7518,8 +7518,8 @@ def graphicstextselection(commands, x, y, text, selstart, selend, colour, fontpa
         graphicstext(commands, x, y, text, colour, fontpath, clip)
 
 
-def promptstylespans(text, *, language=None, match=None, paths=True):
-    """Style heads, grammar words and references. Keep literal data regular."""
+def promptstylespans(text, *, language=None, match=None, paths=True, references=True):
+    """Style heads and grammar words, optionally emphasising argument references."""
     text = str(text)
     output = []
     cursor = 0
@@ -7543,7 +7543,7 @@ def promptstylespans(text, *, language=None, match=None, paths=True):
                 continue
 
             active = language or brickengine().ctx.language
-            for left, right, bold in segmentstyles(segment, active, link, match, paths):
+            for left, right, bold in segmentstyles(segment, active, link, match, paths, references):
                 if cursor <= offset + left < offset + right <= previous:
                     add(offset + left, offset + right, bold=bold, semibold=not bold)
     except Fault:
@@ -7555,7 +7555,7 @@ def promptstylespans(text, *, language=None, match=None, paths=True):
     return output
 
 
-def segmentstyles(segment, language, link, match, paths):
+def segmentstyles(segment, language, link, match, paths, references=True):
     """Map the parsed roles back to the user's spelling, including aliases."""
     source = list(tokens(segment, partial=True, comparisons=True))
     windows = "read context for" in language.by_name
@@ -7576,7 +7576,8 @@ def segmentstyles(segment, language, link, match, paths):
         words = inspection_words(words)
     if language.value_prefix(words):
         yield words[0].start, words[0].end, True
-        yield words[1].start, words[1].end, False
+        if references:
+            yield words[1].start, words[1].end, False
         words = words[2:]
         link = "then"
     if not words:
@@ -7602,10 +7603,10 @@ def segmentstyles(segment, language, link, match, paths):
     rest = words[count:]
     if rest:
         spec = language.argument_spec(spec, rest)
-        marked = syntaxbounds(spec, rest)
+        marked = syntaxbounds(spec, rest, references=references)
         if marked is None:
-            marked = partialbounds(spec, rest)
-            if paths:
+            marked = partialbounds(spec, rest, references=references)
+            if paths and references:
                 marked.extend(semiboldbounds(segment, language, match))
         ranges.extend(marked)
     ranges.extend((w.start, w.end) for w in suffix if w.key)
@@ -11954,7 +11955,7 @@ def reference_slot(pattern, key, kind):
     return kind in REFERENCE_KINDS or key in REFERENCE_SLOTS
 
 
-def metric_marks(words):
+def metric_marks(words, references=True):
     """Mark aggregate names and fields without promoting predicate values."""
     start = 0
     conditional = False
@@ -11974,33 +11975,37 @@ def metric_marks(words):
                 group = group[2:]
         if conditional:
             marks = []
-            match("{field:field} {operator:operator} {value:text}", group, syntax=marks)
+            match("{field:field} {operator:operator} {value:text}", group,
+                  syntax=marks, references=references)
             yield from marks
-        else:
+        elif references:
             yield from group
+        elif group[0].key == "count" or group[0].key in MEASURE_OPS:
+            yield group[0]
 
 
-def argument_marks(pattern, key, kind, chunk):
+def argument_marks(pattern, key, kind, chunk, references=True):
     if key == "metrics":
-        yield from metric_marks(chunk)
-    elif reference_slot(pattern, key, kind):
+        yield from metric_marks(chunk, references)
+    elif kind == "operator" or (references and reference_slot(pattern, key, kind)):
         yield from chunk
-    elif kind == "fields":
-        # Separators in lists of positions or literal group values.
+    elif kind in ("fields", "paths"):
+        # Keep list separators distinct from the arguments on either side.
         yield from (word for word in chunk if word.key == "and")
 
 
-def syntaxbounds(spec, rest):
+def syntaxbounds(spec, rest, *, references=True):
     """Return ranges from the matched grammar, or None for incomplete input."""
     if spec.legacy:
         form = legacy_form(spec.legacy, [w.text for w in rest])
         if form is None:
             return None
         return [(w.start, w.end) for slot, w in zip(form, rest)
-                if not slot.startswith("<") or choices(slot) or slot[1:-1] in LEGACY_REFERENCES]
+                if not slot.startswith("<") or choices(slot)
+                or (references and slot[1:-1] in LEGACY_REFERENCES)]
     marks = []
     try:
-        parse_args(spec, rest, syntax=marks)
+        parse_args(spec, rest, syntax=marks, references=references)
     except Fault:
         return None
     # A shorthand can map multiple tokens onto one source range. If a
@@ -12010,13 +12015,13 @@ def syntaxbounds(spec, rest):
     return [(w.start, w.end) for w in marks if (w.start, w.end) not in plain]
 
 
-def partialbounds(spec, rest):
+def partialbounds(spec, rest, *, references=True):
     """Keep unambiguous references visible while the next clause is unfinished."""
     rules = [parts(rule) for rule in spec.rules if rule]
     if not rules or not all(isinstance(rule[0], list) and reference_slot(rule, *rule[0])
                             for rule in rules):
         return []
-    spans = [(rest[0].start, rest[0].end)]
+    spans = [(rest[0].start, rest[0].end)] if references else []
     if len(rest) == 2 and any(len(rule) > 1 and rule[1] == rest[1].key for rule in rules):
         spans.append((rest[1].start, rest[1].end))
     return spans
@@ -24747,7 +24752,7 @@ def file_words(rules, clauses):
     ) | frozenset(parts(c)[0] for c in clauses if c and isinstance(parts(c)[0], str))
 
 
-def match(rule, words, reserved=(), *, whole_source=False, syntax=None):
+def match(rule, words, reserved=(), *, whole_source=False, syntax=None, references=True):
     """Bounded backtracking only at a declared connective. Never ask the disk."""
     pattern = parts(rule)
     answers = []
@@ -24865,7 +24870,7 @@ def match(rule, words, reserved=(), *, whole_source=False, syntax=None):
                 extra["it"] = True
             next_marks = marks
             if syntax is not None:
-                next_marks += tuple(argument_marks(pattern, key, kind, chunk))
+                next_marks += tuple(argument_marks(pattern, key, kind, chunk, references))
             walk(index + 1, end, {**fields, key: val, **extra}, next_marks)
             if len(answers) > 1:
                 raise Fault("ambiguous_arguments", "Quote each operand containing connector words.")
@@ -25050,7 +25055,7 @@ def bind(spec, args):
     return args
 
 
-def parse_args(spec, rest, *, syntax=None):
+def parse_args(spec, rest, *, syntax=None, references=True):
     """Optionally collect the syntax tokens of the winning rules for display."""
     # A retired branch command must never fall through to file creation.
     if spec.name == "create" and rest and rest[0].key == "branch":
@@ -25071,7 +25076,7 @@ def parse_args(spec, rest, *, syntax=None):
             length = sum(not isinstance(p, str) or not p.startswith("@") for p in parts(clause))
             if length <= len(rest):
                 marks = [] if syntax is not None else None
-                value = match(clause, rest[-length:], syntax=marks)
+                value = match(clause, rest[-length:], syntax=marks, references=references)
                 if value is not None:
                     options.append((length, -index, value, marks))
         if not options:
@@ -25090,7 +25095,7 @@ def parse_args(spec, rest, *, syntax=None):
         rest = rest[:-length]
     reserved = file_words(spec.rules, spec.clauses)
     for rule in spec.rules:
-        fields = match(rule, rest, reserved, syntax=syntax,
+        fields = match(rule, rest, reserved, syntax=syntax, references=references,
                        whole_source=spec.name == "copy" and rule == "{source:glob}")
         if fields is None:
             continue
