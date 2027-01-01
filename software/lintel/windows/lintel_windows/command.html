@@ -200,6 +200,7 @@
   const standalone = document.body.dataset.view === 'settings';
   if (standalone) panel.hidden = true;
   const entries = document.getElementById('entries'), notice = document.getElementById('notice');
+  const returnPositions = new WeakMap();
   let ready = false, disposed = false, visible = true, height = 0;
   let historyURI, cursor = 0, running, closed = false, fallback, preview;
   let timer, timeout, pending, serial = 1, idle = 0, follow = true;
@@ -224,7 +225,7 @@
   size.observe(entries);
   size.observe(prefs);
   panel.onscroll = () => {
-    follow = !entries.querySelector('.open') && panel.scrollHeight - panel.clientHeight - panel.scrollTop < 4;
+    follow = !entries.querySelector('.open') && panel.scrollHeight - panel.clientHeight - panel.scrollTop < 1;
   };
 
   function message(text) {
@@ -430,6 +431,30 @@
 
   function renderResult(parent, entry) {
     const text = entry.output;
+    // Keep process text literal, including tabs, blank lines and JSON-looking
+    // output. Only the captured stream determines the diagnostic colour.
+    if (entry.streams?.length) {
+      const lines = text.split('\n'), fragment = document.createDocumentFragment();
+      let cursor = 0;
+      const other = end => {
+        if (cursor >= end) return;
+        const output = lines.slice(cursor, end).join('\n');
+        const part = document.createDocumentFragment();
+        if (renderResult(part, {...entry, streams: null, output})) fragment.append(part);
+        else lineNode(fragment, 'raw', output);
+      };
+      for (const [start, end, stream] of entry.streams) {
+        other(start);
+        for (let i = start; i < end; i++) {
+          const node = lineNode(fragment, stream === 'stderr' ? 'error' : '', lines[i]);
+          node.dataset.stream = stream;
+        }
+        cursor = end;
+      }
+      other(lines.length);
+      parent.replaceChildren(fragment);
+      return true;
+    }
     // Bound work on untrusted output. The full text is always available.
     if (text.length > 131072) return false;
     const lines = text.split(/\r?\n/);
@@ -668,7 +693,7 @@
     item('Copy', () => copyText(selection || (input ?? (output ? entry.output : entry.directive))), 'Ctrl+C');
     if (selection || output || input !== undefined) item('Copy directive', () => copyText(entry.directive));
     if (selection && input !== undefined) item('Copy input', () => copyText(input));
-    if ((selection || !output) && entry.output) item('Copy output', () => copyText(entry.output));
+    if ((selection || !output) && entry.output) item('Copy Output', () => copyText(entry.output));
     item('Select all', () => getSelection().selectAllChildren(target), 'Ctrl+A');
     menu.hidden = false;
     layout();
@@ -759,7 +784,7 @@
     copy.setAttribute('aria-label', 'Copy directive ' + number);
     status.setAttribute('role', 'status');
     copy.title = 'Copy directive';
-    const plain = element('button', 'Raw'), copyOutput = element('button', 'Copy output');
+    const plain = element('button', 'Raw'), copyOutput = element('button', 'Copy Output');
     plain.hidden = copyOutput.hidden = true;
     plain.setAttribute('aria-label', 'Show original output for directive ' + number);
     plain.setAttribute('aria-pressed', 'false');
@@ -858,6 +883,11 @@
     }
     function expand(button, section) {
       const open = section.hidden;
+      // Expanding the viewport can clamp scrollTop to zero. Keep the
+      // directive's position relative to the viewport for each section.
+      const top = () => article.getBoundingClientRect().top - panel.getBoundingClientRect().top;
+      if (open) returnPositions.set(section, top());
+      follow = false;
       section.hidden = !open;
       article.classList.toggle('open', !output.hidden || !inputBox.hidden);
       button.setAttribute('aria-expanded', String(open));
@@ -873,13 +903,16 @@
         taller.textContent = 'Taller';
       }
       fit();
-      follow = false;
       layout();
       if (open) {
-        const top = article.getBoundingClientRect().top - panel.getBoundingClientRect().top;
-        panel.scrollTop += Math.max(0, Math.min(top, top + article.offsetHeight - panel.clientHeight));
+        const offset = top();
+        panel.scrollTop += Math.max(0, Math.min(offset, offset + article.offsetHeight - panel.clientHeight));
         resume();
       } else {
+        if (returnPositions.has(section)) {
+          panel.scrollTop += top() - returnPositions.get(section);
+          returnPositions.delete(section);
+        }
         panel.onscroll();
       }
     }

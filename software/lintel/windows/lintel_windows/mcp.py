@@ -22,7 +22,7 @@ from windows_brick import ID, LIMITS
 from .execution import CONTROLS, DISCOVERY, LAUNCH, MODES
 from .inspection import BEHAVIOR, SourcePool
 from .panels import Switch
-from .output import PagePlan, execution, native_output, page_rows, project, rejection, render
+from .output import LogText, PagePlan, execution, native_output, page_rows, project, rejection, render
 
 # ASCII-only JSON can use 12 bytes per directive character (surrogate
 # pairs) and six per input byte. Keep the smaller Brick frame limit separate.
@@ -30,14 +30,14 @@ MCP_LINE = 3 * 1024 * 1024
 OVERLONG = object()
 
 # Cache only the static panel. Turn data is fetched separately over MCP.
-COMMAND_URI = "ui://lintel/history-v8.html"
+COMMAND_URI = "ui://lintel/history-v10.html"
 SETTINGS_URI = "ui://lintel/settings-v1.html"
 PREFERENCES = "lintel://settings/current"
 PANEL_RULE = ("When resuming Brick after a visible assistant reply, progress update or another tool, "
               "set newPanel=true on the next call only.")
 # Codex reopens saved calls by their original URI. Advertise only the
 # current panel, but keep serving every previously shipped address.
-COMMAND_VIEWS = {COMMAND_URI, *(f"ui://lintel/history-v{v}.html" for v in range(1, 8)),
+COMMAND_VIEWS = {COMMAND_URI, *(f"ui://lintel/history-v{v}.html" for v in range(1, 10)),
                  *(f"ui://lintel/command-v{v}.html" for v in range(1, 6))}
 COMMAND_MIME = "text/html;profile=mcp-app"
 COMMAND_UI = {
@@ -255,6 +255,7 @@ class CommandPanel:
         self.saved = 0
         self.entries = []
         self.running = None
+        self.log = None
         self.attachment = None
         self.input_bytes = None
         self.styles = []
@@ -323,6 +324,10 @@ class CommandHistory:
                 }
                 announce = True
         row = {"directive": panel.running, "styles": panel.styles, "state": state, "output": text}
+        if panel.log is not None:
+            if result is not None:
+                row.update(output=panel.log.plain, streams=panel.log.streams)
+            panel.log = None
         if panel.attachment is not None:
             row.update(input=panel.attachment, inputBytes=panel.input_bytes)
         entry = brick.encode(row)
@@ -765,7 +770,8 @@ def page_evidence(result):
     return page
 
 
-def response(value, error=False, *, compact=False, auto=False, undo=None, reuse=None, references=None, aliases=None):
+def response(value, error=False, *, compact=False, auto=False, undo=None, reuse=None, references=None, aliases=None,
+             panel=None):
     if aliases:
         value = aliases.present(value)
 
@@ -810,6 +816,8 @@ def response(value, error=False, *, compact=False, auto=False, undo=None, reuse=
             }
         )
         error = True
+    if panel is not None and isinstance(text, LogText):
+        panel.log = text
     return {"content": [{"type": "text", "text": text.decode()}], "isError": error}
 
 
@@ -1088,7 +1096,7 @@ class Server:
         # while Windows keeps the foreground process and its streams alive.
         return not getattr(self.ctx, "disconnected", False) and not self.requests.empty()
 
-    def call(self, args):
+    def call(self, args, panel=None):
         if not isinstance(args, dict) or "directive" not in args or args.keys() - {"directive", "reply", "input"}:
             raise ValueError("One directive is required")
         reply = args.get("reply", self.reply)
@@ -1213,7 +1221,7 @@ class Server:
                 if original.get("status") == "ok" and "id" in original and "pending_changes" not in original:
                     result = dict(result, items=[dict(original, id=self.references.short(original["id"], "q"))])
             packet = response(result, result["status"] != "ok", compact=compact, auto=auto, undo=undo,
-                              reuse=reuse, references=self.references, aliases=self.aliases)
+                              reuse=reuse, references=self.references, aliases=self.aliases, panel=panel)
             inspections.delivered(cursor, not packet["isError"])
             return packet
         except brick.Fault as exc:
@@ -1411,7 +1419,7 @@ class Server:
                     elif params["name"] != "brick":
                         packet["result"] = self.settings_call(params["name"], args)
                     else:
-                        packet["result"] = self.call(args)
+                        packet["result"] = self.call(args, panel)
                 else:
                     packet["error"] = {"code": -32601, "message": "Unknown method or tool"}
             except (ValueError, TypeError, KeyError):

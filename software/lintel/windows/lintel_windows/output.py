@@ -1846,6 +1846,56 @@ def paths(result, view):
     return None
 
 
+class LogText(bytes):
+    """The model gets stream boundaries. The panel uses line ranges instead."""
+
+    def __new__(cls, data, plain, streams):
+        value = super().__new__(cls, data)
+        value.plain = plain
+        value.streams = streams
+        return value
+
+
+def log_text(result):
+    rows, steps = result["items"], result["steps"]
+    # Simple filters still return log lines. Explicit projections and parsed
+    # records keep their requested structure, even with identical field names.
+    index = len(steps) - 1
+    while index > 0 and steps[index]["directive"] in ("take", "take last", "skip", "where"):
+        index -= 1
+    source = steps[index]
+    if (source["directive"] not in ("read log", "read its log", "follow log") or source["code"] != "log"
+            or source.get("terminal") or any(source.get("dropped", {}).values())
+            or source.get("format") not in (None, "text", "lines")
+            or not (source.get("operation") or source.get("job") and source.get("format"))
+            or any(step["status"] != "ok" or step.get("exit") not in (None, 0)
+                   or step.get("saved") or step.get("change") or step.get("truncated")
+                   or step.get("skipped") or step.get("limited") for step in steps)):
+        return None
+    if not rows:
+        return b"No new output" if source["directive"] == "follow log" else b"No output"
+    # Only line records, never user-supplied JSON/CSV fields or Runner byte chunks.
+    if any(r.keys() != {"stream", "text"} or r["stream"] not in ("stdout", "stderr")
+           or not isinstance(r["text"], str) or UNSAFE.search(r["text"].replace("\t", "")) for r in rows):
+        return None
+    plain, model, streams = [], [], []
+    if result["next"]:
+        header = f'- page {result["next"]} {result["total_rows"]}'
+        plain.append(header)
+        model.append(header)
+    for stream, group in groupby(rows, lambda r: r["stream"]):
+        start = len(plain)
+        if stream == "stderr" or streams:
+            model.append("- " + stream)
+        for row in group:
+            line = row["text"]
+            plain.append(line)
+            # Process output cannot impersonate paging, group or stream boundaries.
+            model.append("| " + line if CONTROL.match(line) or line.strip() in ("- stderr", "- stdout") else line)
+        streams.append((start, len(plain), stream))
+    return LogText("\n".join(model).encode() or b"\n", "\n".join(plain) or "\n", streams)
+
+
 def batch(result, reuse, aliases=None):
     parts = []
     answers = collection(result, parts)
@@ -1861,6 +1911,8 @@ def batch(result, reuse, aliases=None):
     text = group_text(result, parts, answers, reuse)
     if text is None:
         return plain
+    if isinstance(text, LogText):
+        return text
     choices = [plain, text]
     # Replacing a few lines in one group can force a later search to
     # repeat them. Compare whole replies using the same evaluated rows.
@@ -1939,8 +1991,19 @@ def group_text(result, parts, answers, reuse):
             header = f'- group {group["group"]} {group["offset"]} {group["total"]}'
         else:
             header = f"- group {number}"
-        blocks.append(header.encode() + b"\n" + data)
-    return b"\n".join(blocks)
+        blocks.extend((header.encode(), data))
+    joined = b"\n".join(blocks)
+    if not any(isinstance(block, LogText) for block in blocks):
+        return joined
+    lines, streams = [], []
+    for block in blocks:
+        if isinstance(block, LogText):
+            offset = len(lines)
+            streams.extend((offset + a, offset + b, key) for a, b, key in block.streams)
+            lines.extend(block.plain.split("\n"))
+        else:
+            lines.extend(block.decode().split("\n"))
+    return LogText(joined, "\n".join(lines), streams)
 
 
 def reused(result, inspections, current, previous, cache):
@@ -2090,6 +2153,9 @@ def runner_text(result):
 def render(result, view, reuse=None, aliases=None):
     if "groups" in result:
         return batch(result, reuse, aliases)
+    if view is not result and result["status"] == "ok" and result["schema"] in ("log.v1", "record.v1"):
+        if log := log_text(result):
+            return log
     if summary := runner_text(result):
         return summary
     if (view is not result and view.get("code") in ("tests_passed", "tests_failed", "tests_skipped")
