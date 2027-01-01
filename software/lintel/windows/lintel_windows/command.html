@@ -18,7 +18,7 @@
   main:has(.tall) { max-height: 540px }
   article:first-child { min-height: 28px }
   article + article { border-top: 1px solid var(--line) }
-  header { display: flex; align-items: flex-start; gap: 5px; padding: 3px 7px;
+  header { display: flex; align-items: flex-start; justify-content: flex-end; gap: 5px; padding: 3px 7px;
     background: transparent; min-height: 27px }
   header[data-state="failed"] { background: light-dark(
     color-mix(in srgb, var(--error-red) 18%, transparent),
@@ -780,7 +780,7 @@
     if (document.body.dataset.view === 'history') {
       const gear = document.getElementById('gear').content.firstElementChild.cloneNode(true);
       gear.onclick = () => openSettings();
-      header.append(gear);
+      copy.before(gear);
     }
     article.append(header, inputBox, output);
     entries.append(article);

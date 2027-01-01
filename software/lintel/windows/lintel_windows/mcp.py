@@ -30,14 +30,14 @@ MCP_LINE = 3 * 1024 * 1024
 OVERLONG = object()
 
 # Cache only the static panel. Turn data is fetched separately over MCP.
-COMMAND_URI = "ui://lintel/history-v4.html"
+COMMAND_URI = "ui://lintel/history-v6.html"
 SETTINGS_URI = "ui://lintel/settings-v1.html"
 PREFERENCES = "lintel://settings/current"
 PANEL_RULE = ("When resuming Brick after a visible assistant reply, progress update or another tool, "
               "set newPanel=true on the next call only.")
 # Codex reopens saved calls by their original URI. Advertise only the
 # current panel, but keep serving every previously shipped address.
-COMMAND_VIEWS = {COMMAND_URI, *(f"ui://lintel/history-v{v}.html" for v in range(1, 4)),
+COMMAND_VIEWS = {COMMAND_URI, *(f"ui://lintel/history-v{v}.html" for v in range(1, 6)),
                  *(f"ui://lintel/command-v{v}.html" for v in range(1, 6))}
 COMMAND_MIME = "text/html;profile=mcp-app"
 COMMAND_UI = {
