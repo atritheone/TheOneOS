@@ -30,14 +30,14 @@ MCP_LINE = 3 * 1024 * 1024
 OVERLONG = object()
 
 # Cache only the static panel. Turn data is fetched separately over MCP.
-COMMAND_URI = "ui://lintel/history-v6.html"
+COMMAND_URI = "ui://lintel/history-v8.html"
 SETTINGS_URI = "ui://lintel/settings-v1.html"
 PREFERENCES = "lintel://settings/current"
 PANEL_RULE = ("When resuming Brick after a visible assistant reply, progress update or another tool, "
               "set newPanel=true on the next call only.")
 # Codex reopens saved calls by their original URI. Advertise only the
 # current panel, but keep serving every previously shipped address.
-COMMAND_VIEWS = {COMMAND_URI, *(f"ui://lintel/history-v{v}.html" for v in range(1, 6)),
+COMMAND_VIEWS = {COMMAND_URI, *(f"ui://lintel/history-v{v}.html" for v in range(1, 8)),
                  *(f"ui://lintel/command-v{v}.html" for v in range(1, 6))}
 COMMAND_MIME = "text/html;profile=mcp-app"
 COMMAND_UI = {
@@ -189,6 +189,8 @@ class PanelArchive:
                 db.execute("CREATE TABLE IF NOT EXISTS entries ("
                            "panel BLOB, seq INTEGER, size INTEGER, body BLOB NOT NULL, "
                            "PRIMARY KEY (panel, seq)) WITHOUT ROWID")
+                db.execute("CREATE TABLE IF NOT EXISTS chat_heads ("
+                           "chat BLOB PRIMARY KEY, panel BLOB UNIQUE NOT NULL) WITHOUT ROWID")
             except Exception:
                 db.close()
                 raise
@@ -206,6 +208,12 @@ class PanelArchive:
         key = hashlib.sha256(panel.uri.encode("ascii")).digest()
         db = self.connect()
         with db:
+            if panel.saved == 0 and panel.key[0]:
+                # Publish the new owner with its first saved entry. Later
+                # appends to an older connection must not reclaim the cog.
+                chat = hashlib.sha256(panel.key[0].encode()).digest()
+                db.execute("INSERT INTO chat_heads(chat, panel) VALUES (?, ?) "
+                           "ON CONFLICT(chat) DO UPDATE SET panel=excluded.panel", (chat, key))
             for index in range(panel.saved, len(panel.entries)):
                 length, packed = panel.entries[index]
                 body = protect_entry(packed, panel.uri, index)
@@ -233,10 +241,15 @@ class PanelArchive:
             raise ValueError("Missing panel entries")
         return total, page
 
+    def is_latest(self, uri):
+        key = hashlib.sha256(uri.encode("ascii")).digest()
+        return self.connect().execute("SELECT 1 FROM chat_heads WHERE panel=?", (key,)).fetchone() is not None
+
 
 class CommandPanel:
     def __init__(self, key):
         self.key = key
+        self.latest = False
         self.switch = Switch(key)
         self.uri = HISTORY_PREFIX + secrets.token_hex(24)
         self.saved = 0
@@ -286,6 +299,7 @@ class CommandHistory:
 
     def finish(self, panel, packet, cancelled):
         result = packet.get("result")
+        announce = False
         if result is None:
             error = packet["error"]
             state = "cancelled" if error["code"] == -32800 else "failed"
@@ -307,13 +321,21 @@ class CommandHistory:
                     "openai/widgetSessionId": secrets.token_hex(16),
                     "lintel/history": panel.uri,
                 }
-                panel.announced = True
+                announce = True
         row = {"directive": panel.running, "styles": panel.styles, "state": state, "output": text}
         if panel.attachment is not None:
             row.update(input=panel.attachment, inputBytes=panel.input_bytes)
         entry = brick.encode(row)
         packed = zlib.compress(entry, 1)
         with self.lock:
+            if announce:
+                panel.announced = True
+                # A failed or cancelled first call has no visible panel.
+                # Transfer the cog only when Codex receives a replacement.
+                if panel.key[0]:
+                    for other in self.panels.values():
+                        if other.key[0] == panel.key[0]:
+                            other.latest = other is panel
             panel.entries.append((len(entry), packed))
             panel.running = None
             panel.attachment = panel.input_bytes = None
@@ -376,6 +398,19 @@ class CommandHistory:
                         running_input = panel.attachment
                 if panel.announced and panel.saved < len(panel.entries):
                     data["unsaved"] = True
+            if not attachment:
+                latest = panel is not None and panel.latest
+                if panel is None or (latest and panel.saved):
+                    try:
+                        # A later panel can be published by a different MCP connection.
+                        latest = self.archive.is_latest(base)
+                    except Exception:
+                        pass  # Keep the live decision if the archive is unavailable.
+                data["lastInChat"] = latest
+                # Cached v7 panels use these fields to refresh a closed owner.
+                data["lastInTurn"] = latest
+                if latest and data["closed"]:
+                    data["awaitingPanel"] = True
         # Keep polling, model replies and tool metadata free of attachment bodies.
         # The unlisted input URI uses the same per-panel capability and row index.
         if attachment:

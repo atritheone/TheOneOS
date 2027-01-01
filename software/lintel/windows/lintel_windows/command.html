@@ -111,7 +111,7 @@
   .transfer { position: fixed; left: 0; top: 0; width: 1px; height: 1px; opacity: 0; pointer-events: none }
   .gear { padding: 3px; border: none; line-height: 0; opacity: .75 }
   .gear:hover, .gear:focus-visible { opacity: 1 }
-  article:not(:last-child) .gear { display: none }
+  #entries:not(.last-in-chat) .gear, article:not(:last-child) .gear { display: none }
   #prefs { padding: 12px 14px; font: 12px/1.45 system-ui, sans-serif; max-height: 510px;
     overflow: auto; scrollbar-width: thin; border: 1px solid var(--line); border-radius: 12px }
   #prefs h2 { margin: 0; font-size: 14px; font-weight: 650 }
@@ -933,11 +933,14 @@
     } else {
       idle++;
     }
-    closed = page.closed && cursor === page.total;
+    // A newer panel can take over without adding any rows to this one.
+    const latest = page.lastInChat === true;
+    entries.classList.toggle('last-in-chat', latest);
+    closed = page.closed && !latest && cursor === page.total;
     message(page.unsaved ? 'Some calls could not be saved. They may be unavailable after reconnecting.' : '');
     layout();
     if (cursor < page.total && page.entries.length) schedule(0);
-    else schedule(running ? 1000 : Math.min(10000, 400 * 1.5 ** Math.min(idle, 8)));
+    else schedule(running ? 1000 : Math.min(latest ? 2000 : 10000, 400 * 1.5 ** Math.min(idle, 8)));
   }
 
   // Poll only while displayed. These are local resource reads, never tool
@@ -1107,6 +1110,7 @@
       running = null;
     }
     if (expired) {
+      entries.classList.remove('last-in-chat');
       message(cursor ? 'Showing the calls already loaded.' : 'Full panel history is unavailable. Showing the saved call.');
     } else {
       message('History refresh failed. Retrying… ');

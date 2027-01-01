@@ -155,7 +155,7 @@ Import preserves history, rubbish, changes, receipts and local edits. Recheck st
 <details>
 <summary>Codex configuration and troubleshooting</summary>
 
-Ask **Open Lintel settings** or click the cog beside the latest directive in an inline panel. The same prompt is available on clients that show plugin suggestions. You can still ask for settings with inline history off.
+Ask **Open Lintel settings** or click the cog beside the last directive in the chat’s most recent Lintel panel. The same prompt is available on clients that show plugin suggestions. You can still ask for settings with inline history off.
 
 Choose full directives or aliases, turn inline history on or off, manage the Lintel section in `AGENTS.md`, or adjust job limits under **Advanced**. **Restore defaults** stages changes for review. Click **Save** to apply them. Restart Codex for connection changes or start a new chat for updated shell instructions. Access permissions stay unchanged.
 
