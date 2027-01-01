@@ -559,6 +559,10 @@ class Host:
         self.jobs = {}
 
     def prune(self, reserve=False):
+        if getattr(self, "observing", False):
+            # A read-only view of the dispatcher-owned jobs. Pruning in a
+            # worker could close the capture another reader is still using.
+            return
         now = time.monotonic()
         for key, job in list(self.jobs.items()):
             if job.done.is_set() and hasattr(job, "finished") and (
@@ -692,6 +696,7 @@ class Native:
 
     def __init__(self, descriptors):
         self.host = Host(mapping(descriptors))
+        self.file_indexes = files.FileIndexes(self.host.volumes)
         self.host.console = sys.stdout.isatty()
         self.reservations = {}
         self.held = {}
@@ -733,7 +738,7 @@ class Native:
                 protocol=1,
                 readers=max(1, min(4, int(os.environ.get("LINTEL_READERS", "4")))),
                 writers=False,
-                batch_reads=os.getenv("LINTEL_READERS") in ("2", "4"),
+                batch_reads=True,
                 routes={1: "native root", **{n: "native fixed NTFS" for n in volumes}},
                 worker_idle_seconds=300,
                 worker_limit=1,
@@ -766,7 +771,7 @@ class Native:
         elif op == "pack":
             value = files.pack(volumes, **args)
         elif op == "pipeline":
-            value = files.pipeline(volumes, cancel=self.ctx.cancel, **args)
+            value = files.pipeline(volumes, cancel=self.ctx.cancel, indexes=self.file_indexes, **args)
         elif op == "files":
             value = files.run(volumes, args)
         elif op == "prepare_tree":

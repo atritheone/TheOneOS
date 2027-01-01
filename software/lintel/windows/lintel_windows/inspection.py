@@ -142,21 +142,30 @@ class Index:
     def __init__(self):
         self.entries = OrderedDict()
         self.size = 0
+        self.lock = threading.Lock()
 
     def resolve(self, ctx, path, raw):
         digest = brick.digest(raw)
-        cached = self.entries.get(path)
-        if cached and cached.digest == digest:
-            self.entries.move_to_end(path)
-            return cached
-        if cached:
-            self.size -= self.entries.pop(path).weight
+        with self.lock:
+            cached = self.entries.get(path)
+            if cached and cached.digest == digest:
+                self.entries.move_to_end(path)
+                if ctx.metrics is not None:
+                    ctx.metrics["module_hits"] = ctx.metrics.get("module_hits", 0) + 1
+                return cached
+        # Parse outside the lock. Readers can continue to use immutable
+        # modules for other sources or revisions while this one is built.
         tree = ast.parse(raw, filename=ctx.display(path))
         module = Module(path, raw, tree)
         module.digest = digest
         ctx.tick()
         limit = 16 * 1024 * 1024
-        if module.weight <= limit:
+        with self.lock:
+            old = self.entries.pop(path, None)
+            if old:
+                self.size -= old.weight
+            if module.weight > limit:
+                return module
             while self.entries and (len(self.entries) >= 512 or self.size + module.weight > limit):
                 self.size -= self.entries.popitem(last=False)[1].weight
             self.entries[path] = module

@@ -11,6 +11,7 @@ import stat
 import struct
 import threading
 import time
+from collections import OrderedDict
 from concurrent.futures import ThreadPoolExecutor
 from functools import lru_cache
 from pathlib import Path
@@ -194,8 +195,96 @@ def directory_info(folder, device):
 FILE_CODECS = {"cp1252": "cp1252", "windows1252": "cp1252", "ansi": "mbcs", "oem": "oem"}
 
 
+class FileIndexes:
+    """Bounded NTFS line positions and literal counts. No open handles or source text."""
+
+    def __init__(self, volumes):
+        self.roots = {root for root, _ in volumes.values()}
+        self.lock = threading.Lock()
+        self.entries = OrderedDict()
+        self.searches = OrderedDict()
+
+    def change(self, path, source, version):
+        # On Windows st_ctime is creation time. Read NTFS ChangeTime on the
+        # authorised descriptor, including for a same-size edit with restored mtime.
+        if (not version[1] or version[2] > brick.LIMITS["total"]
+                or Path(path.anchor) not in self.roots):
+            return None
+        fd = source.fileno()
+        basic = (c.c_longlong * 5)()
+        if not k.GetFileInformationByHandleEx(c.c_void_p(msvcrt.get_osfhandle(fd)), 0, basic, c.sizeof(basic)):
+            return None
+        if brick.statkey(os.fstat(fd)) != version:
+            raise brick.Fault("stale_revision")
+        return basic[3] or None
+
+    def lookup(self, ctx, path, source, version):
+        index = brick.LineOffsets(version)
+        index.change = self.change(path, source, version)
+        if index.change is not None:
+            with self.lock:
+                old = self.entries.get(str(path))
+                if old and (old.version, old.change) == (version, index.change):
+                    # Work on a private copy. A cancelled scan never publishes
+                    # an unfinished block or mutates a concurrent reader's copy.
+                    index.counts = old.counts.copy()
+                    index.unterminated = old.unterminated
+                    index.exact = old.exact.copy()
+                    if ctx.metrics is not None:
+                        ctx.metrics["line_index_hits"] = ctx.metrics.get("line_index_hits", 0) + 1
+        return index
+
+    def publish(self, path, source, index):
+        if index.change is None:
+            return
+        if index.change != self.change(path, source, index.version):
+            raise brick.Fault("stale_revision")
+        with self.lock:
+            # Concurrent ranges can complete out of order. Keep the longest
+            # verified prefix and merge the most recent exact positions.
+            old = self.entries.get(str(path))
+            if old and (old.version, old.change) == (index.version, index.change):
+                if len(old.counts) > len(index.counts):
+                    index.counts, index.unterminated = old.counts, old.unterminated
+                merged = {**old.exact, **index.exact}
+                index.exact = dict(list(merged.items())[-32:])
+            self.entries[str(path)] = index
+            self.entries.move_to_end(str(path))
+            if len(self.entries) > 32:
+                self.entries.popitem(last=False)
+
+    def count_key(self, path, source, version, expression):
+        change = self.change(path, source, version)
+        if change is None:
+            return None
+        # The flags and escaped expression distinguish case and word boundaries.
+        query = brick.digest(brick.encode((expression.pattern, expression.flags)))
+        return str(path), version, change, query
+
+    def count(self, key):
+        with self.lock:
+            if key in self.searches:
+                self.searches.move_to_end(key)
+                return self.searches[key]
+
+    def save_count(self, key, lines, matches):
+        with self.lock:
+            self.searches[key] = lines, matches
+            self.searches.move_to_end(key)
+            if len(self.searches) > 128:
+                self.searches.popitem(last=False)
+
+
 class Reader(brick.Context):
     file_codecs = FILE_CODECS
+    debit = None
+
+    def tick(self, size=0, count=0):
+        # Charge the shared request while the step still owns the result.
+        # Its normal failure path can then retain every other branch receipt.
+        if self.debit and (size or count):
+            self.debit(size, count)
+        super().tick(size, count)
 
     def __init__(self, number, root):
         self.root = self.cwd = self.state_parent = root
@@ -300,8 +389,6 @@ class Reader(brick.Context):
             stream, key = self.saved_source
             self.saved_source = None
             self.record(path, key)
-            if self.metrics is not None:
-                self.metrics["content_opens"] = self.metrics.get("content_opens", 0) + 1
             return stream
         return super().open(path, observed=self.metadata(path) if observed is None else observed)
 
@@ -438,7 +525,7 @@ def pack(volumes, path, target, options):
         )
 
 
-def pipeline(volumes, path, steps, seconds, cancel=None):
+def pipeline(volumes, path, steps, seconds, cancel=None, *, indexes=None, source=None, pool=None, debit=None):
     """Execute a complete effect-free request under a single authorized anchor."""
     name = steps[0][0]
     if name not in PIPELINE or any(s[0] not in REDUCERS for s in steps[1:]):
@@ -458,6 +545,10 @@ def pipeline(volumes, path, steps, seconds, cancel=None):
         plan.append(brick.Step(spec, args, "then" if i else "start", tuple(span), op))
     ctx = Reader(number, root)
     ctx.language = lang
+    ctx.file_indexes = indexes
+    ctx.batch_source = source
+    ctx.source_pool = pool
+    ctx.debit = debit
     if cancel is not None:
         ctx.cancel = cancel
     ctx.metrics = {} if os.getenv("LINTEL_MEASURE_IO") == "1" else None
@@ -474,11 +565,12 @@ def pipeline(volumes, path, steps, seconds, cancel=None):
             if stream.read(10) == b"T1OS link\n":
                 return None
             stream.seek(0)
-            ctx.saved_source = stream, brick.statkey(info)
-            if ctx.metrics is not None:
-                ctx.metrics["content_opens"] -= 1
+            ctx.saved_source = contextlib.nullcontext(stream), brick.statkey(info)
         brick.validate(ctx, plan)
         reply = brick.chain(ctx, plan)
+        # The owner needs the same stamps for later pages and reuse as it
+        # does for the final cross-branch revision check in an 'also' batch.
+        reply["observations"] = ctx.versions
         if guid(root) != volumes[number][1]:
             raise brick.Fault("drive_unavailable")
         reply.update(counters=ctx.metrics, large_stream=ctx.large_stream)

@@ -71,6 +71,7 @@ if __name__ == '__main__':
 _prefer_source_build()
 
 import ast
+from copy import copy as shallow_copy
 import csv
 import errno
 import fnmatch
@@ -26099,6 +26100,9 @@ class Context:
         if not stat.S_ISREG(info.st_mode):
             raise Fault("not_a_file", path=self.display(path))
         key = self.record(path, statkey(info))
+        source = getattr(self, "batch_source", None)
+        if source is not None and source.path == str(path):
+            return source.open(self, path, key, observed is not None)
         return self.open_version(path, key, observed=observed is not None)
 
     def open_version(self, path, key, *, observed=False, growing=False, code="stale_revision"):
@@ -27976,7 +27980,13 @@ def control(ctx, name, a):
 
 def sorted_entries(ctx, root, *, strict=False):
     ctx.authorize(root)
-    ctx.record(root)
+    version = ctx.record(root)
+    batch = getattr(ctx, "batch_source", None)
+    if batch is not None:
+        key = (str(root), version, strict, type(ctx))
+        if key in batch.folders:
+            ctx.tick()
+            return batch.folders[key]
     if ctx.metrics is not None:
         ctx.metrics["enumerations"] = ctx.metrics.get("enumerations", 0) + 1
     children = []
@@ -27991,7 +28001,11 @@ def sorted_entries(ctx, root, *, strict=False):
                 continue
             if root != ctx.state_parent or not ctx.private(root / entry.name):
                 children.append(entry.name)
-    return sorted(children, key=lambda s: (s.casefold(), s))
+    children.sort(key=lambda s: (s.casefold(), s))
+    if batch is not None and len(children) <= batch.remaining_names and len(batch.folders) < 256:
+        batch.folders[key] = children
+        batch.remaining_names -= len(children)
+    return children
 
 
 def walk(ctx, root, args, *, recursive=False, kind=None, fold_names=False):
@@ -28198,13 +28212,20 @@ class LineOffsets:
         self.unterminated = 0
         self.exact = {}
 
-    def locate(self, ctx, source, skip, tail):
+    def locate(self, ctx, source, skip, tail, batch=None):
         size = self.version[2]
         blocks = (size + BLOCK_SIZE - 1) // BLOCK_SIZE
         current = len(self.counts) - 1
         chunk = b""
 
         def block(number):
+            if batch is not None:
+                tag = self.version, getattr(self, "change", None), number
+                if batch.block and batch.block[0] == tag:
+                    ctx.tick()
+                    if ctx.metrics is not None:
+                        ctx.metrics["block_hits"] = ctx.metrics.get("block_hits", 0) + 1
+                    return batch.block[1]
             first = (number - 1) * BLOCK_SIZE
             source.seek(first)
             take = min(BLOCK_SIZE, size - first)
@@ -28212,6 +28233,8 @@ class LineOffsets:
             if len(data) != take:
                 raise Fault("stale_revision")
             ctx.tick(take)
+            if batch is not None:
+                batch.block = tag, data
             return data
 
         # A range needs only the prefix through its first line. A numbered
@@ -28256,8 +28279,16 @@ class LineOffsets:
         return skip
 
 
-def line_index(ctx, path):
+def line_index(ctx, path, source):
     version = ctx.versions[path]
+    batch = getattr(ctx, "batch_source", None)
+    if batch is not None and batch.path == str(path) and batch.offsets is not None:
+        if batch.offsets.version != version:
+            raise Fault("stale_revision", path=ctx.display(path))
+        return batch.offsets
+    indexes = getattr(ctx, "file_indexes", None)
+    if indexes is not None:
+        return indexes.lookup(ctx, path, source, version)
     # Reuse only the local POSIX drive with a full change timestamp. Other
     # volumes and host fixtures still get the single-pass block lookup.
     if (
@@ -28292,7 +28323,16 @@ def text_lines(ctx, path, start=1, end=None, tail=None):
             capture = bytearray()
         offset = 0
         if cached is None and (start > 512 or tail and ctx.versions[path][2] > 4096):
-            offset = line_index(ctx, path).locate(ctx, source, start - 1, tail)
+            index = line_index(ctx, path, source)
+            batch = getattr(ctx, "batch_source", None)
+            if batch is not None and batch.path != str(path):
+                batch = None
+            offset = index.locate(ctx, source, start - 1, tail, batch)
+            indexes = getattr(ctx, "file_indexes", None)
+            if indexes is not None:
+                indexes.publish(path, source, index)
+            elif batch is not None:
+                batch.offsets = index
             tail = None
 
         def generate():
@@ -28742,22 +28782,49 @@ def pattern(text, case=False):
         raise Fault("invalid_pattern", "Invalid escape, grouping or repetition count.") from None
 
 
-def literal_matches(ctx, path, expressions, context, source, counters, observed=None, count_only=False):
+def literal_matches(ctx, path, expressions, context, source, counters, observed=None, count_only=False, literal=None,
+                    stream=None):
     """Search the entire bounded text in C. Touch individual lines only for hits."""
-    raw = ctx.read(path, observed=observed)
-    if b"\0" in raw:
-        raise Fault("binary_file")
-    try:
-        text = raw.decode("utf-8-sig")
-    except UnicodeDecodeError as e:
-        raise Fault("invalid_encoding", byte=e.start + 1) from None
-    lines = text.count("\n") + int(bool(text) and not text.endswith("\n"))
+    batch = getattr(ctx, "batch_source", None)
+    cached = batch.text(ctx, path, observed) if batch else None
+    if cached is None:
+        if stream is None:
+            raw = ctx.read(path, observed=observed)
+        else:
+            stream.seek(0)
+            raw = stream.read(ctx.versions[path][2] + 1)
+            ctx.tick(len(raw))
+            if len(raw) != ctx.versions[path][2]:
+                raise Fault("stale_revision")
+        if b"\0" in raw:
+            raise Fault("binary_file")
+        try:
+            text = raw.decode("utf-8-sig")
+        except UnicodeDecodeError as e:
+            raise Fault("invalid_encoding", byte=e.start + 1) from None
+        lines = text.count("\n") + int(bool(text) and not text.endswith("\n"))
+        lower = None
+    else:
+        text, lines, lower = cached
+    # Give the regex engine a fixed prefix for common source-code searches.
+    # One byte per code point preserves offsets. Retain Unicode matching for
+    # word boundaries, the replacement byte and non-ASCII folds of I, S and K.
+    first_expr, subject = expressions[0], text
+    if (literal and first_expr.flags & re.IGNORECASE and len(text) >= 4096
+            and literal.isascii() and "?" not in literal
+            and (text.isascii() or not any(ch in text for ch in "\u0130\u0131\u017f\u212a"))):
+        if lower is None:
+            lower = text.encode("ascii", "replace").lower()
+        first_expr = re.compile(re.escape(literal.lower().encode("ascii")))
+        subject = lower
+    if batch and cached is None:
+        batch.remember(ctx, path, text, lines, lower)
     counters["lines"] += lines
     offset = 0
     number = 1
     last = -1
     simple_count = count_only and not context and len(expressions) == 1
-    for first in expressions[0].finditer(text):
+    for first in first_expr.finditer(subject):
         if first.start() < last:
             continue
         ctx.tick()
@@ -28872,6 +28939,36 @@ def scan_files(ctx, a):
                 out.data.pop("verified_subset", None)
                 out.status = "partial"
 
+    def indexed_count(path, key, indexes):
+        # Only a complete single-file UTF-8 literal count is reusable. Verify
+        # both read access and the exact revision on the open object each time.
+        with ctx.open(path) as stream:
+            token = indexes.count_key(path, stream, key, expressions[0])
+            cached = indexes.count(token) if token else None
+            if cached is not None:
+                out.data["lines"], count = cached
+                if ctx.metrics is not None:
+                    ctx.metrics["count_hits"] = ctx.metrics.get("count_hits", 0) + 1
+                for _ in range(count):
+                    ctx.tick()
+                    out.data["matches"] += 1
+                    yield {}
+            else:
+                batch = getattr(ctx, "batch_source", None)
+                if not (batch and batch.contains(path, key)):
+                    head = stream.read(8192)
+                    ctx.tick(len(head))
+                    if b"\0" in head:
+                        raise Fault("binary_file")
+                literal = None if a.get("whole") else terms[0]
+                yield from literal_matches(ctx, path, expressions, 0, None, out.data,
+                                           count_only=True, literal=literal, stream=stream)
+            if token:
+                if indexes.change(path, stream, key) != token[2]:
+                    raise Fault("stale_revision", path=ctx.display(path))
+                if cached is None:
+                    indexes.save_count(token, out.data["lines"], out.data["matches"])
+
     def matches():
         paths = walk(ctx, root, a, recursive=True, kind="file") if root.is_dir() else ((root, "file", 0, None),)
         for path, _, _, info in paths:
@@ -28880,10 +28977,21 @@ def scan_files(ctx, a):
             key = version if "complete_lines" in a else ctx.record(path, statkey(info) if info is not None else None)
             if not key:
                 raise Fault("not_found", path=ctx.display(path))
+            indexes = getattr(ctx, "file_indexes", None)
+            if (indexes and path == root and count_only and not context and not codec and len(terms) == 1
+                    and 65536 < key[2] <= LIMITS["file"] and "complete_lines" not in a and "limit" not in a
+                    and not a.get("pattern") and "\n" not in terms[0] and "\r" not in terms[0]):
+                try:
+                    yield from indexed_count(path, key, indexes)
+                except Fault as error:
+                    reject(path, error, prior)
+                continue
             # Sample large candidates before reading/decompressing a whole
             # line. A NUL is conclusive under the same UTF-8 rule as text_lines.
             # An inconclusive prefix always falls through to full validation.
-            if not codec and "complete_lines" not in a and key[2] > 65536:
+            batch = getattr(ctx, "batch_source", None)
+            if (not codec and "complete_lines" not in a and key[2] > 65536
+                    and not (batch and batch.contains(path, key))):
                 with ctx.open(path, observed=info) as probe:
                     head = probe.read(8192)
                     ctx.tick(len(head))
@@ -28899,7 +29007,8 @@ def scan_files(ctx, a):
                 and all("\n" not in s and "\r" not in s for s in terms)
             ):
                 try:
-                    for row in literal_matches(ctx, path, expressions, context, source, out.data, info, count_only):
+                    literal = None if a.get("whole") else terms[0]
+                    for row in literal_matches(ctx, path, expressions, context, source, out.data, info, count_only, literal):
                         yield row
                         if out.data["matches"] == a.get("limit"):
                             out.data["limited"] = True
@@ -33136,11 +33245,25 @@ def sequence(ctx, steps, *, validated=False):
     if any(step.link == "also" for step in steps):
         # Source inspection and file discovery in the same batch must
         # observe shared paths through a consistent revision provider.
-        ctx.project_batch = any(step.spec.family == "projects" for step in steps)
+        ctx.project_batch = []
         try:
-            return together(ctx, steps)
+            for step in steps:
+                if step.spec.family != "projects":
+                    continue
+                name = step.args.get("path")
+                if not isinstance(name, str) or step.args.keys() & {"each", "reference"}:
+                    ctx.project_batch.append(None)
+                    break
+                try:
+                    ctx.project_batch.append(ctx.lexical_path(name))
+                except (Fault, OSError, ValueError):
+                    ctx.project_batch.append(None)
+                    break
+            scope = getattr(ctx, "batch_scope", contextlib.nullcontext)
+            with scope():
+                return together(ctx, steps)
         finally:
-            ctx.project_batch = False
+            ctx.project_batch = ()
     provider = getattr(ctx, "read_pipeline", None)
     if provider is not None and not getattr(ctx, "row_event", None) and not hasattr(ctx, "workspace"):
         response = provider(steps)
@@ -33149,52 +33272,225 @@ def sequence(ctx, steps, *, validated=False):
     return chain(ctx, steps)
 
 
-def independent_reads(ctx, steps, bounds):
-    """Overlap independent file I/O. Preserve branch order, budgets and errors."""
-    eligible = {"hash", "search", "list files", "list tiers", "read", "search files", "search tiers"}
-    spans = list(pairwise(bounds))
-    if (hasattr(ctx, "workspace") or len(spans) > 4 or any(
-            s.spec.family != "records" and s.name not in eligible or s.args.get("streaming")
-            or s.args.get("recursive") and s.name == "hash" for s in steps)):
-        for start, end in spans:
-            yield start, end, chain(ctx, steps[start:end]), ctx.versions
-        return
-    import copy
-    lock = threading.Lock()
+class BatchSource:
+    """A single request's repeated, ordered uses of one source."""
 
-    def run(span):
-        start, end = span
-        local = copy.copy(ctx)
-        local.independent = True
+    def __init__(self, path, stack, budget):
+        self.path, self.stack, self.budget = path, stack, budget
+        self.stream = self.offsets = self.block = None
+        self.folders, self.texts = {}, {}
+        self.remaining_names = 4096
+
+    def open(self, ctx, path, key, observed):
+        # The caller has just authorised the path and recorded its live stamp.
+        # Never lend the descriptor to another request or a concurrent branch.
+        indexes = getattr(ctx, "file_indexes", None)
+        if self.stream is None:
+            self.stream = self.stack.enter_context(ctx.open_version(path, key, observed=observed))
+            self.change = indexes.change(path, self.stream, key) if indexes else None
+        else:
+            if (statkey(os.fstat(self.stream.fileno())) != key
+                    or indexes and indexes.change(path, self.stream, key) != self.change):
+                raise Fault("stale_revision", path=ctx.display(path))
+            self.stream.seek(0)
+        return contextlib.nullcontext(self.stream)
+
+    def contains(self, path, key):
+        return (str(path), key) in self.texts
+
+    def text(self, ctx, path, observed):
+        data = self.texts.get((str(path), ctx.versions[path]))
+        if data is not None:
+            with ctx.open(path, observed=observed):
+                ctx.tick()
+        return data
+
+    def remember(self, ctx, path, text, lines, lower):
+        size = sys.getsizeof(text) + sys.getsizeof(lower)
+        if size <= self.budget[0] and len(self.texts) < 256:
+            self.texts[str(path), ctx.versions[path]] = text, lines, lower
+            self.budget[0] -= size
+
+
+READ_SOURCES = frozenset(("hash", "search", "list files", "list tiers", "read", "search files", "search tiers"))
+
+
+def independent_source(steps, extra=()):
+    """Only pure file queries and their stateless record reductions may overlap."""
+    first = steps[0]
+    return ((first.name in READ_SOURCES or first.name in extra)
+            and not (first.name == "hash" and first.args.get("recursive"))
+            and not first.args.keys() & {"streaming", "each", "conditional", "updates", "delta", "trace",
+                                         "sites", "implementations", "signatures", "enclosing", "complete_lines"}
+            and all(s.spec.effect == "read" and "reference" not in s.args
+                    and (s is first or s.link == "then" and s.name in CONSUMERS) for s in steps))
+
+
+class ReadWorkers:
+    """Lazy, bounded workers shared by the engine's successive requests."""
+
+    def __init__(self, ctx):
+        channel = getattr(ctx.host, "windows", None)
+        features = getattr(channel, "features", {})
+        self.limit = max(1, min(4, features.get("readers", 4)))
+        self.limited = features.get("limited", False)
+        self.pool = None
+        self.times = OrderedDict()
+
+    def submit(self, task, *args, **kwargs):
+        if self.pool is None:
+            self.pool = ThreadPoolExecutor(max_workers=self.limit, thread_name_prefix="Brick read")
+        return self.pool.submit(task, *args, **kwargs)
+
+    def close(self):
+        if self.pool is not None:
+            self.pool.shutdown(wait=True, cancel_futures=True)
+            self.pool = None
+
+    def small(self, step, path):
+        if step.name == "read" and isinstance(step.args.get("to"), int) and step.args["to"] <= 512:
+            return True
+        last = self.times.get((step.name, path))
+        return last is not None and last[0] < 2 and last[1] < 512 * 1024
+
+    def parallel_cost(self, ctx, step, path):
+        """Estimated input bytes for work worth overlapping, zero for inline work."""
+        # Small warm reads are cheaper inline. Hashing large files releases
+        # the interpreter lock. For scans, learn the cost of the actual path.
+        last = self.times.get((step.name, path))
+        if step.name == "hash":
+            if last is not None:
+                return last[1] if last[1] >= 512 * 1024 or last[0] >= 8 else 0
+            if self.limited:
+                return 0
+            try:
+                ctx.authorize(path)
+                size = ctx.metadata(path).st_size
+                return size if size >= 512 * 1024 else 0
+            except (Fault, OSError, ValueError):
+                return 0  # The provider produces the authoritative error.
+        if step.name == "read" and ("from" in step.args or "last" in step.args):
+            return 0
+        return max(1, last[1]) if last and last[0] >= 8 else 0
+
+    def observed(self, step, path, response):
+        if response and response["status"] == "ok" and response["steps"]:
+            key = step.name, path
+            duration = response["steps"][0].get("elapsed_ms", 0)
+            old = self.times.get(key, (duration, 0))
+            self.times[key] = (old[0] + duration) / 2, response.get("bytes_read", 0)
+            self.times.move_to_end(key)
+            if len(self.times) > 128:
+                self.times.popitem(last=False)
+
+
+def independent_reads(ctx, steps, bounds):
+    """Schedule costly I/O in bounded windows. Publish in original branch order."""
+    workers = getattr(ctx, "read_workers", None)
+    paths = {}
+    counts = {}
+    spans = list(pairwise(bounds))
+    for start, end in spans:
+        if not independent_source(steps[start:end]):
+            continue
+        try:
+            path = ctx.lexical_path(steps[start].args.get("path", "."))
+        except (Fault, OSError, ValueError):
+            continue
+        paths[start] = path
+        counts[str(path)] = counts.get(str(path), 0) + 1
+    threaded = workers and workers.limit > 1 and not hasattr(ctx, "workspace")
+    heavy = {start: cost for start, path in paths.items() if threaded and counts[str(path)] == 1
+             and (cost := workers.parallel_cost(ctx, steps[start], path))}
+    lock = threading.Lock()
+    pending = {}
+    sources = {}
+
+    def run(start, end):
+        local = shallow_copy(ctx)
         local.versions, local.links = {}, {}
         local.bytes = local.entries = 0
+        local.batch_source = sources.get(str(paths[start]))
 
         def tick(size=0, count=0):
-            with lock:
+            if heavy:
+                with lock:
+                    ctx.tick(size, count)
+            else:
                 ctx.tick(size, count)
             local.bytes += size
             local.entries += count
 
         local.tick = tick
-        return start, end, chain(local, steps[start:end]), local.versions
+        branch = steps[start:end]
+        provider = getattr(local, "read_branch", None)
+        try:
+            try:
+                result = provider(branch) if provider else NotImplemented
+            except (Fault, OSError, ValueError) as exc:
+                # A provider refusal is a branch failure. Replaying it through
+                # another backend could bypass the original access decision.
+                if isinstance(exc, Fault) and exc.code == "stale_revision":
+                    raise
+                result = run_chain(local, branch, first_error=exc)
+            if result is NotImplemented:
+                result = chain(local, branch)
+            return result, local.versions
+        finally:
+            # Break the local tick closure's reference to the request and
+            # release the shared source data as soon as the batch finishes.
+            del local.tick
 
-    channel = getattr(ctx.host, "windows", None)
-    readers = channel.features.get("readers", 4) if channel else 4
-    if readers <= 1:
-        for span in spans:
-            yield run(span)
-        return
-    with ThreadPoolExecutor(max_workers=min(4, readers, len(spans)), thread_name_prefix="Brick read") as pool:
-        yield from pool.map(run, spans)
+    with contextlib.ExitStack() as stack:
+        budget = [LIMITS["file"]]
+        for name, count in counts.items():
+            if count > 1:
+                sources[name] = BatchSource(name, stack, budget)
+        try:
+            for i, (start, end) in enumerate(spans):
+                if start not in paths:
+                    # Stateful or special providers form a barrier, not a reason
+                    # to serialize the eligible portions of the entire request.
+                    yield start, end, chain(ctx, steps[start:end]), ctx.versions
+                    continue
+                if heavy:
+                    window = spans[i:i + workers.limit]
+                    # As the budget runs down, admit the remaining branches
+                    # serially. The shared ticker is authoritative even for
+                    # files that grew after the estimate was made.
+                    available = ctx.input_limit - ctx.bytes
+                    for left, right in window:
+                        if left not in paths:
+                            break
+                        available -= heavy.get(left, 0)
+                        if available < 0:
+                            break
+                        if left in heavy and left not in pending:
+                            pending[left] = workers.submit(run, left, right)
+                result, versions = pending.pop(start).result() if start in pending else run(start, end)
+                if workers:
+                    workers.observed(steps[start], paths[start], result)
+                yield start, end, result, versions
+        finally:
+            # No worker can retain the session or its handles past the receipt.
+            for future in pending.values():
+                future.cancel()
+            if pending:
+                wait(pending.values())
 
 
 def together(ctx, steps):
     """Return each independent read with its own row range and typed outcome."""
     bounds = [0, *(i for i, step in enumerate(steps) if step.link == "also"), len(steps)]
+    with contextlib.closing(independent_reads(ctx, steps, bounds)) as branches:
+        return collect_branches(ctx, branches)
+
+
+def collect_branches(ctx, branches):
     items, groups, receipts, versions = [], [], [], {}
     size = 0
     status, code = "ok", "collected"
-    for start, end, response, observed in independent_reads(ctx, steps, bounds):
+    for start, end, response, observed in branches:
         if status == "ok" and response["status"] != "ok":
             status, code = response["status"], response["code"]
         for step in response["steps"]:
@@ -33277,7 +33573,7 @@ def chain(ctx, steps):
                     inspections.failed.add(key)
 
 
-def run_chain(ctx, steps):
+def run_chain(ctx, steps, *, first_error=None):
     ctx.pure_read = all(step.spec.effect == "read" for step in steps)
     # Only pure record reductions may consume the verified text subset of a
     # mixed tree. No partial data can reach a write, program or saved value.
@@ -33354,6 +33650,8 @@ def run_chain(ctx, steps):
                        or s.get("exhausted") is False for s in receipts):
                     raise Fault("incomplete_snapshot")
                 ctx.recheck(ctx.versions)
+            if index == 0 and first_error is not None:
+                raise first_error
             outcome = dispatch(ctx, step, incoming)
             if not isinstance(outcome, type(output)):
                 raise Fault("missing_result")
@@ -33994,6 +34292,15 @@ def upload(ctx, op, frame):
     return {"status": "ok", "code": op, "upload": key, "index": ctx.uploads[key]["next"]}
 
 
+def remember_cursor(ctx, key, cursor):
+    while ctx.cursors and (
+        len(ctx.cursors) >= LIMITS["cursors"]
+        or sum(c["bytes"] for c in ctx.cursors.values()) + cursor["bytes"] > LIMITS["total"]
+    ):
+        ctx.cursors.popitem(last=False)
+    ctx.cursors[key] = cursor
+
+
 def result_page(ctx, data, rows=200, cursor=None, baseline=None, inspection=None):
     if data.get("schema") in ("native.v1", "native_bytes.v1") and hasattr(ctx, "native_page"):
         return ctx.native_page(ctx, data, cursor)
@@ -34035,11 +34342,6 @@ def result_page(ctx, data, rows=200, cursor=None, baseline=None, inspection=None
                 "bytes": len(encode(items)),
                 "expires": time.monotonic() + LIMITS["retention"],
             }
-            while ctx.cursors and (
-                len(ctx.cursors) >= LIMITS["cursors"]
-                or sum(c["bytes"] for c in ctx.cursors.values()) + cursor["bytes"] > LIMITS["total"]
-            ):
-                ctx.cursors.popitem(last=False)
         if planner:
             while True:
                 key = "R" + base64.urlsafe_b64encode(os.urandom(6)).decode()
@@ -34048,7 +34350,7 @@ def result_page(ctx, data, rows=200, cursor=None, baseline=None, inspection=None
         else:
             key = ident("R")
         cursor["position"] = end
-        ctx.cursors[key] = cursor
+        remember_cursor(ctx, key, cursor)
     elif cursor and cursor.get("baseline"):
         remember_read(ctx, cursor["origin"], cursor["baseline"])
     elif baseline:
@@ -34157,6 +34459,7 @@ def reserve(ctx, key, steps):
 class Engine:
     def __init__(self, context=None, **kwargs):
         self.ctx = context or Context(**kwargs)
+        self.ctx.read_workers = ReadWorkers(self.ctx)
         self.seen = set()
         self.active = None
         self.control_lock = threading.Lock()
@@ -34240,10 +34543,39 @@ class Engine:
 
     def shutdown(self):
         self.ctx.stop.set()
+        self.ctx.read_workers.close()
         for entry in list(self.ctx.runs.values()):
             entry["runner"].ctx.cancel.set()
             if entry.get("thread"):
                 entry["thread"].join(timeout=2)
+
+    def fork_reader(self, cancel):
+        """Private request state for one independent read. The owner publishes in order."""
+        reader = shallow_copy(self)
+        reader.ctx = local = shallow_copy(self.ctx)
+        reader.control_lock = threading.Lock()
+        reader.seen, reader.controls = set(), {}
+        local.cancel = cancel
+        local.cursors, local.read_history, local.receipts = OrderedDict(), OrderedDict(), OrderedDict()
+        local.last = None
+        local.plans, local.uploads = {}, {}
+        return reader
+
+    def publish_reader(self, reader):
+        trim(self.ctx)
+        self.seen.update(reader.seen)
+        for key, cursor in reader.ctx.cursors.items():
+            remember_cursor(self.ctx, key, cursor)
+        for uid, baseline in reader.ctx.read_history.items():
+            remember_read(self.ctx, uid, baseline)
+        if reader.ctx.last is not None:
+            self.remember_receipt(reader.ctx.last)
+
+    def remember_receipt(self, receipt):
+        self.ctx.last = receipt
+        self.ctx.receipts[receipt["id"]] = receipt
+        while len(self.ctx.receipts) > LIMITS["receipts"]:
+            self.ctx.receipts.popitem(last=False)
 
     def request(self, frame, on_start=None, on_log=None, *, _parsed=None, _local=False):
         ctx = self.ctx
@@ -34343,10 +34675,7 @@ class Engine:
             and isinstance(request_id, str)
             and response["code"] not in ("duplicate_id", "invalid_id")
         ):
-            ctx.last = {k: v for k, v in response.items() if k != "items"}
-            ctx.receipts[request_id] = ctx.last
-            while len(ctx.receipts) > LIMITS["receipts"]:
-                ctx.receipts.popitem(last=False)
+            self.remember_receipt({k: v for k, v in response.items() if k != "items"})
         if response["status"] == "ok" and frame.get("reply") == "brief":
             # Keep the full receipt addressable by request ID. Never trim
             # failures, skipped branches, change IDs, versions or page cursors.

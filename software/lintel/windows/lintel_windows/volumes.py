@@ -32,6 +32,7 @@ def translate(drives, name):
 
 class LintelContext(Context):
     file_codecs = FILE_CODECS
+    batch_scope = staticmethod(hold_parents)
 
     # The Windows mounts and the private rubbish tier use different filesystems.
     # Both the destination copy and source removal go in one change journal.
@@ -125,6 +126,7 @@ class LintelContext(Context):
         self.network = host
         super().__init__(root=host.data, host=host, language=language, gui=gui)
         self.inspections = Inspections()
+        self.file_indexes = getattr(host.windows, "file_indexes", None)
         self.cwd = self.drives[1]
         self.writer_lock = DATA / "writer.lock"
         if host.windows and any(
@@ -335,7 +337,14 @@ class LintelContext(Context):
         pool.put(self, path, raw)
         return raw
 
-    def read_pipeline(self, steps):
+    def read_branch(self, steps):
+        # Every branch still passes its own volume, path and provider checks.
+        # Ineligible or unresolvable sources need normal per-step diagnostics.
+        if hasattr(self, "workspace"):
+            return NotImplemented
+        return self.read_pipeline(steps, batch=True)
+
+    def read_pipeline(self, steps, *, batch=False):
         channel = getattr(self.host, "windows", None)
         if (
             not steps
@@ -344,7 +353,7 @@ class LintelContext(Context):
             or self.bytes
             or self.entries
             or steps[0].name not in channel.features["pipeline"]
-            or steps[0].link != "start"
+            or steps[0].link not in (("start", "also") if batch else ("start",))
             or steps[0].args.get("each")
             or steps[0].args.keys() & {"implementations", "signatures", "sites", "trace", "delta", "updates",
                                         "complete_lines"}
@@ -354,6 +363,10 @@ class LintelContext(Context):
             return NotImplemented
         source = steps[0].args
         path = self.lexical_path(source.get("path", source.get("source", ".")))
+        # Keep overlapping project scans on the shared source pool. A source
+        # inspection elsewhere need not disable the native pipeline.
+        if batch and any(root is None or inside(path, root) or inside(root, path) for root in self.project_batch):
+            return NotImplemented
         if self.drive(path) not in channel.features["drives"]:
             return NotImplemented
         self._scope(path, metadata=True)
@@ -363,6 +376,9 @@ class LintelContext(Context):
         data = channel.call(
             "pipeline",
             path=self.display(path),
+            source=getattr(self, "batch_source", None),
+            pool=getattr(self, "source_pool", None) if steps[0].spec.family == "projects" else None,
+            debit=self.tick if batch else None,
             steps=[[s.name, s.args, s.span] for s in steps],
             seconds=max(0, self.deadline - started),
         )
@@ -370,16 +386,20 @@ class LintelContext(Context):
             return NotImplemented
         counters = data.pop("counters", None)
         if self.metrics is not None:
-            self.metrics.update(counters or {})
+            for key, value in (counters or {}).items():
+                self.metrics[key] = self.metrics.get(key, 0) + value
             self.metrics.update(
                 route="windows",
                 pipeline=True,
-                provider_batches=1,
-                provider_bytes=channel.transferred - before,
-                provider_ms=round((time.monotonic() - started) * 1000, 3),
+                provider_batches=self.metrics.get("provider_batches", 0) + 1,
+                provider_bytes=self.metrics.get("provider_bytes", 0) + channel.transferred - before,
+                provider_ms=round(self.metrics.get("provider_ms", 0) + (time.monotonic() - started) * 1000, 3),
             )
         self.large_stream = data.pop("large_stream")
-        self.tick(data["bytes_read"], data["entries"])
+        for target, stamp in data.pop("observations").items():
+            self.record(target, ("win", *stamp))
+        if not batch:
+            self.tick(data["bytes_read"], data["entries"])
         data["cwd"] = self.display()
         return data
 

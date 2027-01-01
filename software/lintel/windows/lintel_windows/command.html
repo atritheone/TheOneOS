@@ -692,7 +692,7 @@
     }
     item('Copy', () => copyText(selection || (input ?? (output ? entry.output : entry.directive))), 'Ctrl+C');
     if (selection || output || input !== undefined) item('Copy directive', () => copyText(entry.directive));
-    if (selection && input !== undefined) item('Copy input', () => copyText(input));
+    if (selection && input !== undefined) item('Copy Input', () => copyText(input));
     if ((selection || !output) && entry.output) item('Copy Output', () => copyText(entry.output));
     item('Select all', () => getSelection().selectAllChildren(target), 'Ctrl+A');
     menu.hidden = false;
@@ -790,7 +790,7 @@
     plain.setAttribute('aria-pressed', 'false');
     copyOutput.setAttribute('aria-label', 'Copy original output for directive ' + number);
     const inputToggle = element('button'), inputBox = element('section');
-    const inputText = element('pre'), copyInput = element('button', 'Copy input');
+    const inputText = element('pre'), copyInput = element('button', 'Copy Input');
     inputText.className = 'result';
     inputText.setAttribute('aria-label', 'Attached input for directive ' + number);
     inputBox.className = 'attachment';
@@ -799,7 +799,7 @@
     inputToggle.setAttribute('aria-controls', inputBox.id);
     inputToggle.setAttribute('aria-expanded', 'false');
     inputToggle.setAttribute('aria-label', 'Input for directive ' + number);
-    copyInput.setAttribute('aria-label', 'Copy input for directive ' + number);
+    copyInput.setAttribute('aria-label', 'Copy Input for directive ' + number);
     inputBox.append(copyInput, inputText);
     header.append(code, status, copy, copyOutput, plain, taller, inputToggle, toggle);
     if (document.body.dataset.view === 'history') {
@@ -968,12 +968,16 @@
     }
     // A newer panel can take over without adding any rows to this one.
     const latest = page.lastInChat === true;
-    entries.classList.toggle('last-in-chat', latest);
     closed = page.closed && !latest && cursor === page.total;
-    message(page.unsaved ? 'Some calls could not be saved. They may be unavailable after reconnecting.' : '');
-    layout();
+    const warning = page.unsaved ? 'Some calls could not be saved. They may be unavailable after reconnecting.' : '';
+    // Idle polls must not rewrite the notice, remeasure the panel or scroll it.
+    const ownerChanged = latest !== entries.classList.contains('last-in-chat');
+    const noticeChanged = notice.textContent !== warning || notice.hidden !== !warning;
+    if (ownerChanged) entries.classList.toggle('last-in-chat', latest);
+    if (noticeChanged) message(warning);
+    if (changed || ownerChanged || noticeChanged) layout();
     if (cursor < page.total && page.entries.length) schedule(0);
-    else schedule(running ? 1000 : Math.min(latest ? 2000 : 10000, 400 * 1.5 ** Math.min(idle, 8)));
+    else schedule(running ? 1000 : Math.min(latest ? 2000 : 30000, 400 * 1.5 ** Math.min(idle, 11)));
   }
 
   // Poll only while displayed. These are local resource reads, never tool

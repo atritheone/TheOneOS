@@ -1,6 +1,7 @@
 """Serve Brick JSONL sessions and MCP connections over standard input and output."""
 
 import base64
+import copy
 import contextlib
 import ctypes
 import hashlib
@@ -14,13 +15,15 @@ import sys
 import threading
 import time
 import zlib
-from dataclasses import replace
+from collections import deque
+from dataclasses import dataclass, replace
+from functools import lru_cache
 from pathlib import Path
 
 import windows_brick as brick
 from windows_brick import ID, LIMITS
 from .execution import CONTROLS, DISCOVERY, LAUNCH, MODES
-from .inspection import BEHAVIOR, SourcePool
+from .inspection import BEHAVIOR, Inspections, SourcePool
 from .panels import Switch
 from .output import LogText, PagePlan, execution, native_output, page_rows, project, rejection, render
 
@@ -28,16 +31,19 @@ from .output import LogText, PagePlan, execution, native_output, page_rows, proj
 # pairs) and six per input byte. Keep the smaller Brick frame limit separate.
 MCP_LINE = 3 * 1024 * 1024
 OVERLONG = object()
+READ_DONE = object()
+INSPECTIONS = frozenset(("show outline of", "show dependencies of", "find definition", "find references to"))
+MONITORS = frozenset(("operation details", "read log", "wait for"))
 
 # Cache only the static panel. Turn data is fetched separately over MCP.
-COMMAND_URI = "ui://lintel/history-v10.html"
+COMMAND_URI = "ui://lintel/history-v11.html"
 SETTINGS_URI = "ui://lintel/settings-v1.html"
 PREFERENCES = "lintel://settings/current"
 PANEL_RULE = ("When resuming Brick after a visible assistant reply, progress update or another tool, "
               "set newPanel=true on the next call only.")
 # Codex reopens saved calls by their original URI. Advertise only the
 # current panel, but keep serving every previously shipped address.
-COMMAND_VIEWS = {COMMAND_URI, *(f"ui://lintel/history-v{v}.html" for v in range(1, 10)),
+COMMAND_VIEWS = {COMMAND_URI, *(f"ui://lintel/history-v{v}.html" for v in range(1, 11)),
                  *(f"ui://lintel/command-v{v}.html" for v in range(1, 6))}
 COMMAND_MIME = "text/html;profile=mcp-app"
 COMMAND_UI = {
@@ -47,15 +53,20 @@ COMMAND_UI = {
 }
 
 
-def command_view(uri, preferences=False):
+@lru_cache(maxsize=2)
+def command_html(mode):
     html = Path(__file__).with_name("command.html").read_text(encoding="utf-8")
+    return html.replace("<body>", f'<body data-view="{mode}">') if mode else html
+
+
+def command_view(uri, preferences=False):
+    mode = None
     if preferences:
         mode = "settings" if uri == SETTINGS_URI else "history"
-        html = html.replace("<body>", f'<body data-view="{mode}">')
     return {
         "uri": uri,
         "mimeType": COMMAND_MIME,
-        "text": html,
+        "text": command_html(mode),
         "_meta": {
             "openai/widgetHeightHint": 300 if uri == SETTINGS_URI else 28,
             "ui": COMMAND_UI,
@@ -106,13 +117,13 @@ def turn_key(params):
             first_id(turn.get("turn_id"), meta.get("turnId")))
 
 
-def command_styles(ctx, directive):
+def command_styles(language, directive):
     """Emphasise directive heads and connectors only, without probing paths."""
-    if ctx is None or not isinstance(directive, str) or len(directive) > 16384:
+    if language is None or not isinstance(directive, str) or len(directive) > 16384:
         return []
 
     try:
-        spans = brick.promptstylespans(directive, language=ctx.language, references=False)
+        spans = brick.promptstylespans(directive, language=language, references=False)
         return [[start, end, 700 if bold else 600] for start, end, bold, semi in spans if bold or semi]
     except Exception:
         # A display failure must never change the result of a tool call.
@@ -202,23 +213,26 @@ class PanelArchive:
             self.db.close()
             self.db = None
 
-    def save(self, panel):
+    def save(self, *panels):
         # Keep the bearer URI out of the database. Retry any unsaved prefix
         # atomically with the next call, including failures before the first success.
-        key = hashlib.sha256(panel.uri.encode("ascii")).digest()
-        db = self.connect()
-        with db:
+        # Protect the rows before taking the database write lock.
+        heads, entries = [], []
+        for panel in panels:
+            key = hashlib.sha256(panel.uri.encode("ascii")).digest()
             if panel.saved == 0 and panel.key[0]:
-                # Publish the new owner with its first saved entry. Later
-                # appends to an older connection must not reclaim the cog.
-                chat = hashlib.sha256(panel.key[0].encode()).digest()
-                db.execute("INSERT INTO chat_heads(chat, panel) VALUES (?, ?) "
-                           "ON CONFLICT(chat) DO UPDATE SET panel=excluded.panel", (chat, key))
+                heads.append((hashlib.sha256(panel.key[0].encode()).digest(), key))
             for index in range(panel.saved, len(panel.entries)):
                 length, packed = panel.entries[index]
-                body = protect_entry(packed, panel.uri, index)
-                db.execute("INSERT INTO entries VALUES (?, ?, ?, ?)", (key, index, length, body))
-        panel.saved = len(panel.entries)
+                entries.append((key, index, length, protect_entry(packed, panel.uri, index)))
+        db = self.connect()
+        with db:
+            if heads:
+                db.executemany("INSERT INTO chat_heads(chat, panel) VALUES (?, ?) "
+                               "ON CONFLICT(chat) DO UPDATE SET panel=excluded.panel", heads)
+            db.executemany("INSERT INTO entries VALUES (?, ?, ?, ?)", entries)
+        for panel in panels:
+            panel.saved = len(panel.entries)
 
     def page(self, uri, start, limit=PAGE_ENTRIES):
         key = hashlib.sha256(uri.encode("ascii")).digest()
@@ -270,15 +284,21 @@ class CommandHistory:
     def __init__(self):
         self.panels = {}
         self.archive = PanelArchive()
+        self.dirty = {}
+        self.short_styles = lru_cache(maxsize=64)(command_styles)
         self.lock = threading.Lock()
         self.size = 0
+
+    def styles(self, ctx, directive):
+        render = self.short_styles if isinstance(directive, str) and len(directive) <= 1024 else command_styles
+        return render(getattr(ctx, "language", None), directive)
 
     def begin(self, params, ctx=None):
         key = turn_key(params)
         args = params.get("arguments")
         directive = args.get("directive") if isinstance(args, dict) else None
         attachment = args.get("input") if isinstance(args, dict) else None
-        styles = command_styles(ctx, directive)
+        styles = self.styles(ctx, directive)
         split = isinstance(args, dict) and args.get("newPanel") is True
         with self.lock:
             # A thread can have many saved panels, but only its most recent
@@ -298,7 +318,7 @@ class CommandHistory:
             panel.styles = styles
             return panel
 
-    def finish(self, panel, packet, cancelled):
+    def finish(self, panel, packet, cancelled, *, defer=False):
         result = packet.get("result")
         announce = False
         if result is None:
@@ -348,17 +368,26 @@ class CommandHistory:
             panel.size += len(packed)
             self.size += len(packed)
             if panel.announced:
-                try:
-                    self.archive.save(panel)
-                except Exception:
-                    # Keep the command result and live history even if local storage fails.
-                    pass
+                self.dirty[panel] = None
+            if not defer:
+                self.flush()
             # Keep the whole current panel. Evict older panels as units, never
             # individual commands or the beginning of a long active history.
             while len(self.panels) > 1 and (len(self.panels) > 32 or self.size > 32 * 1024 * 1024):
                 victim = next((p for p in self.panels.values() if p.closed), next(iter(self.panels.values())))
                 victim.switch.close()
                 self.size -= self.panels.pop(victim.uri).size
+
+    def flush(self):
+        # The dispatcher calls this under the history lock before sending replies.
+        if self.dirty:
+            try:
+                self.archive.save(*self.dirty)
+            except Exception:
+                # A failed transaction leaves every saved offset unchanged.
+                # Retain live history, flag the gap and retry on the next append.
+                pass
+            self.dirty.clear()
 
     def read(self, uri, ctx=None):
         # The cursor counts completed calls. Running work never advances it.
@@ -401,7 +430,7 @@ class CommandHistory:
                     data["runningInputBytes"] = panel.input_bytes
                     if start == len(panel.entries):
                         running_input = panel.attachment
-                if panel.announced and panel.saved < len(panel.entries):
+                if panel.announced and panel.saved < len(panel.entries) and panel not in self.dirty:
                     data["unsaved"] = True
             if not attachment:
                 latest = panel is not None and panel.latest
@@ -429,7 +458,7 @@ class CommandHistory:
             row.pop("input", None)
             if panel is None and ctx is not None:
                 # Older archives used the same weight for arguments and connectors.
-                row["styles"] = command_styles(ctx, row.get("directive"))
+                row["styles"] = self.styles(ctx, row.get("directive"))
             data["entries"].append(row)
         return {"uri": uri, "mimeType": "application/json", "text": brick.encode(data).decode()}
 
@@ -664,7 +693,7 @@ def tool(allow_writes, allow_tests=False, execution="off", host_managed=False, a
     scope = ("Host-managed Brick. Windows account access outside the project." if host_managed
              else "Project queries and Windows inventory.")
     scope += (" Keep dedicated Codex tools for edits, reads and searches. For shell work use direct "
-              "Brick directives or launch the executable. Batch reads with also. See show MCP capabilities.")
+              "Brick directives or launch the executable. Join independent reads with also, reduce with then. See show MCP capabilities.")
     if aliases:
         common = ("tier", "change tier", "open tier", "search", "run", "create", "operation details", "session operations")
         pairs = ", ".join(f"{aliases.name(k)}={k}" for k in common)
@@ -1051,6 +1080,17 @@ def text_input(ctx, data):
         ctx.uploads.pop(handle, None)
 
 
+@dataclass
+class PendingRead:
+    request: dict
+    reader: object
+    monitor: bool
+    sample: object = None
+    future: object = None
+    panel: object = None
+    log: object = None
+
+
 class Server:
     def __init__(self, engine, reply="brief", *, allow_writes=False, allow_tests=False, execution="off",
                  host_managed=False, inline_panel=False, plugin_settings=False):
@@ -1069,6 +1109,9 @@ class Server:
         self.requests = queue.Queue(16)
         self.control_lock = threading.Lock()
         self.waiting = {}
+        self.reading = {}
+        self.pending = deque()
+        self.preparsed = None
         self.active = None
         self.ready = False
         # Older clients may have preapproved brick as a read-only tool.
@@ -1094,9 +1137,11 @@ class Server:
     def pending_call(self):
         # Session state stays single-threaded. A queued call can take its turn
         # while Windows keeps the foreground process and its streams alive.
-        return not getattr(self.ctx, "disconnected", False) and not self.requests.empty()
+        with self.control_lock:
+            return (not getattr(self.ctx, "disconnected", False)
+                    and any(uid not in self.reading for uid in self.waiting))
 
-    def call(self, args, panel=None):
+    def call(self, args, panel=None, parsed=None, *, isolated=False):
         if not isinstance(args, dict) or "directive" not in args or args.keys() - {"directive", "reply", "input"}:
             raise ValueError("One directive is required")
         reply = args.get("reply", self.reply)
@@ -1126,8 +1171,10 @@ class Server:
         try:
             start = time.perf_counter()
             self.ctx.prepared_launches = {}
-            steps = [self.references.resolve(step) for step in self.engine.parse_request(text)]
-            parse_ms = brick.elapsed(start)
+            steps, parse_ms = parsed if parsed is not None else (self.engine.parse_request(text), None)
+            steps = [self.references.resolve(step) for step in steps]
+            if parse_ms is None:
+                parse_ms = brick.elapsed(start)
             if not steps:
                 raise ValueError("Empty directive")
             # Bind a single attachment before preflight. Input never becomes
@@ -1222,7 +1269,8 @@ class Server:
                     result = dict(result, items=[dict(original, id=self.references.short(original["id"], "q"))])
             packet = response(result, result["status"] != "ok", compact=compact, auto=auto, undo=undo,
                               reuse=reuse, references=self.references, aliases=self.aliases, panel=panel)
-            inspections.delivered(cursor, not packet["isError"])
+            if not isolated or packet["isError"]:
+                inspections.delivered(cursor, not packet["isError"])
             return packet
         except brick.Fault as exc:
             fields = {k: v for k, v in exc.fields.items() if k in ("span", "column", "step", "group", "directive")}
@@ -1241,6 +1289,143 @@ class Server:
         with self.write_lock:
             self.writer.write(data)
             self.writer.flush()
+
+    def start_read(self, request):
+        """Overlap only self-contained reads. All other messages are ordering barriers."""
+        self.preparsed = None
+        self.sample = None
+        workers = self.ctx.read_workers
+        if (not self.ready or workers.limit == 1 or not self.host_managed or not isinstance(request, dict)
+                or request.get("method") != "tools/call" or request.get("jsonrpc") != "2.0"
+                or type(request.get("id")) not in (str, int)
+                or len(self.engine.seen) + len(self.pending) >= LIMITS["requests"]):
+            return False
+        uid, params = request["id"], request.get("params")
+        if not isinstance(params, dict) or params.get("name") != "brick":
+            return False
+        args = params.get("arguments")
+        if not isinstance(args, dict):
+            return False
+        if self.history and type(args.get("newPanel")) is bool:
+            args = {k: v for k, v in args.items() if k != "newPanel"}
+        text = args.get("directive")
+        reply = args.get("reply", self.reply)
+        if (args.keys() - {"directive", "reply"} or reply not in REPLIES or reply == "reuse"
+                or not isinstance(text, str) or not text or len(text) > 4096 or "\0" in text):
+            return False
+        started = time.perf_counter()
+        try:
+            steps = self.engine.parse_request(text)
+        except (brick.Fault, ValueError, TypeError, KeyError):
+            return False
+        parsed = steps, brick.elapsed(started)
+        if not steps:
+            return False
+        monitor = (len(steps) == 1 and steps[0].name in MONITORS
+                   and str(steps[0].args.get("target", "")).startswith("WIN")
+                   and not steps[0].args.keys() & {"reference", "it", "each"})
+        if not monitor and not brick.independent_source(steps, INSPECTIONS):
+            # The dispatcher can reuse syntax after the barrier. Resolve
+            # references, authorise and validate against live state at execution.
+            self.preparsed = parsed
+            return False
+        sample = None
+        if not monitor:
+            first = steps[0]
+            try:
+                path = self.ctx.lexical_path(first.args.get("path", "."))
+            except (brick.Fault, OSError, ValueError):
+                self.preparsed = parsed
+                return False
+            sample = first, path
+            # Avoid handoff and context setup for a short read. When multiple
+            # panel calls arrive together they can also share a durable commit.
+            if (not self.pending and (not self.history or len(self.waiting) == 1)
+                    and workers.small(first, path)):
+                self.preparsed, self.sample = parsed, sample
+                return False
+        with self.control_lock:
+            if uid in self.reading or self.waiting.get(uid) or getattr(self.ctx, "disconnected", False):
+                return False
+            self.reading[uid] = threading.Event()
+        # Run the normal policy, engine and renderer in a private request
+        # context. Only the dispatcher publishes aliases, cursors and receipts.
+        reader = copy.copy(self)
+        reader.engine = self.engine.fork_reader(self.reading[uid])
+        ctx = reader.ctx = reader.engine.ctx
+        reader.references = References()
+        ctx.inspections = Inspections()
+        ctx.inspections.index = self.ctx.inspections.index
+        ctx.host = ctx.adapter = copy.copy(self.ctx.host)
+        ctx.host.windows = copy.copy(self.ctx.host.windows)
+        ctx.host.windows.ctx = ctx
+        if monitor:
+            host = self.ctx.host.windows.host
+            if not any(job.monitor for job in self.pending):
+                host.prune()
+            ctx.host.windows.host = copy.copy(host)
+            ctx.host.windows.host.observing = True
+            ctx.connector_policy = Policy(reader)
+        job = PendingRead(request, reader, monitor, sample)
+        job.future = workers.submit(reader.call, args, job, parsed, isolated=True)
+        self.pending.append(job)
+        job.future.add_done_callback(self.read_finished)
+        return True
+
+    def read_finished(self, future):
+        # Wake the dispatcher even if the client has no more frames to send.
+        # Never block a worker behind a full queue.
+        try:
+            self.requests.put_nowait(READ_DONE)
+        except queue.Full:
+            pass
+
+    def ordered(self):
+        """Keep at most one window in flight. Results commit in arrival order."""
+        while True:
+            if self.pending:
+                first = self.pending[0]
+                if self.history and first.panel is None:
+                    first.panel = self.history.begin(first.request["params"], self.ctx)
+                if first.future.done() or len(self.pending) >= self.ctx.read_workers.limit:
+                    self.pending.popleft()
+                    yield first.request, first
+                    del first
+                    continue
+            # Release idle threads without polling or interrupting long reads.
+            workers = self.ctx.read_workers
+            try:
+                request = self.requests.get(timeout=300 if workers.pool and not self.pending else None)
+            except queue.Empty:
+                workers.close()
+                continue
+            if request is READ_DONE or self.start_read(request):
+                continue
+            while self.pending:
+                first = self.pending.popleft()
+                yield first.request, first
+                del first
+            if request is None:
+                return
+            yield request, None
+
+    def publish(self, job):
+        reader = job.reader
+        try:
+            packet = job.future.result()
+        finally:
+            reader.ctx.host.windows.ctx = None
+            reader.ctx.connector_policy = None
+        self.engine.publish_reader(reader.engine)
+        if job.sample:
+            self.ctx.read_workers.observed(*job.sample, reader.ctx.last)
+        self.references.targets.update(reader.references.targets)
+        self.references.names.update(reader.references.names)
+        if reader.ctx.last is not None:
+            self.ctx.inspections.last = None
+            if reader.ctx.inspections.pending:
+                self.ctx.inspections.commit(*reader.ctx.inspections.pending)
+        return packet
 
     def settings_call(self, name, args):
         if name == "settings":
@@ -1298,6 +1483,8 @@ class Server:
             if not line:
                 with self.control_lock:
                     self.ctx.disconnected = True
+                    for cancel in self.reading.values():
+                        cancel.set()
                     if self.active is not None:
                         self.ctx.cancel.set()
                 self.requests.put(None)
@@ -1319,7 +1506,9 @@ class Server:
                     uid = params.get("requestId") if isinstance(params, dict) else None
                     if type(uid) in (int, str):
                         with self.control_lock:
-                            if uid == self.active:
+                            if uid in self.reading:
+                                self.reading[uid].set()
+                            elif uid == self.active:
                                 self.ctx.cancel.set()
                             elif uid in self.waiting:
                                 self.waiting[uid] = True
@@ -1335,7 +1524,8 @@ class Server:
 
     def run(self):
         threading.Thread(target=self.receive, daemon=True).start()
-        while (request := self.requests.get()) is not None:
+        replies = []
+        for request, job in self.ordered():
             overlong = request is OVERLONG
             if overlong:
                 request = False
@@ -1413,13 +1603,19 @@ class Server:
                             if not isinstance(args["newPanel"], bool):
                                 raise ValueError("Expected a boolean panel switch")
                             args = {k: v for k, v in args.items() if k != "newPanel"}
-                        panel = self.history.begin(params, self.ctx)
+                        panel = job.panel if job and job.panel else self.history.begin(params, self.ctx)
                     if cancelled:
                         packet["error"] = {"code": -32800, "message": "Request cancelled"}
+                    elif job:
+                        packet["result"] = self.publish(job)
+                        if panel:
+                            panel.log = job.log
                     elif params["name"] != "brick":
                         packet["result"] = self.settings_call(params["name"], args)
                     else:
-                        packet["result"] = self.call(args, panel)
+                        packet["result"] = self.call(args, panel, self.preparsed)
+                        if self.sample and not packet["result"]["isError"]:
+                            self.ctx.read_workers.observed(*self.sample, self.ctx.last)
                 else:
                     packet["error"] = {"code": -32601, "message": "Unknown method or tool"}
             except (ValueError, TypeError, KeyError):
@@ -1429,9 +1625,21 @@ class Server:
                     self.active = None
                     if method == "tools/call" and type(uid) in (int, str):
                         self.waiting.pop(uid, None)
+                        self.reading.pop(uid, None)
             if panel is not None:
-                self.history.finish(panel, packet, self.ctx.cancel.is_set())
+                cancel = job.reader.ctx.cancel if job else self.ctx.cancel
+                # Amortise a durable commit only over reads that have already
+                # finished. Never wait for the next call or acknowledge early.
+                defer = bool(job and self.pending and self.pending[0].future.done())
+                self.history.finish(panel, packet, cancel.is_set(), defer=defer)
+                if defer:
+                    replies.append(packet)
+                    continue
+            for reply in replies:
+                self.send(reply)
+            replies.clear()
             self.send(packet)
+            job = None
         return 0
 
 
@@ -1445,4 +1653,5 @@ def serve(engine, reply="brief", *, allow_writes=False, allow_tests=False, execu
     finally:
         if server.history:
             with server.history.lock:
+                server.history.flush()
                 server.history.archive.close()
