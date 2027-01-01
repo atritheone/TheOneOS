@@ -15,7 +15,7 @@ from pathlib import Path
 
 import windows_brick as brick
 from . import files
-from .execution import (CONTROLS, INPUT_CONTROLS, LAUNCH, Budget, ConsoleJob, Job, Resolver,
+from .execution import (CONTROLS, INPUT_CONTROLS, LAUNCH, Budget, ConsoleJob, Job, Resolver, native_step,
                         detached, environment_block, identity, private_utf8, restore_console, result, verified)
 from .files import pinned
 from .storage import SYSTEM, k
@@ -809,7 +809,7 @@ class Native:
         try:
             emit(LEAVE)
             request["size"] = list(os.get_terminal_size())
-            job = self.call("windows", name="launch windows", args=request)
+            job = self.call("windows", name="run", args=request)
             target = job["items"][0]["id"]
             while True:
                 ctx.tick()
@@ -886,7 +886,7 @@ class Native:
                 raise brick.Fault("launch_not_authorised", status="denied")
             plan = prepared[1]
         else:
-            plan = self.host.resolver.prepare(ctx, args)
+            plan = self.host.resolver.prepare(ctx, step)
         request = dict(args, _resolved=plan, path=ctx.display(plan.cwd))
         if args.get("front"):
             if not ctx.gui:
@@ -926,7 +926,7 @@ class Native:
         result = brick.Result(**job)
         if targets and not result.data.get("truncated"):
             obj = self.host.jobs[target]
-            brick.save_job_output(ctx, result, targets, lambda s: obj.read(s, 0, obj.length[s]), "launch windows")
+            brick.save_job_output(ctx, result, targets, lambda s: obj.read(s, 0, obj.length[s]), step.name)
         return result
 
     def provide(self, ctx, step, args, incoming):
@@ -944,19 +944,19 @@ class Native:
             return brick.result([dict(name=key, defined=value is not None, inherited=key in self.host.resolver.env,
                                       value="[redacted]" if value and PRIVATE_FIELD.search(key) else value)])
         if name == "find windows tool":
-            plan = self.host.resolver.prepare(ctx, args)
+            plan = self.host.resolver.prepare(ctx, step)
             row = dict(name=plan.tool.stem, path=str(plan.tool))
             if plan.exe != plan.tool:
                 row["host"] = str(plan.exe)
             return brick.result([row], "resolved")
-        if (name in LAUNCH or name == "run") and not args.get("detached") and hasattr(ctx, "connector_policy"):
+        if name in LAUNCH and not args.get("detached") and hasattr(ctx, "connector_policy"):
             # A session's job limit includes both Windows and isolated jobs.
             active = sum(not j.done.is_set() for j in self.host.jobs.values())
             if ctx.jobs:
                 active += sum(r["state"] == "running" for r in ctx.host.operations.records())
             if active >= self.host.max_jobs:
                 raise brick.Fault("job_limit", f"All {self.host.max_jobs} job slots are occupied. Wait for an operation.")
-        if name in LAUNCH:
+        if native_step(step):
             return self.launch(ctx, step, args, incoming)
         if step.spec.family == "windows" and name not in CONTROLS:
             if step.spec.effect == "read" and name not in ("list windows tools", "find windows tool"):

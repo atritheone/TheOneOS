@@ -27,10 +27,14 @@ from .storage import SYSTEM, k
 MODES = ("off", "granted", "native")
 INPUT_CONTROLS = {"send input to", "close input of", "interrupt operation", "resize terminal"}
 CONTROLS = {"operation details", "stop operation", "wait for", "read log", "follow log"} | INPUT_CONTROLS
-LAUNCH = {"launch windows", "pipe to"}
+LAUNCH = {"run", "pipe to"}
 OUTPUT_ENCODINGS = {"utf8": "utf-8", "utf-8": "utf-8", "utf16le": "utf-16-le", "utf16be": "utf-16-be",
                     "ansi": "mbcs", "oem": "oem", "bytes": None, "auto": "auto"}
 DISCOVERY = {"list windows tools", "find windows tool"}
+
+
+def native_step(step):
+    return step.name == "pipe to" or step.name == "run" and not brick.isolated_python(step.args)
 
 
 def environment():
@@ -222,13 +226,23 @@ class Resolver:
             raise brick.Fault("tool_not_granted", status="denied")
         return final
 
-    def prepare(self, ctx, args):
+    def prepare(self, ctx, step):
+        args = step.args
         if self.mode == "off":
             raise brick.Fault("execution_disabled", status="denied")
         if self.mode != "native" and args.keys() & {"environment", "inherit", "detached"}:
             raise brick.Fault("native_execution_required", status="denied")
         try:
-            cwd = ctx.resolve(args.get("path", "."))
+            # Discovery and pipes take a tool and an optional working path.
+            # Both forms of run take the same target and working directory.
+            if step.name != "run":
+                target, cwd = args["tool"], ctx.resolve(args.get("path", "."))
+            else:
+                target, cwd = args["path"], ctx.resolve(args.get("cwd", "."))
+                if target.casefold().endswith(".py") and not step.spelling.casefold().startswith("launch"):
+                    # Keep the same script when switching from the isolated Runner.
+                    # Old launch commands still use explicit paths or PATH, never an implicit local file.
+                    target = str(ctx.resolve(target))
             limit = os.getenv("LINTEL_WINDOWS_ROOT")
             if limit and not cwd.is_relative_to(Path(limit).resolve(strict=True)):
                 raise brick.Fault("outside_workspace", status="denied")
@@ -237,7 +251,7 @@ class Resolver:
             with pinned(cwd):
                 env = process_environment(self.env, args)
                 dirs = tuple(directories(env.get("PATH", ""))) if args.keys() & {"environment", "inherit"} else self.dirs
-                tool = self.locate(ctx, args["tool"], cwd, dirs)
+                tool = self.locate(ctx, target, cwd, dirs)
                 exe = tool
                 argv = tuple(brick.program_arguments(ctx, args))
                 paths = [tool]
@@ -263,7 +277,7 @@ class Resolver:
                     paths.append(exe)
                 if args.get("encoding", "auto").lower() not in OUTPUT_ENCODINGS:
                     raise brick.Fault("invalid_encoding", "Choose utf8, utf16le, utf16be, ansi, oem, bytes or auto.")
-                brick.seconds(args, 60, maximum=brick.duration_limit(ctx, "launch windows", args))
+                brick.seconds(args, 60, maximum=brick.duration_limit(ctx, "run", args))
                 return Launch(tool, cwd, identity(cwd)[:2], exe, argv, line or command(exe, argv), env,
                               tuple((path, identity(path)) for path in paths))
         except PermissionError:

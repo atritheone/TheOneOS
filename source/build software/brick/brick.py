@@ -7603,7 +7603,6 @@ def segmentstyles(segment, language, link, match, paths, references=True):
     yield start, end, True
     rest = words[count:]
     if rest:
-        spec = language.argument_spec(spec, rest)
         marked = syntaxbounds(spec, rest, references=references)
         if marked is None:
             marked = partialbounds(spec, rest, references=references)
@@ -23493,6 +23492,8 @@ def brief(spec):
 
 
 def description(spec):
+    if spec.windows_run:
+        return spec.description
     if spec.name in NOTES:
         return NOTES[spec.name]
     if spec.description:
@@ -23730,7 +23731,6 @@ DEFAULTS = {
     "replace": {"matches": 1},
     "search": {"case": False, "pattern": False, "context": 0},
     "run": {"seconds": 30, "behind_seconds": 600, "stdin": "eof"},
-    "launch windows": {"seconds": 60, "stdin": "eof", "encoding": "auto"},
     "wait for": {"seconds": 30},
     "read service log": {"last": 30},
     "build project": {"seconds": 120},
@@ -23794,6 +23794,10 @@ class Spec:
         return self.family + "." + self.name.replace(" ", "_")
 
     @property
+    def windows_run(self):
+        return self.name == "run" and "native @native" in self.clauses
+
+    @property
     def requires_confirmation(self):
         return self.effect == "irreversible" and self.name not in DESTROY
 
@@ -23832,7 +23836,11 @@ class Spec:
             requires.append("original_authority")
         if self.effect == "network":
             requires.append("network")
-        if self.effect == "launch" and self.name != "run recipe":
+        defaults = DEFAULTS.get(self.name, {})
+        if self.windows_run:
+            requires.append("operations.runner or windows.execution")
+            defaults = {"python_file": defaults, "native": {"seconds": 60, "stdin": "eof", "encoding": "auto"}}
+        elif self.effect == "launch" and self.name != "run recipe":
             requires.append("windows.execution" if self.family == "windows" else "operations.runner")
         return {
             "id": self.id,
@@ -23845,7 +23853,7 @@ class Spec:
             "operands": rules,
             "clauses": clauses,
             "exclusive": [group for group in excludes if len(group) > 1],
-            "defaults": DEFAULTS.get(self.name, {}),
+            "defaults": defaults,
             "requires": requires,
             "returns": self.returns,
             "accepts": self.accepts,
@@ -24324,23 +24332,25 @@ def entries(original=(), *, windows=False):
             f"appending {key} to {{{key}:word}} @append_{key}",
         )
     )
-    add(
-        "run",
-        ("{path:word} {arguments:words}", "{path:word}"),
-        (
-            "in {cwd:word}",
-            *argument_sources,
-            *sources,
-            "with open input @open_input",
-            *destinations,
-            *TIME,
-            "front @front",
-            "behind @behind",
-        ),
-        "operation",
-        effect="launch",
-        examples=("run software.py behind", "run software.py 'two words' behind", "run worker.py with open input"),
-    )
+    run_forms = ("{path:word} {arguments:words}", "{path:word}")
+    inputs = (*sources, "with open input @open_input")
+    if windows:
+        options = (*argument_sources, "inheriting {inherit:word}", "with environment {environment:word}")
+        lifetime = ("using encoding {encoding:word}", *destinations, *TIME, "behind @behind")
+        add("run", ("{path:word} with {arguments:words}", *run_forms),
+            ("native @native", "in front @front", "front @front", "in {cwd:word}", *options,
+             *inputs, "interactive @interactive", *lifetime, "detached @detached"),
+            "operation", effect="launch",
+            aliases=() if "r" in old.get("run", {}).get("aliases", ()) else ("r",),
+            description="Run a Windows program by name or path. Run FILE.py uses the isolated Runner. "
+                        "Run FILE.py native uses Windows Python on the original file. Use with input for attached text, with open input for a pipe "
+                        "or interactive for a Windows terminal. Quote literal keywords.",
+            examples=("run python with '--version'", "run VBoxManage list vms", "run software.py with 'two words'",
+                      "run software.py native with 'two words'", "run python with '-' with input", "run python interactive behind"))
+    else:
+        add("run", run_forms, ("in {cwd:word}", *argument_sources, *inputs, *destinations, *TIME,
+                               "front @front", "behind @behind"), "operation", effect="launch",
+            examples=("run software.py behind", "run software.py 'two words' behind", "run worker.py with open input"))
     add("wait for", TARGET, TIME, "operation")
     add("operation details", TARGET, output="operation")
     log_format = ("as {format:word}",)
@@ -24371,18 +24381,9 @@ def entries(original=(), *, windows=False):
     if windows:
         family = "windows"
         program = ("{tool:word} with {arguments:words}", "{tool:word} {arguments:words}", "{tool:word}")
-        options = ("in {path:word}", *argument_sources, "inheriting {inherit:word}", "with environment {environment:word}")
-        lifetime = ("using encoding {encoding:word}", *destinations, *TIME, "behind @behind")
-        add("launch windows", program,
-            ("in front @front", *options, *sources, "with open input @open_input", "interactive @interactive",
-             *lifetime, "detached @detached"), "operation", effect="launch",
-            aliases=("launch",), description="Run a Windows program with literal arguments. Use with input for attached text, "
-            "with open input for a pipe or interactive for a Windows terminal. Quote directive keywords.",
-            examples=("launch windows python with '--version' in 2/work behind", "launch python with '-' with input",
-                      "launch python with '-i' interactive behind"))
-        add("pipe to", program, (*options, *lifetime), "operation", accepts=("records",), effect="launch",
+        add("pipe to", program, ("in {path:word}", *options, *lifetime), "operation", accepts=("records",), effect="launch",
             description="Feed completed stdout bytes or UTF-8 records to the next Windows program.",
-            examples=("launch python with '--version' then pipe to findstr with 'Python'",))
+            examples=("run python with '--version' then pipe to findstr with 'Python'",))
         add("find windows tool", "{tool:word}", description="Resolve one authorised executable without running it.",
             examples=("find windows tool python",))
         for noun in ("tools", "services", "disks", "interfaces"):
@@ -24899,6 +24900,10 @@ def shape(rule):
     return result
 
 
+def isolated_python(args):
+    return not args.get("native") and args["path"].casefold().endswith(".py")
+
+
 def bind(spec, args):
     if not isinstance(args, dict):
         raise Fault("invalid_arguments")
@@ -25025,7 +25030,11 @@ def bind(spec, args):
         or any(c in args[k] for c in "\r\n" for k in ("old", "new"))
     ):
         raise Fault("conflicting_clauses", "Use at line for one match on one line of one file.")
-    if spec.name in ("run", "launch windows", "pipe to"):
+    if spec.name in ("run", "pipe to"):
+        if spec.windows_run and isolated_python(args) and args.keys() & {
+            "interactive", "encoding", "detached", "inherit", "environment"
+        }:
+            raise Fault("invalid_arguments", "This option needs native execution. Use run FILE.py native or remove the option.")
         if args.get("path_arguments") and not args.get("argument_value"):
             raise Fault("invalid_arguments")
         if (sum(k in args for k in ("input", "attached", "source_job")) > 1
@@ -25066,7 +25075,7 @@ def bind(spec, args):
     return args
 
 
-def parse_args(spec, rest, *, syntax=None, references=True):
+def parse_args(spec, rest, *, syntax=None, references=True, legacy_launch=False):
     """Optionally collect the syntax tokens of the winning rules for display."""
     if spec.name in DESTROY:
         # Never reinterpret the old suffix as part of a multiword target.
@@ -25087,10 +25096,18 @@ def parse_args(spec, rest, *, syntax=None, references=True):
         else:
             raise Fault("invalid_arguments", "Put matching case after the path. Try search 'TERM' in 'PATH' matching case.",
                         span=[rest[1].start, rest[2].end])
-    args, upper = {}, len(spec.clauses)
-    while rest and spec.clauses:
+    clauses = spec.clauses
+    if spec.windows_run and rest:
+        if legacy_launch or not rest[0].text.casefold().endswith(".py"):
+            # Only a Python file has two modes. Leave native alone in program arguments.
+            clauses = tuple(c for c in clauses if c != "native @native")
+        elif len(rest) > 2 and rest[1].key == "native":
+            # Also accept the mode immediately after the file, before its arguments.
+            rest = [rest[0], *rest[2:], rest[1]]
+    args, upper = {}, len(clauses)
+    while rest and clauses:
         options = []
-        for index, clause in enumerate(spec.clauses):
+        for index, clause in enumerate(clauses):
             length = sum(not isinstance(p, str) or not p.startswith("@") for p in parts(clause))
             if length <= len(rest):
                 marks = [] if syntax is not None else None
@@ -25106,12 +25123,12 @@ def parse_args(spec, rest, *, syntax=None, references=True):
             raise Fault("conflicting_clauses", "Use each clause only once.")
         if not (spec.name in ("read", "search") and "encoding" in value
                 or spec.name == "search" and "case" in value):
-            if -negative >= upper and spec.name not in ("run", "launch windows", "pipe to", "read windows events from"):
+            if -negative >= upper and spec.name not in ("run", "pipe to", "read windows events from"):
                 raise Fault("conflicting_clauses", "Check clause order and repetitions.")
             upper = -negative
         args.update(value)
         rest = rest[:-length]
-    reserved = file_words(spec.rules, spec.clauses)
+    reserved = file_words(spec.rules, clauses)
     for rule in spec.rules:
         fields = match(rule, rest, reserved, syntax=syntax, references=references,
                        whole_source=spec.name == "copy" and rule == "{source:glob}")
@@ -25122,6 +25139,8 @@ def parse_args(spec, rest, *, syntax=None, references=True):
         if spec.name == "replace" and "with" not in rule and any(w.key == "with" for w in rest):
             raise Fault("invalid_arguments", "Use replace old with new in path.")
         values = {**fields, **args}
+        if legacy_launch:
+            values["native"] = True
         if (spec.name in ("search", "list files", "list tiers", "open tier", "open tiers", "expose tier", "expose tiers")
                 and "path" in fields and not rest[-1].quoted and any(c in rest[-1].text for c in "*?[")):
             # Only an unquoted leaf pattern expands. Preserve literal operands
@@ -25412,6 +25431,7 @@ class Language:
     links = LINKS
 
     def __init__(self, original=(), services=(), *, windows=False):
+        self.windows = windows
         self.specs = entries(original, windows=windows)
         self.services = {}
         if services:
@@ -25431,6 +25451,11 @@ class Language:
                 for word in key.split():
                     node = node.setdefault(word, {})
                 node[""] = spec
+
+        if windows:
+            # Parse older commands without publishing a second directive or alias.
+            run = self.by_name["run"]
+            self.trie["launch"] = {"": run, "windows": {"": run}}
 
         for service in self.services.values():
             for spec in service.directives:
@@ -25466,14 +25491,6 @@ class Language:
             return False
         return len(words) >= 3 or words[1].key not in ("last", "request")
 
-    def argument_spec(self, spec, rest):
-        # On Windows, run FILE.py stays on the isolated Runner. A
-        # program name or executable uses exactly the launch policy.
-        if (spec.name == "run" and "launch windows" in self.by_name and rest and not rest[0].parameter
-                and Path(rest[0].text).suffix.casefold() in ("", ".exe", ".com", ".cmd", ".bat", ".js", ".cjs", ".mjs")):
-            return self.by_name["launch windows"]
-        return spec
-
     def complete(self, text):
         words = list(tokens(text, partial=True))
         last = max((i for i, w in enumerate(words) if w.key in LINKS), default=-1)
@@ -25494,7 +25511,7 @@ class Language:
         words = words[last + 1 :]
         spec, length = self.head(words)
         if spec and len(words) > length:
-            if spec.name in ("run", "launch windows", "pipe to") and words[-1].key in ("front", "behind", "detached"):
+            if spec.name in ("run", "pipe to") and words[-1].key in ("front", "behind", "detached"):
                 return proposals  # Offer a canonical ending even when options may be reordered.
             # Try a representative suffix with the real binder. This omits
             # repeats, out-of-order clauses and contradictory options.
@@ -25514,7 +25531,9 @@ class Language:
                     rest = words[length : len(words) - used]
                     try:
                         parse_args(spec, rest)
-                        parse_args(spec, rest + suffix)
+                        amended = parse_args(spec, rest + suffix)
+                        if clause == "native @native" and not amended.get("native"):
+                            continue
                     except Fault:
                         continue
                     proposals.append(usage(clause))
@@ -25524,7 +25543,7 @@ class Language:
     def parse(self, text, *, parameters=None, fragment=False):
         result, words, link = [], [], "start"
         stream = list(tokens(text, comparisons=True))
-        windows = "read context for" in self.by_name
+        windows = self.windows
         if windows:
             stream = compound_words(stream)
         for token in [*stream, Token(";", len(text), len(text))]:
@@ -25600,8 +25619,7 @@ class Language:
                 rest = words[n:]
                 if parameters:
                     rest = parameter_tokens(rest, parameters)
-                spec = self.argument_spec(spec, rest)
-                args = parse_args(spec, rest)
+                args = parse_args(spec, rest, legacy_launch=windows and words[0].key == "launch")
             except Fault as error:
                 error.fields.setdefault("span", span)
                 raise
@@ -25622,11 +25640,22 @@ class Language:
             ):
                 raise Fault("invalid_call")
             spec = self.by_id.get(item["id"])
+            values = item.get("args", {})
+            if self.windows and item["id"] == "windows.launch_windows":
+                if not isinstance(values, dict) or "tool" not in values or values.keys() & {"cwd", "native"}:
+                    raise Fault("invalid_arguments")
+                spec = self.by_name["run"]
+                values = dict(values)
+                if "path" in values:
+                    values["cwd"] = values.pop("path")
+                values["path"] = values.pop("tool")
+                values["native"] = True
             if not spec:
                 raise Fault("unknown_directive")
-            args = bind(spec, item.get("args", {}))
+            args = bind(spec, values)
             link = item.get("link", "then" if index else "start")
-            steps.append(Step(spec, args, link, (), spec.name))
+            spelling = "launch" if item["id"] == "windows.launch_windows" else spec.name
+            steps.append(Step(spec, args, link, (), spelling))
         return self.check(steps)
 
     @staticmethod
@@ -25773,7 +25802,7 @@ def revision(key):
 
 
 def duration_limit(ctx, name, args):
-    if args.get("behind") and name in ("launch windows", "pipe to", "run"):
+    if args.get("behind") and name in ("pipe to", "run"):
         return getattr(ctx, "background_seconds", 86400)
     return LIMITS["seconds"]
 
@@ -33042,6 +33071,10 @@ def explain(ctx, name, a):
                     "stdin": "attached input, file, completed job, live input or EOF",
                     "input_bytes": job_input_limit(ctx),
                 }
+                if spec.windows_run:
+                    schema["runner"].pop("roots")
+                    schema["runner"]["target"] = ".py without native"
+                    schema["runner"]["native_arguments"] = LIMITS["native_arguments"]
             return result([schema], "help")
         a = {"category": topic}
     category = a.get("category", "").casefold()

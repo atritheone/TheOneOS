@@ -22,7 +22,7 @@ from pathlib import Path
 
 import windows_brick as brick
 from windows_brick import ID, LIMITS
-from .execution import CONTROLS, DISCOVERY, LAUNCH, MODES
+from .execution import CONTROLS, DISCOVERY, LAUNCH, MODES, native_step
 from .inspection import BEHAVIOR, Inspections, SourcePool
 from .panels import Switch
 from .output import LogText, PagePlan, execution, native_output, page_rows, project, rejection, render
@@ -693,14 +693,19 @@ def tool(allow_writes, allow_tests=False, execution="off", host_managed=False, a
     scope = ("Host-managed Brick. Windows account access outside the project." if host_managed
              else "Project queries and Windows inventory.")
     scope += (" Keep dedicated Codex tools for edits, reads and searches. For shell work use direct "
-              "Brick directives or launch the executable. Join independent reads with also, reduce with then. See show MCP capabilities.")
+              "Brick directives. Join independent reads with also, reduce with then. See show MCP capabilities.")
     if aliases:
         common = ("tier", "change tier", "open tier", "search", "run", "create", "operation details", "session operations")
         pairs = ", ".join(f"{aliases.name(k)}={k}" for k in common)
         scope += f" Use shortest Brick aliases ({pairs}). See list directives for others."
     search = aliases.name("search") if aliases else "search"
+    run = aliases.name("run") if aliases else "run"
     if execution != "off":
-        scope += f" Windows user rights ({execution}) - launch TOOL with 'ARG' [with input | interactive] [behind]."
+        scope += f" Windows user rights ({execution}) - {run} TOOL with 'ARG' [with input | interactive] [behind]."
+    if host_managed:
+        scope += f" {run} FILE.py uses an isolated copy."
+    if execution == "native":
+        scope += f" {run} FILE.py native uses Windows Python."
     if allow_tests:
         scope += " Tests - run tests in DIR using unittest."
     if allow_writes:
@@ -941,20 +946,19 @@ class Policy:
                 end = next((n for n in range(index+1, len(chain)) if chain[n].link == "also"), len(chain))
                 chain, index = chain[start:end], index-start
             prior = chain[index-1] if index else None
-            runner = {"run"} if server.host_managed else set()
             if name == "read its log":
-                if not prior or prior.name not in LAUNCH | runner | {"operation details", "wait for"} or step.link != "then":
+                if not prior or prior.name not in LAUNCH | {"operation details", "wait for"} or step.link != "then":
                     return deny("session_operation_required")
             elif name == "pipe to":
                 if not prior or step.link != "then":
                     return deny("invalid_execution_chain")
-                if any(s.spec.effect != "read" and s.name not in LAUNCH | runner for s in chain[:index]):
+                if any(s.spec.effect != "read" and s.name not in LAUNCH for s in chain[:index]):
                     return deny("invalid_execution_chain")
             elif index:
                 # Separate, explicitly requested native programs can be sequenced
                 # in a managed connection. Never preflight across a tier change.
                 if (not server.host_managed or name not in LAUNCH or step.link not in ("then", ";", "otherwise")
-                        or any(s.name not in LAUNCH for s in chain[:index])):
+                        or not all(native_step(s) for s in chain[:index])):
                     return deny("invalid_execution_chain")
             if index+1 < len(chain):
                 after = chain[index+1]
@@ -963,7 +967,7 @@ class Policy:
                         return deny("invalid_execution_chain")
                     if not (after.link == "then" and after.name in ("read its log", "pipe to")
                             or server.host_managed and after.link in ("then", ";", "otherwise")
-                            and after.name == "launch windows"):
+                            and after.name == "run" and native_step(after)):
                         return deny("invalid_execution_chain")
                 elif name in ("operation details", "wait for") and after.link == "then" and after.name == "read its log":
                     pass
@@ -992,7 +996,7 @@ class Policy:
                     if name == "resize terminal":
                         return deny("interactive_console_required")
             if name in LAUNCH or name == "find windows tool":
-                resolved = host.resolver.prepare(server.ctx, args)
+                resolved = host.resolver.prepare(server.ctx, step)
                 if reply is not None and name in LAUNCH:
                     server.ctx.prepared_launches[id(step)] = (step, resolved)
                 return dict(mcp="allowed", executable=resolved.exe.name)
@@ -1011,7 +1015,12 @@ class Policy:
             return deny("engine_unavailable")
         if not server.host_managed and args.get("each"):
             return deny("each_not_supported")
-        if name in CONTROLS or name in DISCOVERY or name in LAUNCH or name in ("read its log", "session operations"):
+        if name == "run" and not step and server.host_managed:
+            return dict(mcp="conditional", reason="depends_on_target")
+        if name == "run" and step and not native_step(step):
+            if not server.host_managed:
+                return deny("program_runner_unavailable")
+        elif name in CONTROLS or name in DISCOVERY or name in LAUNCH or name in ("read its log", "session operations"):
             return self.native(name, step, chain, reply)
         if server.host_managed:
             # Codex owns tool approval. Brick still validates arguments, providers,
@@ -1019,8 +1028,6 @@ class Policy:
             if reply == "reuse" and spec.effect != "read":
                 return deny("reuse_read_only")
             return dict(mcp="allowed")
-        if name == "run":
-            return deny("program_runner_unavailable")
         if spec.effect == "launch" and name == "run tests in":
             if not server.allow_tests:
                 return deny("test_permission_required")
@@ -1184,14 +1191,14 @@ class Server:
                 if (step.name in ("save text to", "replace lines", "send input to") or step.args.get("attached")
                         or self.host_managed and step.name in ("append text to", "save recipe", "save bytes to", "append bytes to")):
                     consumers.append(step)
-            if attachment is not None and not consumers and steps[0].name == "launch windows":
+            if attachment is not None and not consumers and steps[0].name == "run":
                 step = steps[0]
                 if not step.args.keys() & {"input", "source_job", "front", "detached"}:
                     # The parsed launch is private to this request, never a cached read plan.
                     step.args["attached"] = True
                     consumers.append(step)
             if len(consumers) > 1 or attachment is not None and not consumers:
-                return reject("invalid_input", "Attach input to one file edit, recipe, launch or send input to JOB.")
+                return reject("invalid_input", "Attach input to one file edit, recipe, run or send input to JOB.")
             group = 1
             for i, step in enumerate(steps, 1):
                 group += step.link == "also"
@@ -1200,12 +1207,12 @@ class Server:
                     reason = decision["reason"]
                     message = {
                         "execution_disabled": "External execution is off for this connection.",
-                        "program_runner_unavailable": "For authorised .exe programs use launch TOOL with 'ARG'. Check show MCP capabilities.",
+                        "program_runner_unavailable": "The isolated Python Runner requires a host-managed connection. Check show MCP capabilities.",
                         "tool_not_granted": "Use a program registered in LINTEL_WINDOWS_TOOLS.",
                         "executable_not_found": "Check PATH or use an explicit .exe path.",
                         "unknown_operation": "Use a live operation ID from this connection.",
-                        "invalid_execution_chain": "Use then pipe to TOOL or then read its log after launch. Keep job controls separate.",
-                        "interactive_console_required": "Use launch TOOL interactive behind, then send input to JOB.",
+                        "invalid_execution_chain": "Use then pipe to TOOL or then read its log after run. Keep job controls separate.",
+                        "interactive_console_required": "Use run TOOL interactive behind, then send input to JOB.",
                         "argument_limit": "Windows command line too long. Feed a file or use with input and a stdin-aware program.",
                         "native_execution_required": "Child environments and detached jobs require native execution.",
                         "read_only": "Read-only connection. Run lintel --codex and reconnect to enable edits.",
@@ -1228,7 +1235,7 @@ class Server:
                 return reject("input_required", "Supply the text in the input field.")
             auto = reply in ("auto", "reuse")
             self.ctx.yield_foreground = (self.pending_call if auto and len(steps) == 1
-                                         and steps[0].name in ("launch windows", "wait for", "follow log") else None)
+                                         and steps[0].name in ("run", "wait for", "follow log") else None)
             compact = auto or reply == "compact"
             plan = PagePlan(self.ctx, reply == "reuse") if auto else None
             self.ctx.page_plan = plan
@@ -1276,7 +1283,7 @@ class Server:
             fields = {k: v for k, v in exc.fields.items() if k in ("span", "column", "step", "group", "directive")}
             message = str(exc)
             if exc.fields.get("feature") == "numeric_escape" and self.execution == "native":
-                message += " If installed, try launch rg with '--pcre2' '-n' '-e' 'PATTERN' '--' 'PATH'."
+                message += " If installed, try run rg with '--pcre2' '-n' '-e' 'PATTERN' '--' 'PATH'."
             return response(dict(code=exc.code, message=message, executed=False, **fields), True,
                             auto=reply in ("auto", "reuse"), aliases=self.aliases)
 

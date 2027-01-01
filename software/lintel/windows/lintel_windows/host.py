@@ -623,8 +623,10 @@ HELP = """Lintel    The One OS on Windows
   lintel session --jsonl                    Keep a Brick session open over stdin/stdout
   lintel --status                          Show the system, mounted drives and providers
   lintel 'list windows tools'              Show explicitly granted Windows programs
-  lintel --exec=native launch python with '--version'   Run a Windows program
-  lintel --exec=native launch node with '-' with input from script.js
+  lintel --exec=native run python with '--version'   Run a Windows program
+  lintel run script.py with 'argument'     Run an isolated copy
+  lintel --exec=native run script.py native   Run the original with Windows Python
+  lintel --exec=native run node with '-' with input from script.js
   lintel --version                         Show versions of The One OS and Python
   lintel --shutdown                        Stop only Lintel workers
 
@@ -638,7 +640,7 @@ Use --here for the caller's current directory. --json is an alias for execute.
   lintel --codex --inline-panel           Inline history is the plugin default. Use --no-inline-panel for normal calls.
   --exec=MODE precedes standalone directives. Default granted for local use, off for MCP.
 
-Use with input to read piped stdin as data for one launch. Use from input for a file edit.
+Use with input to read piped stdin as data for one run. Use from input for a file edit.
 With piped stdin and no directive, each line is a Brick directive.
 Inside Brick, enter help, list drives or help run. Press Ctrl+D to leave."""
 

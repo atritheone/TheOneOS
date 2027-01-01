@@ -245,7 +245,7 @@ def native_output(result, auto):
     # must still show where the earlier result went, including a handled failure.
     prior = [dict(id=s["operation"], exit=s.get("exit"), code=s["code"])
              for s, following in zip(steps, steps[1:])
-             if following["directive"] == "launch windows" and s.get("operation", "").startswith("WIN")]
+             if following["directive"] == "run" and s.get("operation", "").startswith("WIN")]
     if prior:
         view["previous"] = prior
     for key in ("pid", "terminal", "unsent_bytes"):
