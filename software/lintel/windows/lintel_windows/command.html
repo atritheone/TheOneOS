@@ -202,7 +202,7 @@
   const entries = document.getElementById('entries'), notice = document.getElementById('notice');
   const returnPositions = new WeakMap();
   let ready = false, disposed = false, visible = true, height = 0;
-  let historyURI, cursor = 0, running, closed = false, fallback, preview;
+  let historyURI, cursor = 0, running, closed = false, fallback, preview, series;
   let timer, timeout, pending, serial = 1, idle = 0, follow = true;
 
   function send(message) {
@@ -1147,6 +1147,7 @@
       running = null;
     }
     if (expired) {
+      if (!cursor && series && preview && fallback) preview.update(fallback);
       entries.classList.remove('last-in-chat');
       message(cursor ? 'Showing the calls already loaded.' : 'Full panel history is unavailable. Showing the saved call.');
     } else {
@@ -1204,8 +1205,9 @@
         theme(params);
         break;
       case 'ui/notifications/tool-input':
-        if (typeof params.arguments?.directive === 'string') {
-          fallback = {directive: params.arguments.directive, state: 'running'};
+        series = Array.isArray(params.arguments?.directive) ? params.arguments.directive : null;
+        if (typeof params.arguments?.directive === 'string' || series?.length) {
+          fallback = {directive: series ? series[0] : params.arguments.directive, state: 'running'};
           if (typeof params.arguments.input === 'string') fallback.input = params.arguments.input;
           if (!cursor && !running) {
             preview ||= row(1);
@@ -1217,13 +1219,15 @@
         if (standalone) break;
         const uri = params._meta?.['lintel/history'] ?? window.openai?.toolResponseMetadata?.['lintel/history'];
         const output = (params.content || []).filter(item => item.type === 'text').map(item => item.text).join('\n');
-        fallback = {directive: fallback?.directive || 'Brick', input: fallback?.input,
+        fallback = {directive: series?.join('\n') || fallback?.directive || 'Brick', input: fallback?.input,
           state: params.isError ? 'failed' : 'done', output};
         if (typeof uri === 'string' && /^lintel:\/\/history\/[0-9a-f]{48}$/.test(uri)) {
           historyURI = uri;
           if (!cursor && !running) {
             preview ||= row(1);
-            preview.update(fallback);
+            // Only the archive pairs each directive with its own output.
+            // Never show a whole batch's reply on the first directive.
+            preview.update(series ? {directive: series[0], state: 'done'} : fallback);
           }
           resume();
         } else if (!historyURI && !cursor) {

@@ -36,14 +36,15 @@ INSPECTIONS = frozenset(("show outline of", "show dependencies of", "find defini
 MONITORS = frozenset(("operation details", "read log", "wait for"))
 
 # Cache only the static panel. Turn data is fetched separately over MCP.
-COMMAND_URI = "ui://lintel/history-v11.html"
+COMMAND_URI = "ui://lintel/history-v12.html"
 SETTINGS_URI = "ui://lintel/settings-v1.html"
 PREFERENCES = "lintel://settings/current"
-PANEL_RULE = ("When resuming Brick after a visible assistant reply, progress update or another tool, "
-              "set newPanel=true on the next call only.")
+PANEL_RULE = ("Omit after between Brick calls, including across code blocks. "
+              "Only on resuming after visible commentary or another tool, set after to reply or tool respectively.")
+MAX_SERIES = 8
 # Codex reopens saved calls by their original URI. Advertise only the
 # current panel, but keep serving every previously shipped address.
-COMMAND_VIEWS = {COMMAND_URI, *(f"ui://lintel/history-v{v}.html" for v in range(1, 11)),
+COMMAND_VIEWS = {COMMAND_URI, *(f"ui://lintel/history-v{v}.html" for v in range(1, 12)),
                  *(f"ui://lintel/command-v{v}.html" for v in range(1, 6))}
 COMMAND_MIME = "text/html;profile=mcp-app"
 COMMAND_UI = {
@@ -314,12 +315,24 @@ class CommandHistory:
         render = self.short_styles if isinstance(directive, str) and len(directive) <= 1024 else command_styles
         return render(getattr(ctx, "language", None), directive)
 
-    def begin(self, params):
+    def interrupt(self, params):
+        # Settings use the same server and do not trigger the external-tool hook.
+        thread, _ = turn_key(params)
+        with self.lock:
+            for panel in self.panels.values():
+                if not panel.closed and panel.key[0] == thread:
+                    panel.closed = True
+                    panel.switch.close()
+
+    def begin(self, params, directive=None):
         key = turn_key(params)
         args = params.get("arguments")
-        directive = args.get("directive") if isinstance(args, dict) else None
+        if directive is None:
+            directive = args.get("directive") if isinstance(args, dict) else None
         attachment = args.get("input") if isinstance(args, dict) else None
-        split = isinstance(args, dict) and args.get("newPanel") is True
+        # Legacy clients can still send the original boolean. New callers must
+        # identify an interruption rather than defaulting every helper to true.
+        split = isinstance(args, dict) and (args.get("after") in ("reply", "tool") or args.get("newPanel") is True)
         with self.lock:
             # A thread can have many saved panels, but only its most recent
             # run may receive more entries. A resource URI never changes runs.
@@ -337,7 +350,7 @@ class CommandHistory:
             panel.attachment = attachment if panel.input_bytes is not None else None
             return panel
 
-    def finish(self, panel, packet, cancelled, *, defer=False):
+    def finish(self, panel, packet, cancelled, *, defer=False, following=None):
         result = packet.get("result")
         announce = False
         if result is None:
@@ -352,7 +365,7 @@ class CommandHistory:
             # Advertising the view on the descriptor creates a new panel at
             # every call start. Codex suppresses views on errors, so anchor
             # on the first success and include any earlier failures in history.
-            if not panel.announced and not result.get("isError"):
+            if following is None and not panel.announced and not result.get("isError"):
                 # Codex folds completed widgets with the same tool, view and
                 # session into the last one. Give each run a distinct session
                 # without exposing its private history token as an identifier.
@@ -383,7 +396,7 @@ class CommandHistory:
                         if other.key[0] == panel.key[0]:
                             other.latest = other is panel
             panel.entries.append((len(entry), packed))
-            panel.running = None
+            panel.running = following
             panel.attachment = panel.input_bytes = None
             panel.size += len(packed)
             self.size += len(packed)
@@ -716,6 +729,15 @@ WRITES = {
 REPLIES = ("auto", "compact", "brief", "full", "reuse")
 
 
+def panel_args(args):
+    if not isinstance(args, dict) or not ("after" in args or "newPanel" in args):
+        return args
+    if ("after" in args and (args["after"] not in ("reply", "tool") or "newPanel" in args)
+            or "newPanel" in args and type(args["newPanel"]) is not bool):
+        raise ValueError("Invalid panel boundary")
+    return {k: v for k, v in args.items() if k not in ("after", "newPanel")}
+
+
 def tool(allow_writes, allow_tests=False, execution="off", host_managed=False, aliases=None, inline=False):
     scope = ("Host-managed Brick. Windows account access outside the project." if host_managed
              else "Project queries and Windows inventory.")
@@ -738,13 +760,18 @@ def tool(allow_writes, allow_tests=False, execution="off", host_managed=False, a
     if allow_writes:
         scope += (" Try replace 'OLD' with 'NEW' in FILE.py at line N"
                   ' checking syntax showing differences | undo change ID.')
+    directive = {"type": "string", "minLength": 1, "maxLength": LIMITS["text_characters"]}
+    if inline:
+        directive = {"anyOf": [directive, {"type": "array", "items": directive, "minItems": 1,
+                                          "maxItems": MAX_SERIES}],
+                     "description": "Batch known reads and runs in order. Stops on error. No input, auto reply."}
     return {
         "name": "brick",
         "_meta": {
             "openai/toolInvocation/invoking": "Running directive",
             "openai/toolInvocation/invoked": "Ran directive",
         },
-        "description": scope + (
+        "description": scope if inline else scope + (
             f" Try trace NAME in PATH | {search} TERM in PATH giving counts by file | read FILE lines 1-5"
             " | list files in DIR recursively matching *.py then summarize count and total size and largest 2."
         ),
@@ -753,16 +780,12 @@ def tool(allow_writes, allow_tests=False, execution="off", host_managed=False, a
             "required": ["directive"],
             "additionalProperties": False,
             "properties": {
-                "directive": {
-                    "type": "string",
-                    "minLength": 1,
-                    "maxLength": LIMITS["text_characters"],
-                },
+                "directive": directive,
                 "input": {"type": "string", "maxLength": INPUT_BYTES,
                           "description": "UTF-8 (128 KiB) for edits, parsing, recipes or stdin."
                           + (" Saved in protected local panel history." if inline else "")},
                 "reply": {"type": "string", "enum": REPLIES},
-                **({"newPanel": {"type": "boolean", "description": PANEL_RULE}} if inline else {}),
+                **({"after": {"enum": ["reply", "tool"], "type": "string"}} if inline else {}),
             },
         },
         "annotations": {"readOnlyHint": not (allow_writes or allow_tests or execution != "off"),
@@ -1328,6 +1351,68 @@ class Server:
             self.ctx.prepared_launches = {}
             self.ctx.yield_foreground = None
 
+    def series(self, params, args):
+        """One MCP invocation, with normal authorisation, receipts and panel rows per directive."""
+        texts = args["directive"]
+
+        def reject(message):
+            return {"isError": True, "content": [{"type": "text", "text": message + "\nNothing executed"}]}
+
+        if args.keys() - {"directive", "reply"} or args.get("reply", "auto") != "auto":
+            return reject("Use a single directive for input or a custom reply.")
+        if not 1 <= len(texts) <= MAX_SERIES:
+            return reject(f"Send 1 to {MAX_SERIES} directives.")
+        if len(self.engine.seen) + len(texts) > LIMITS["requests"]:
+            return reject("Request limit reached. Start a new connection.")
+        # Validate the entire list before starting any program. Execution uses
+        # the same live policy and reference checks as separate calls.
+        plans = []
+        length = 0
+        for index, text in enumerate(texts, 1):
+            if not isinstance(text, str) or not text.strip() or "\0" in text:
+                return reject(f"Directive {index} - expected nonempty text without NUL.")
+            length += len(text)
+            if length > LIMITS["text_characters"]:
+                return reject(f"Maximum - {LIMITS['text_characters']} characters across all directives.")
+            try:
+                started = time.perf_counter()
+                steps = self.engine.parse_request(text)
+                if not steps or any((s.spec.effect != "read" and s.name != "run") or s.args.get("attached")
+                                    for s in steps):
+                    return reject(f"Directive {index} - use separate calls for changes and input.")
+                for step in steps:
+                    brick.validate_pattern(step)
+                plans.append((steps, brick.elapsed(started)))
+            except (brick.Fault, ValueError, TypeError, KeyError) as exc:
+                return reject(f"Directive {index} - {exc}")
+
+        panel = self.history.begin(params, texts[0])
+        parts = []
+        for index, (text, plan) in enumerate(zip(texts, plans), 1):
+            if self.ctx.cancel.is_set() or getattr(self.ctx, "disconnected", False):
+                result = {"isError": True, "content": [{"type": "text", "text": "Cancelled"}]}
+            else:
+                try:
+                    result = self.call({"directive": text, "reply": "auto"}, panel, plan)
+                except (ValueError, TypeError, KeyError) as exc:
+                    result = {"isError": True, "content": [{"type": "text", "text": str(exc)}]}
+            output = result["content"][0]["text"]
+            parts.append(f"- directive {index}\n{output}" if result["isError"] else output)
+            following = texts[index] if index < len(texts) and not result["isError"] else None
+            self.history.finish(panel, {"result": result}, self.ctx.cancel.is_set(),
+                                defer=following is not None, following=following)
+            if following is None:
+                if index < len(texts):
+                    parts[-1] += f"\nSkipped - {len(texts) - index} remaining"
+                break
+        # Combine only the model reply. The widget reads individual entries
+        # from its existing history URI and never replays the operations.
+        if any(re.search(r"(?m)^---\r?$", part) for part in parts):
+            combined = "\n".join(f"- group {i}\n{part}" for i, part in enumerate(parts, 1))
+        else:
+            combined = "\n---\n".join(parts)
+        return dict(result, content=[{"type": "text", "text": combined}])
+
     def send(self, packet):
         data = brick.encode(packet) + b"\n"
         with self.write_lock:
@@ -1350,8 +1435,11 @@ class Server:
         args = params.get("arguments")
         if not isinstance(args, dict):
             return False
-        if self.history and type(args.get("newPanel")) is bool:
-            args = {k: v for k, v in args.items() if k != "newPanel"}
+        if self.history:
+            try:
+                args = panel_args(args)
+            except ValueError:
+                return False
         text = args.get("directive")
         reply = args.get("reply", self.reply)
         if (args.keys() - {"directive", "reply"} or reply not in REPLIES or reply == "reuse"
@@ -1651,12 +1739,12 @@ class Server:
                         self.active = uid
                         cancelled = self.waiting.pop(uid, False)
                     args = params.get("arguments", {})
+                    series = False
                     if self.history and params["name"] == "brick":
-                        if isinstance(args, dict) and "newPanel" in args:
-                            if not isinstance(args["newPanel"], bool):
-                                raise ValueError("Expected a boolean panel switch")
-                            args = {k: v for k, v in args.items() if k != "newPanel"}
-                        panel = job.panel if job and job.panel else self.history.begin(params)
+                        args = panel_args(args)
+                        series = isinstance(args, dict) and isinstance(args.get("directive"), list)
+                        if not series:
+                            panel = job.panel if job and job.panel else self.history.begin(params)
                     if cancelled:
                         packet["error"] = {"code": -32800, "message": "Request cancelled"}
                     elif job:
@@ -1664,7 +1752,11 @@ class Server:
                         if panel:
                             panel.log = job.log
                     elif params["name"] != "brick":
+                        if self.history:
+                            self.history.interrupt(params)
                         packet["result"] = self.settings_call(params["name"], args)
+                    elif series:
+                        packet["result"] = self.series(params, args)
                     else:
                         packet["result"] = self.call(args, panel, self.preparsed)
                         if self.sample and not packet["result"]["isError"]:
