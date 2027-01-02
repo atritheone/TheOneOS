@@ -600,7 +600,7 @@ def collection(result, parts=None):
 
 
 UNSAFE = re.compile(r"[\x00-\x1f\x7f-\x9f\u2028\u2029\u202a-\u202e\u2066-\u2069]")
-CONTROL = re.compile(r"(?m)^[ \t]*- (?:group|page|prefix|details|change|reuse|seen|ranges|repeats|same output as directive)(?=[ \t\r\n]|$)")
+CONTROL = re.compile(r"(?m)^[ \t]*- (?:group|page|prefix|details|change|reuse|seen|ranges|repeats|rows|lines|step|same output as directive)(?=[ \t\r\n]|$)")
 NUMBER = re.compile(r"[+-]?(?:\d+\.?\d*|\.\d+)(?:[eE][+-]?\d+)?")
 
 
@@ -1091,7 +1091,7 @@ def rubbish_receipts(receipts, directive, cwd):
     return [f"{label} - {len(lines)} items", "Path - Rubbish ID", *lines]
 
 
-def format_edit(view, result):
+def format_edit(view, result, destination=None):
     cwd, directive = result["cwd"], result["steps"][-1]["directive"]
     if (view.get("reversible") is not True or not view.get("change")
             or view.keys() - {"id", "change", "changed", "reversible", "undone", "paths", "differences",
@@ -1157,7 +1157,18 @@ def format_edit(view, result):
         if len(paths) != 1 or paths[0][0] != path or row["state"] != "changed":
             lines.append(f"{row['state']} - {path}")
         lines.append(diff)
-    return "\n".join(lines).encode()
+    plain = "\n".join(lines)
+    # A single explicit destination is already in the call. Never infer
+    # names for wildcard expansion, directory targets or redirected writes.
+    if (destination and len(lines) == 2 and not start and not more
+            and lines[1].startswith("Undo - ") and "rubbish" not in view):
+        for verb in ("Created", "Replaced", "Removed", "Unpacked", "Copied"):
+            prefix = verb + " - " + destination
+            if lines[0] == prefix or (destination == root and
+                    lines[0] == f"{prefix}/ ({len(paths)} paths)"):
+                count = f" ({len(paths)} paths)" if root else ""
+                return PanelText(f"{verb}{count}\n{lines[1]}".encode(), plain)
+    return plain.encode()
 
 
 def format_issue(info):
@@ -1300,6 +1311,62 @@ def preferred(original, candidate, minimum=4):
     return candidate if saving >= minimum else original
 
 
+class Projections(dict):
+    """Only explicit, parser-confirmed hints for this call, never input bodies."""
+
+    def __init__(self, steps):
+        super().__init__()
+        self.columns = {}
+        self.paths = {}
+        self.byte_ranges = {}
+        for i, step in enumerate(steps, 1):
+            name, args = step.name, step.args
+            if name == "get":
+                self[i] = args["field"]
+            elif name in ("keep", "highest", "lowest") and args.get("fields"):
+                self.columns[i] = list(args["fields"])
+            elif name in ("summarize", "summarize by") and args.get("metrics"):
+                metrics = args["metrics"]
+                if all(re.fullmatch(r"count|(?:total|minimum|maximum|average) \w+", m) for m in metrics):
+                    group = [args["group"]] if "group" in args else []
+                    self.columns[i] = group + [m.replace(" ", "_") for m in metrics]
+            path = args.get("destination" if name in ("copy", "copy tier", "pack", "unpack") else "path")
+            if isinstance(path, str) and safe(path) and not args.get("wildcard"):
+                self.paths[i] = path
+            if name == "read" and "byte" in args and "end" in args:
+                self.byte_ranges[i] = args["byte"], args["end"]
+
+
+def projected_text(text, result, hints):
+    """Only elide data implied by this exact directive, on a complete reply."""
+    if (not isinstance(hints, Projections) or result.get("offset", 0)
+            or not result.get("complete") or result.get("next") or not result["items"]):
+        return None
+    last = result["steps"][-1]
+    i = last["step"]
+    rows = result["items"]
+    heading, sep, body = text.partition("\n")
+    if not sep:
+        return None
+    columns = hints.columns.get(i)
+    if (columns and len(columns) >= 2 and columns == list(rows[0])
+            and heading == "\t".join(columns) and all(k.isidentifier() for k in columns)
+            and not CONTROL.search(body) and len(heading) > 10):
+        # The regular table renderer already checked row order, quoting and
+        # cell types. A prefix or repeat marker must never be reinterpreted.
+        return "- rows\n" + body
+    if result["schema"] == "bytes.v1" and len(rows) == 1 and i in hints.byte_ranges:
+        start, end = hints.byte_ranges[i]
+        if heading == f"base64 {start}-{end}" and body == rows[0].get("base64"):
+            return "base64\n" + body
+    if i in hints.paths and (result["schema"] == "line.v1" or last["directive"] in SOURCE):
+        path = hints.paths[i]
+        span = heading.removeprefix(path + " ")
+        if span != heading and re.fullmatch(r"\d+-\d+", span) and len(path) > 8:
+            return "- lines " + span + "\n" + body
+    return None
+
+
 class PagePlan:
     """Fit a rendered prefix inside the engine's already bounded raw page."""
     def __init__(self, ctx, reuse, steps):
@@ -1312,7 +1379,7 @@ class PagePlan:
             cursor = ctx.cursors.get(steps[0].args.get("target"))
             self.fields = cursor.get("get_fields") if cursor else None
         else:
-            self.fields = {i: s.args["field"] for i, s in enumerate(steps, 1) if s.name == "get"}
+            self.fields = Projections(steps)
 
     def row_limit(self, data, start, default):
         # Only automatic, explicit scalar projections may use a denser page.
@@ -2446,7 +2513,8 @@ def render(result, view, reuse=None, aliases=None, fields=None):
             return partial_text(result, aliases.labels(view) if aliases else view)
         return None
     if "change" in view:
-        return format_edit(view, result)
+        destination = fields.paths.get(1) if isinstance(fields, Projections) and len(result["steps"]) == 1 else None
+        return format_edit(view, result, destination)
     if result["code"] == "destroyed":
         return destroyed_paths(result, view)
     extra = view.get("details", ())
@@ -2522,8 +2590,12 @@ def render(result, view, reuse=None, aliases=None, fields=None):
         header = f'- page {result["next"]} {result["total_rows"]}\n' if result["next"] else ""
         if extra:
             header += "- details " + detail_text(extra) + "\n"
-        if shortened := compact_values(text, result["items"]):
-            return PanelText((header + shortened).encode(), header + text)
+        short_header = header
+        if len(extra) == 1 and extra[0].keys() == {"step", "exhausted"} and extra[0]["exhausted"] is False:
+            short_header = header.partition("- details ")[0] + f"- step {extra[0]['step']} may have more input\n"
+        shortened = compact_values(text, result["items"]) or projected_text(text, result, fields)
+        if shortened or short_header != header:
+            return PanelText((short_header + (shortened or text)).encode(), header + text)
         text = header + text
     if "rows" in view or extra:
         # A short table can cost more with a header. Compare only safe alternatives.

@@ -169,6 +169,84 @@ def protect_entry(data, uri, index, *, decrypt=False):
         ctypes.windll.kernel32.LocalFree(ctypes.c_void_p(result.data))
 
 
+class _Authentication(ctypes.Structure):
+    """BCRYPT_AUTHENTICATED_CIPHER_MODE_INFO for a single Windows CNG operation."""
+
+    _fields_ = [
+        ("size", ctypes.c_ulong), ("version", ctypes.c_ulong),
+        ("nonce", ctypes.c_char_p), ("nonce_size", ctypes.c_ulong),
+        ("associated", ctypes.c_char_p), ("associated_size", ctypes.c_ulong),
+        ("tag", ctypes.c_void_p), ("tag_size", ctypes.c_ulong),
+        ("context", ctypes.c_void_p), ("context_size", ctypes.c_ulong),
+        ("aad", ctypes.c_ulong), ("data", ctypes.c_uint64), ("flags", ctypes.c_ulong),
+    ]
+
+
+class _PanelCipher:
+    """Windows AES-GCM with an independent DPAPI-protected key for each panel."""
+
+    prefix = b"LP1\0"
+    binding = "panel-key-v1"
+
+    @staticmethod
+    def check(status):
+        if status:
+            raise OSError("Windows could not authenticate panel history")
+
+    def __init__(self, uri, wrapped=None):
+        self.uri = uri
+        self.api = ctypes.windll.bcrypt
+        self.algorithm = ctypes.c_void_p()
+        self.key = ctypes.c_void_p()
+        try:
+            self.check(self.api.BCryptOpenAlgorithmProvider(ctypes.byref(self.algorithm), "AES", None, 0))
+            mode = ctypes.create_unicode_buffer("ChainingModeGCM")
+            self.check(self.api.BCryptSetProperty(self.algorithm, "ChainingMode", mode, ctypes.sizeof(mode), 0))
+            if wrapped is None:
+                raw = secrets.token_bytes(32)
+                self.wrapped = protect_entry(raw, uri, self.binding)
+            else:
+                raw = protect_entry(wrapped, uri, self.binding, decrypt=True)
+                if len(raw) != 32:
+                    raise ValueError("Invalid panel key")
+            self.check(self.api.BCryptGenerateSymmetricKey(
+                self.algorithm, ctypes.byref(self.key), None, 0, raw, len(raw), 0
+            ))
+        except BaseException:
+            self.close()
+            raise
+
+    def close(self):
+        if self.key.value:
+            self.api.BCryptDestroyKey(self.key)
+            self.key.value = None
+        if self.algorithm.value:
+            self.api.BCryptCloseAlgorithmProvider(self.algorithm, 0)
+            self.algorithm.value = None
+
+    def crypt(self, data, index, *, decrypt=False):
+        # Use a fresh nonce even when retrying an uncommitted SQLite transaction.
+        # The URI and sequence number authenticate this exact position.
+        if decrypt:
+            if len(data) < 32 or not data.startswith(self.prefix):
+                raise ValueError("Invalid panel row")
+            nonce, tag, data = data[4:16], data[16:32], data[32:]
+        else:
+            nonce, tag = secrets.token_bytes(12), bytes(16)
+        associated = self.prefix + f"{self.uri}/{index}".encode("ascii")
+        mac = ctypes.create_string_buffer(tag, 16)
+        auth = _Authentication(ctypes.sizeof(_Authentication), 1, nonce, len(nonce),
+                               associated, len(associated), ctypes.addressof(mac), 16)
+        out = ctypes.create_string_buffer(len(data))
+        count = ctypes.c_ulong()
+        operation = self.api.BCryptDecrypt if decrypt else self.api.BCryptEncrypt
+        self.check(operation(self.key, data, len(data), ctypes.byref(auth), None, 0,
+                             out, len(data), ctypes.byref(count), 0))
+        if count.value != len(data):
+            raise ValueError("Incomplete panel row")
+        return out.raw if decrypt else self.prefix + nonce + mac.raw + out.raw
+
+
 class PanelArchive:
     """One database per Windows profile. Access is serialized by CommandHistory.lock."""
 
@@ -176,6 +254,7 @@ class PanelArchive:
         self.db = None
         self.checkpoint_due = None
         self.wal = False
+        self.writer = None
 
     def connect(self):
         if self.db is None:
@@ -205,6 +284,8 @@ class PanelArchive:
                            "PRIMARY KEY (panel, seq)) WITHOUT ROWID")
                 db.execute("CREATE TABLE IF NOT EXISTS chat_heads ("
                            "chat BLOB PRIMARY KEY, panel BLOB UNIQUE NOT NULL) WITHOUT ROWID")
+                db.execute("CREATE TABLE IF NOT EXISTS panel_keys ("
+                           "panel BLOB PRIMARY KEY, wrapped BLOB NOT NULL) WITHOUT ROWID")
                 # Only the panel cache can share physical flushes. Every row
                 # still commits before the reply and survives a process exit.
                 # A power loss can roll back entries since the last WAL sync.
@@ -229,27 +310,55 @@ class PanelArchive:
                 pass
 
     def close(self):
+        self.release_writer()
         if self.db is not None:
             self.checkpoint()
             self.db.close()
             self.db = None
 
+    def release_writer(self):
+        if self.writer:
+            self.writer.close()
+            self.writer = None
+
+    def cipher(self, panel, db):
+        if self.writer and self.writer.uri != panel.uri:
+            self.release_writer()
+        if not self.writer:
+            wrapped = None
+            if panel.saved:
+                record = db.execute("SELECT wrapped FROM panel_keys WHERE panel=?", (panel.archive_key,)).fetchone()
+                if not record:
+                    return None  # Panel started with individual DPAPI rows.
+                wrapped = record[0]
+            try:
+                self.writer = _PanelCipher(panel.uri, wrapped)
+            except (AttributeError, OSError):
+                if wrapped is not None:
+                    raise
+                return None  # Keep DPAPI protection when CNG is unavailable.
+        return self.writer
+
     def save(self, *panels):
         # Keep the bearer URI out of the database. Retry any unsaved prefix
         # atomically with the next call, including failures before the first success.
         # Protect the rows before taking the database write lock.
-        heads, entries = [], []
+        db = self.connect()
+        heads, entries, keys = [], [], []
         for panel in panels:
             key = panel.archive_key
+            cipher = self.cipher(panel, db)
+            if cipher and not panel.saved:
+                keys.append((key, cipher.wrapped))
             if panel.saved == 0 and panel.key[0]:
                 heads.append((hashlib.sha256(panel.key[0].encode()).digest(), key))
             for index in range(panel.saved, len(panel.entries)):
                 length, packed = panel.entries[index]
-                pending = panel.protecting.pop(index, None)
-                body = pending.result() if pending else protect_entry(packed, panel.uri, index)
+                body = cipher.crypt(packed, index) if cipher else protect_entry(packed, panel.uri, index)
                 entries.append((key, index, length, body))
-        db = self.connect()
         with db:
+            if keys:
+                db.executemany("INSERT INTO panel_keys VALUES (?, ?)", keys)
             if heads:
                 db.executemany("INSERT INTO chat_heads(chat, panel) VALUES (?, ?) "
                                "ON CONFLICT(chat) DO UPDATE SET panel=excluded.panel", heads)
@@ -272,13 +381,26 @@ class PanelArchive:
                           "ORDER BY seq LIMIT ?", (key, start, total, limit))
         page = []
         size = 0
-        for index, length, body in rows:
-            if index != start + len(page):
-                raise ValueError("Incomplete panel")
-            if page and size + length > PAGE_BYTES:
-                break
-            page.append(protect_entry(body, uri, index, decrypt=True))
-            size += length
+        cipher = None
+        try:
+            for index, length, body in rows:
+                if index != start + len(page):
+                    raise ValueError("Incomplete panel")
+                if page and size + length > PAGE_BYTES:
+                    break
+                if body.startswith(_PanelCipher.prefix):
+                    if cipher is None:
+                        record = db.execute("SELECT wrapped FROM panel_keys WHERE panel=?", (key,)).fetchone()
+                        if not record:
+                            raise ValueError("Missing panel key")
+                        cipher = _PanelCipher(uri, record[0])
+                    page.append(cipher.crypt(body, index, decrypt=True))
+                else:
+                    page.append(protect_entry(body, uri, index, decrypt=True))
+                size += length
+        finally:
+            if cipher:
+                cipher.close()
         if not page and start < total:
             raise ValueError("Missing panel entries")
         return total, page
@@ -295,7 +417,6 @@ class CommandPanel:
         self.switch = Switch(key)
         self.uri = HISTORY_PREFIX + secrets.token_hex(24)
         self.archive_key = hashlib.sha256(self.uri.encode("ascii")).digest()
-        self.protecting = {}
         self.saved = 0
         self.entries = []
         self.running = None
@@ -357,7 +478,7 @@ class CommandHistory:
             panel.attachment = attachment if panel.input_bytes is not None else None
             return panel
 
-    def finish(self, panel, packet, cancelled, *, defer=False, following=None, workers=None):
+    def finish(self, panel, packet, cancelled, *, defer=False, following=None):
         result = packet.get("result")
         announce = False
         if result is None:
@@ -402,13 +523,6 @@ class CommandHistory:
                     for other in self.panels.values():
                         if other.key[0] == panel.key[0]:
                             other.latest = other is panel
-            if defer and workers and workers.limit > 1 and len(panel.protecting) < MAX_SERIES:
-                # Protect completed rows while the next directive runs. No
-                # database work on reader threads. save() joins every result
-                # before opening the transaction and acknowledging the call.
-                index = len(panel.entries)
-                with contextlib.suppress(RuntimeError):
-                    panel.protecting[index] = workers.submit(protect_entry, packed, panel.uri, index)
             panel.entries.append((len(entry), packed))
             panel.running = following
             panel.attachment = panel.input_bytes = None
@@ -1340,7 +1454,7 @@ class Server:
             undo = steps[0].args["target"] if steps[0].name == "undo change" else None
             cursor = self.ctx.cursors.get(result.get("next"))
             if cursor and plan and plan.fields:
-                cursor["get_fields"] = plan.fields
+                cursor["get_fields"] = dict(plan.fields)
             reuse = plan.reuse if plan else None
             if (auto and len(steps) == 1 and steps[0].name in ("show last result", "show request")
                     and result["code"] == "receipt" and len(result["items"]) == 1):
@@ -1438,7 +1552,7 @@ class Server:
             parts.append(f"- directive {index}\n{output}" if result["isError"] else output)
             following = texts[index] if index < len(texts) and not result["isError"] else None
             self.history.finish(panel, {"result": result}, self.ctx.cancel.is_set(),
-                                defer=following is not None, following=following, workers=workers)
+                                defer=following is not None, following=following)
             if following is None:
                 if index < len(texts):
                     parts[-1] += f"\nSkipped - {len(texts) - index} remaining"
@@ -1510,8 +1624,16 @@ class Server:
             sample = first, path
             # Avoid handoff and context setup for a short read. When multiple
             # panel calls arrive together they can also share a durable commit.
+            # A lone single-file query need not fork a reader context just
+            # to discover it is cheap. Learn its actual duration on this call.
+            # Queued peers and known slow sources still use the worker pool.
+            single = (len(self.waiting) == 1 and (first.name, path) not in workers.times
+                      and (first.name in ("hash", "read")
+                           or first.name == "search" and any(
+                               (kind, path) in workers.times and workers.times[kind, path][1] < 512 * 1024
+                               for kind in ("hash", "read"))))
             if (not self.pending and (not self.history or len(self.waiting) == 1)
-                    and workers.small(first, path)):
+                    and (single or workers.small(first, path))):
                 self.preparsed, self.sample = parsed, sample
                 return False
         with self.control_lock:
@@ -1814,7 +1936,7 @@ class Server:
                 # Share a transaction only over reads that have already
                 # finished. Never wait for the next call or acknowledge early.
                 defer = bool(job and self.pending and self.pending[0].future.done())
-                self.history.finish(panel, packet, cancel.is_set(), defer=defer, workers=self.ctx.read_workers)
+                self.history.finish(panel, packet, cancel.is_set(), defer=defer)
                 if defer:
                     replies.append(packet)
                     continue

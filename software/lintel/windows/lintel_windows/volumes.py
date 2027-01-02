@@ -1,5 +1,6 @@
 """Project Windows volumes into the numbered tiers used by Brick."""
 
+import contextlib
 import os
 import re
 import stat
@@ -7,12 +8,12 @@ import time
 from nt import _getfinalpathname
 from pathlib import Path, PureWindowsPath
 
-from windows_brick import Context, Fault, LIMITS, inside
+from windows_brick import Context, Fault, LIMITS, drive_id, inside, stamp
 
-from .files import FILE_CODECS, hold_parents, open_leaf, pinned
+from .files import FILE_CODECS, exact_parent, hold_parents, open_leaf, pinned
 from . import storage
 from .inspection import Inspections
-from .storage import APP, DATA, INTERNAL, MOUNTED, PROTECTED, checked_stat, guid
+from .storage import APP, DATA, INTERNAL, MOUNTED, PROTECTED, checked_stat, same_volume
 
 
 def translate(drives, name):
@@ -33,6 +34,10 @@ def translate(drives, name):
 class LintelContext(Context):
     file_codecs = FILE_CODECS
     batch_scope = staticmethod(hold_parents)
+    # Like unpack, a staged copy publishes an absent, authorised root by
+    # no-clobber rename. Validate each leaf below that root with tree_child.
+    # Native staging pins the parent and checks it again before publication.
+    private_tree_scope = True
 
     # The Windows mounts and the private rubbish tier use different filesystems.
     # Both the destination copy and source removal go in one change journal.
@@ -79,14 +84,27 @@ class LintelContext(Context):
         channel.reserved = None
         close_held(channel.held)
 
+    @contextlib.contextmanager
     def publication_scope(self, tx):
         # Keep ancestor names stable for the complete transaction. Never
         # pin a directory which the transaction itself needs to remove.
-        if getattr(tx, "private_tree", False) or all(isinstance(c["new"], bytes) for c in tx.changes.values()):
-            return hold_parents()
-        from contextlib import nullcontext
-
-        return nullcontext()
+        tree = getattr(tx, "private_tree", False)
+        if not tree and not all(isinstance(c["new"], bytes) for c in tx.changes.values()):
+            yield
+            return
+        with hold_parents(reuse=True):
+            # The top-level destinations have already passed write
+            # authorisation. Recheck their names under the provider's live
+            # pins, including missing destinations. A tree's uncreated
+            # children have no live parents and stay on the ordinary path.
+            targets = [next(iter(tx.changes))] if tree else tx.changes
+            previous = self.publishing
+            if not hasattr(self, "workspace") and not self.links:
+                self.publishing = {p for p in targets if self.can_stage(p)}
+            try:
+                yield
+            finally:
+                self.publishing = previous
 
     def refresh(self):
         if not self.drives:
@@ -117,6 +135,7 @@ class LintelContext(Context):
 
     def __init__(self, *, host, language, root=None, gui=False):
         self.rubbish_root = Path(host.data) / ".rubbish"
+        self.publishing = ()
         self.measure_io = bool(getattr(host, "windows", None) and host.windows.features.get("measure"))
         self.adapter = host
         self.network = host
@@ -161,14 +180,29 @@ class LintelContext(Context):
             actual = target
         except FileNotFoundError:
             actual = target.parent
+            if exact_parent(actual):
+                return
         # An exact final name already proves the canonical spelling. Use the
         # normal resolver for missing parents, aliases and alternate casing.
-        name = str(actual)
-        try:
-            if _getfinalpathname(name) == "\\\\?\\" + name:
-                return
-        except OSError:
-            pass
+        while True:
+            name = str(actual)
+            try:
+                if _getfinalpathname(name) == "\\\\?\\" + name:
+                    return
+                break
+            except FileNotFoundError:
+                # A tree can have several not-yet-created components. Only
+                # ascend through missing names, never a dangling reparse point.
+                if actual == actual.parent:
+                    break
+                try:
+                    checked_stat(actual)
+                except FileNotFoundError:
+                    actual = actual.parent
+                    continue
+                break
+            except OSError:
+                break
         if actual.resolve(strict=False) != actual:
             raise Fault("link_target_required", status="denied")
 
@@ -178,14 +212,28 @@ class LintelContext(Context):
         return key[1:] if key and key[0] == "win" else key
 
     def recheck(self, versions, code="stale_revision"):
-        native = {self.display(p): key[1:] for p, key in versions.items() if key and key[0] == "win"}
+        native, ordinary = {}, {}
+        compared = getattr(self, "compared", None)
+        for path, key in versions.items():
+            if compared and path in compared and key and key[0] == "win":
+                from .files import check_comparison
+
+                try:
+                    check_comparison(path, compared[path], key[1:], self.host.DRIVES[self.drive(path)]["uuid"])
+                except (Fault, OSError) as exc:
+                    raise Fault(code) from exc
+            elif key and key[0] == "win":
+                native[self.display(path)] = key[1:]
+            elif path in self.publishing and (key is None or len(key) == 5 and type(key[0]) is int):
+                native[self.display(path)] = key
+            else:
+                ordinary[path] = key
         if native:
             try:
                 self.host.windows.call("verify", records=native)
             except (Fault, OSError) as exc:
                 raise Fault(code) from exc
-            versions = {p: key for p, key in versions.items() if not key or key[0] != "win"}
-        return super().recheck(versions, code)
+        return super().recheck(ordinary, code)
 
     def open_observed(self, path):
         # The caller compares the open file's stat with the traversal stamp.
@@ -194,6 +242,32 @@ class LintelContext(Context):
 
     def manifest_reader(self, root):
         return self.open_checked_file
+
+    def tree_entries(self, source):
+        from .files import tree_entries
+
+        if (hasattr(self, "workspace") or self.links or not self.can_stage(source)
+                or self.host.windows.features.get("limited")):
+            return None
+        number = self._scope(source, metadata=True)
+        if number == 1 or self.drives[number] == source:
+            return None
+        entries = tree_entries(self, number, self.drives[number], source)
+        if not same_volume(self.drives[number], self.host.DRIVES[number]["uuid"]):
+            raise Fault("drive_unavailable")
+        return entries
+
+    def read_tree_files(self, keys):
+        from .files import read_small_group
+
+        with contextlib.ExitStack() as pins:
+            for parent in dict.fromkeys(p.parent for p in keys):
+                pins.enter_context(pinned(parent, parent_only=True))
+            result = read_small_group(keys, self.tick)
+            for path, key in keys.items():
+                if key != stamp(path):
+                    raise Fault("stale_revision")
+            return result
 
     @staticmethod
     def open_checked_file(path):
@@ -204,18 +278,21 @@ class LintelContext(Context):
         # st_dev is assigned per mount namespace. Windows volume GUIDs survive
         # a fresh launch. Including the storage mode keeps a local edit from
         # being replayed against the underlying USB after its ACLs change.
-        if inside(path, self.rubbish_root):
+        number = self.drive(path)
+        if number == 1 and inside(path, self.rubbish_root):
             return "rubbish/" + self.host.DRIVES[1]["uuid"]
-        info = self.host.DRIVES[self.drive(path)]
+        info = self.host.DRIVES[number]
         return ("overlay/" if info.get("overlay") else "volume/") + info["uuid"]
 
     def display(self, path=None):
         target = self.cwd if path is None else path if isinstance(path, Path) else Path(path)
+        number = self.drive(target)
+        if number != 1 and len(self.drives[number].parts) == 1:
+            return str(number) + "/" + str(target)[len(target.anchor):].replace("\\", "/")
         if inside(target, self.rubbish_root):
             return "1/" + target.relative_to(self.root).as_posix()
         if self.physical_system(target):
             return "1/" + target.relative_to(self.host.DRIVES[1]["base"]).as_posix()
-        number = self.drive(target)
         return str(number) + "/" + "/".join(target.parts[len(self.drives[number].parts) :])
 
     def resolve(self, name, *, write=False, links=True):
@@ -254,7 +331,7 @@ class LintelContext(Context):
             )
         return False
 
-    def _scope(self, target, write=False, *, metadata=False):
+    def _scope(self, target, write=False, *, metadata=False, pipeline=False):
         if not isinstance(target, Path):
             target = Path(target)
         if hasattr(self, "workspace") and not inside(target, self.workspace):
@@ -263,9 +340,13 @@ class LintelContext(Context):
             if ".." in target.parts or target.resolve(strict=False) != target:
                 raise Fault("protected_target", status="denied")
             return 1
-        number = super()._scope(target, write)
+        # A native pipeline proves the physical spelling on the handle it
+        # actually reads. Retain the write restrictions below in either case.
+        number = super()._scope(target, write and not pipeline)
         drive = self.host.DRIVES[number]
-        if drive.get("letter") and guid(drive["base"]) != drive["uuid"]:
+        # A native pipeline checks this volume immediately before pinning
+        # the anchor and again before returning any results.
+        if not pipeline and drive.get("letter") and not same_volume(drive["base"], drive["uuid"]):
             raise Fault("drive_unavailable")
         root = drive["base"] if self.physical_system(target) else self.drives[number]
         parts = target.parts[len(root.parts) :]
@@ -282,7 +363,7 @@ class LintelContext(Context):
             raise Fault("protected_target", status="denied")
         if first in ("system volume information", "$recycle.bin"):
             raise Fault("protected_target", status="denied")
-        if not write and not hasattr(self, "workspace"):
+        if not write and not pipeline and not hasattr(self, "workspace"):
             # Context._scope already checks workspace paths and writes.
             self.check_components(target)
         return number
@@ -296,14 +377,17 @@ class LintelContext(Context):
             return super().authorize(target, write)
         number = self._scope(target, write)
         if write:
-            self.verify()
-            if target == self.drives[number]:
-                raise Fault("protected_target", status="denied")
-            if self.host.DRIVES[number]["read_only"]:
-                raise Fault("read_only_drive", status="denied")
-            if not self.host.bricklsmmutationallowed(str(target)):
-                raise Fault("permission_denied", status="denied")
+            self.check_write(target, number)
         return target
+
+    def check_write(self, target, number):
+        self.verify()
+        if target == self.drives[number]:
+            raise Fault("protected_target", status="denied")
+        if self.host.DRIVES[number]["read_only"]:
+            raise Fault("read_only_drive", status="denied")
+        if not self.host.bricklsmmutationallowed(str(target)):
+            raise Fault("permission_denied", status="denied")
 
     def begin(self):
         super().begin()
@@ -365,7 +449,10 @@ class LintelContext(Context):
             return NotImplemented
         if self.drive(path) not in channel.features["drives"]:
             return NotImplemented
-        self._scope(path, metadata=True)
+        # Retain all application and workspace restrictions. The native
+        # reader verifies the physical name on its own non-reparse handle
+        # before reading. An alias falls back to the full resolver.
+        self._scope(path, metadata=True, pipeline=not hasattr(self, "workspace"))
         self.tick()
         before = channel.transferred
         started = time.monotonic()
@@ -399,23 +486,78 @@ class LintelContext(Context):
         data["cwd"] = self.display()
         return data
 
+    def undo_target(self, entry):
+        return self.edit_target(entry["path"], undo=entry)
+
+    def edit_target(self, name, *, undo=None):
+        path = self.lexical_path(name)
+        if not self.can_stage(path) or self.drive(path) == 1 or hasattr(self, "workspace"):
+            return None
+        if self.metrics is not None:
+            self.metrics["authorizations"] = self.metrics.get("authorizations", 0) + 1
+        number = self._scope(path, write=True, pipeline=True)
+        self.check_write(path, number)
+        if undo is not None and undo.get("drive") != drive_id(self, path):
+            raise Fault("drive_changed", status="denied")
+        return self.read_for_edit(path)
+
     def read_for_edit(self, path):
+        """Check the live volume and exact non-reparse name before reading."""
         channel = getattr(self.host, "windows", None)
         if (
             not channel
             or not channel.features.get("edit_source")
             or self.versions
-            or not self.can_stage(path)
             or hasattr(self, "workspace")
+            or not self.can_stage(path)
         ):
-            return self.read(path)
+            return None
         reply = channel.call("edit_source", path=self.display(path))
         if reply is None:
-            return self.read(path)
+            # Directories, multiply linked files and possible Brick links
+            # must go through normal resolution, including link diagnostics.
+            return None
         data = reply["data"]
         self.tick(len(data))
         self.record(path, ("win", *reply["key"]))
-        return data
+        return path, data
+
+    @contextlib.contextmanager
+    def comparison_scope(self):
+        # Keep read handles private to this one comparison and its reducers.
+        self.compared = {}
+        try:
+            yield
+        finally:
+            for fd in self.compared.values():
+                os.close(fd)
+            self.compared = None
+
+    def compare_pair(self, left, right):
+        """Read two ordinary files once, including the bytes used for any diff."""
+        from .files import bounded_file
+
+        channel = getattr(self.host, "windows", None)
+        if (not channel or channel.features.get("limited") or os.getenv("LINTEL_WINDOWS_ROOT") or self.versions
+                or hasattr(self, "workspace") or self.links or getattr(self, "compared", None) is None):
+            return None
+        paths = self.lexical_path(left), self.lexical_path(right)
+        if paths[0] == paths[1]:
+            return None
+        observations = []
+        for path in paths:
+            self.tick()
+            if self.drive(path) not in channel.features["drives"]:
+                return None
+            self._scope(path, metadata=True, pipeline=True)
+            item = bounded_file(channel.host.volumes, self.display(path), keep=self.compared)
+            if item is None:
+                return None
+            observations.append(item)
+        for path, (key, raw) in zip(paths, observations):
+            self.tick(len(raw))
+            self.record(path, ("win", *key))
+        return *paths, observations[0][1], observations[1][1]
 
     def copy_files(self, tx, source, destination, wildcard):
         source = source.replace("\\", "/")
@@ -443,14 +585,27 @@ class LintelContext(Context):
         if wildcard:
             path = self.resolve(folder + "/" if sep else ".")
         else:
-            self._scope(path / pattern, metadata=True)
-        target = self.resolve(destination, write=True)
+            # A literal source is opened relative to the live drive root
+            # without following reparses. Fallback goes through resolve().
+            self._scope(path / pattern, metadata=True, pipeline=True)
+        target = tx.copy_target(destination)
         directory = target.is_dir()
         if self.drive(path) != self.drive(target) or wildcard and (not directory or path == target):
             return False
-        reply = channel.call("copy_files", path=self.display(path), pattern=pattern, wildcard=bool(wildcard))
+        reply = channel.call("copy_files", path=self.display(path), pattern=pattern,
+                             wildcard=bool(wildcard), target=self.display(target))
         if reply is None:
             return False
+        if "conflict" in reply:
+            dest = target / reply["conflict"]
+            if dest.parent != target:
+                raise Fault("invalid_destination")
+            self.authorize(dest, write=True)
+            if self.host.isarraylink(str(dest)):
+                raise Fault("link_target_required", path=self.display(dest))
+            if self.record(dest):
+                raise Fault("already_exists", path=self.display(dest))
+            raise Fault("name_collision", path=self.display(dest))
         self.tick(reply["bytes"], reply["entries"])
         for name, key in reply["observations"].items():
             self.record(self.lexical_path(name), ("win", *key))
@@ -497,6 +652,18 @@ class LintelContext(Context):
             raise Fault("protected_target", status="denied")
         return self.display(path)
 
+    def tree_guards(self, root, versions):
+        # Use the same live, pinned NTFS verification as wildcard copies.
+        # Only tag fully traversed native sources, never absent destinations,
+        # snapshots, links or guards supplied by another pipeline step.
+        if hasattr(self, "workspace") or self.links or not self.can_stage(root):
+            return versions
+        return {
+            path: ("win", *key) if key and len(key) == 5 and type(key[0]) is int
+            and inside(path, root) else key
+            for path, key in versions.items()
+        }
+
     def can_stage(self, path):
         channel = getattr(self.host, "windows", None)
         return bool(
@@ -531,6 +698,33 @@ class LintelContext(Context):
     def windows_publish(self, path, temp):
         self.host.windows.call("commit_file", target=self.display(path), scratch=self.display(temp))
 
+    def windows_publish_copies(self, tx, temps):
+        # A wildcard copy to absent siblings is order independent. Recheck
+        # all sources before and after the no-clobber renames. The prepared
+        # segment already identifies each member for conflict-safe recovery.
+        if len(temps) < 4 or self.host.windows.features.get("limited"):
+            return False
+        sources = {}
+        entries = []
+        for path, temp in temps.items():
+            if (path not in self.publishing or tx.guards[path] is not None
+                    or path not in tx.sources):
+                return False
+            source = self.lexical_path(tx.sources[path])
+            key = tx.guards.get(source)
+            if not key or key[0] != "win":
+                return False
+            sources[source] = key
+            entries.append((self.display(path), self.display(temp)))
+        for path in temps:
+            self.tick()
+            self.authorize(path, write=True)
+        self.recheck({**sources, **dict.fromkeys(temps)})
+        self.host.windows.call("commit_group", entries=entries)
+        self.tick()
+        self.recheck(sources)
+        return True
+
     def windows_stage_group(self, changes, temps):
         entries = []
         for path, change in changes.items():
@@ -542,13 +736,16 @@ class LintelContext(Context):
             if digest != change["after"]:
                 raise Fault("stale_revision")
 
-    def windows_stage(self, path, temp, change):
+    def windows_stage(self, path, temp, change, *, authorized=None):
         data = change["new"]
 
         channel = getattr(self.host, "windows", None)
         if not self.can_stage(temp):
             return False
-        self.authorize(temp, write=True)
+        if authorized is None:
+            self.authorize(temp, write=True)
+        elif str(authorized) != str(temp):
+            raise Fault("stale_revision")
         expected = change["after"]
         actual = channel.call(
             "stage",

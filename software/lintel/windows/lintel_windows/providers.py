@@ -728,7 +728,7 @@ class Native:
             # The poll and terminal targets are operation IDs, not paths.
             fields = () if op in ("poll_job", "console_io") else ("path", "target", "scratch")
             paths = [args[f] for f in fields if f in args]
-            if op == "stage_group":
+            if op in ("stage_group", "commit_group"):
                 paths.extend(name for row in args["entries"] for name in row[:2])
             paths.extend(args.get("records", {}))
             if op == "windows" and args.get("name") in LAUNCH:
@@ -791,6 +791,8 @@ class Native:
             value = files.stage_group(volumes, self.reservations, self.held, args["entries"], self.ctx.tick)
         elif op == "commit_file":
             value = files.commit_file(volumes, self.reservations, self.held, **args)
+        elif op == "commit_group":
+            value = files.commit_group(volumes, self.reservations, self.held, args["entries"], self.ctx.tick)
         elif op == "verify":
             value = files.verify(volumes, args["records"])
         elif op == "windows":

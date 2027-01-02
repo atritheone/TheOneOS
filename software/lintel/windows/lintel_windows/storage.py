@@ -42,6 +42,23 @@ def guid(root):
             return match[1]
 
 
+def same_volume(root, uid):
+    """Check both live device names. Never cache a drive letter across I/O."""
+    if not uid:
+        return False
+    if len(root.parts) == 1 and len(root.drive) == 2 and root.root:
+        # QueryDosDevice returns the current mapping first. Resolve the letter
+        # in this process's namespace and the mounted volume in the global
+        # namespace. Leave aliases and non-disk devices to the mount manager.
+        buf = c.create_unicode_buffer(256)
+        if k.QueryDosDeviceW(root.drive, buf, len(buf)):
+            device = buf.value
+            if re.fullmatch(r"\\Device\\HarddiskVolume[0-9]+", device):
+                if k.QueryDosDeviceW("Global\\Volume{" + uid + "}", buf, len(buf)):
+                    return device == buf.value
+    return guid(root) == uid
+
+
 def usb(root, label):
     if not label.upper().startswith("T1OS"):
         return False

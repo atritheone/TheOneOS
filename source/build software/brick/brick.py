@@ -25758,8 +25758,23 @@ LIMITS = {
 }
 
 
+_compact_json = json.JSONEncoder(ensure_ascii=False, allow_nan=False, separators=(",", ":"), default=str)
+
+
 def encode(value):
-    return json.dumps(value, ensure_ascii=False, allow_nan=False, separators=(",", ":"), default=str).encode()
+    return _compact_json.encode(value).encode()
+
+
+def row_size(row):
+    """Exact compact UTF-8 size for text streams, including JSON escapes."""
+    if type(row) is dict and type(text := row.get("text")) is str:
+        quote = json.encoder.encode_basestring
+        if len(row) == 1:
+            return len(b'{"text":}') + len(quote(text).encode())
+        if len(row) == 3 and type(row.get("line")) is int and type(row.get("name")) is str:
+            return (len(b'{"line":,"text":,"name":}') + len(str(row["line"]))
+                    + len(quote(text).encode()) + len(quote(row["name"]).encode()))
+    return len(encode(row))
 
 
 def digest(data):
@@ -25772,17 +25787,18 @@ def ident(prefix):
 
 def inside(path, root):
     path = path if isinstance(path, Path) else Path(path)
-    if os.name == "nt" and isinstance(root, Path):
-        # pathlib stores components as parsed strings. An exact prefix also
-        # covers the common case of relative paths constructed from a root.
-        if root.anchor and len(path.parts) >= len(root.parts) and path.parts[:len(root.parts)] == root.parts:
-            return True
-        # Avoid constructing every ancestor for each containment query.
-        # Non-ASCII names keep pathlib's exact case-normalisation semantics.
+    if (os.name == "nt" and isinstance(root, Path)
+            and root.drive and root.root and path.drive and path.root):
+        # Compare cached spellings at a component boundary. Leave uncommon
+        # case mappings to pathlib without constructing every parent on the
+        # common Windows drive path.
         name, prefix = str(path), str(root)
-        if name.isascii() and prefix.isascii() and root.root and root.drive and path.root and path.drive:
-            name, prefix = name.lower(), prefix.lower()
-            return name == prefix or name.startswith(prefix if prefix.endswith("\\") else prefix + "\\")
+        if not name.startswith(prefix):
+            if not (name.isascii() and prefix.isascii()):
+                return path.is_relative_to(root)
+            if name[:len(prefix)].lower() != prefix.lower():
+                return False
+        return len(name) == len(prefix) or prefix.endswith("\\") or name[len(prefix)] == "\\"
     return path.is_relative_to(root)
 
 
@@ -26767,7 +26783,8 @@ def read_record(ctx, change):
     if not re.fullmatch("C[0-9a-f]{16}", change):
         raise Fault("invalid_change")
     path = state_dir(ctx) / (change + ".json")
-    if path.is_symlink() or path.stat().st_size > QUOTA:
+    info = path.lstat()
+    if not stat.S_ISREG(info.st_mode) or getattr(info, "st_file_attributes", 0) & 1024 or info.st_size > QUOTA:
         raise Fault("invalid_journal")
     doc, segmented = load_segment(path.read_bytes(), change, step_log(ctx, change).exists())
     if (
@@ -26899,11 +26916,26 @@ def space(ctx, required):
                 records.append((info.st_mtime_ns, e.name, info.st_size))
     total = sum(v[2] for v in records) + 8192 * len(active)
     count = len(records)
+    ahead = getattr(getattr(ctx, "segment_writer", None), "read_ahead", None)
+
+    def anticipate(record):
+        # The next writer must still open and validate the current oldest
+        # record under lock. This hint neither changes nor reserves a record.
+        if not ahead or count + 1 != CHANGES:
+            return
+        _, name, size = record
+        if size <= 65536 and name[:-5] not in active and re.fullmatch(r"C[0-9a-f]{16}\.json", name):
+            ahead(ctx.state / name)
+
     if total + required <= QUOTA and count < CHANGES:
+        if ahead and count + 1 == CHANGES and records:
+            anticipate(min(records))
         return
-    for _, name, size in sorted(records):
+    for record in sorted(records):
+        _, name, size = record
         path = ctx.state / name
         if total + required <= QUOTA and count < CHANGES:
+            anticipate(record)
             return
         if path.stem in active:
             continue
@@ -27122,8 +27154,10 @@ def rollback_tree(ctx, doc):
 
 def tree_evidence(ctx, paths, parallel):
     """Collect independent metadata under the transaction lock, in manifest order."""
-    if not parallel or (os.name == "nt" and len(paths) <= 16):
-        for p in paths:
+    if not parallel or os.name == "nt":
+        for i, p in enumerate(paths):
+            if parallel and i and i % 16 == 0:
+                ctx.tick()
             yield p.stat(follow_symlinks=False)
         return
     iterator = iter(paths)
@@ -27353,21 +27387,45 @@ class Change:
         self.size = 0
         self.unchanged = []
         self.directory_names = {}
+        self.edit_input = None
+        self.copy_destination = None
         self.id = ident("P")
         self.created = time.monotonic()
         self.owner = ctx.principal, ctx.session, ctx.cwd
 
+    def edit_target(self, args):
+        # A native reader can authorise a single target and check its link
+        # prefix on the very handle that supplies the before-image.
+        read = getattr(self.ctx, "edit_target", None)
+        if read and not args.get("preview"):
+            self.edit_input = read(args["path"])
+            if self.edit_input:
+                return self.edit_input
+        return self.ctx.resolve(args["path"], write=True), None
+
+    def copy_target(self, name):
+        self.copy_destination = self.ctx.resolve(name, write=True)
+        return self.copy_destination
+
     def put(self, path, data, *, replace=False, mode=None, source=None, matches=None, observed=None):
         ctx = self.ctx
         ctx.tick()
-        path = ctx.authorize(path, write=True)
+        checked = (self.edit_input is not None and path is self.edit_input[0]
+                   and observed is self.edit_input[1])
+        self.edit_input = None
+        # A resolved literal destination is already authorised for this
+        # one copy. Children of a tier always need their own checks.
+        resolved = path is self.copy_destination and source is not None and not replace
+        self.copy_destination = None
+        if not checked and not resolved:
+            path = ctx.authorize(path, write=True)
         if observed is not None and (not isinstance(observed, bytes) or not ctx.versions.get(path)):
             raise Fault("stale_revision")
         try:
             prior = path.stat(follow_symlinks=False)
         except FileNotFoundError:
             prior = None
-        if prior and ctx.host and ctx.host.isarraylink(str(path)):
+        if prior and not checked and ctx.host and ctx.host.isarraylink(str(path)):
             raise Fault("link_target_required", path=ctx.display(path))
         key = ctx.display(path).casefold()
         if key in self.keys:
@@ -27443,7 +27501,9 @@ class Change:
             return self.put(path, data, source=source, mode=mode)
         ctx = self.ctx
         ctx.tick()
-        if hasattr(ctx, "workspace") or getattr(self, "staged_copy", False):
+        if hasattr(ctx, "workspace") or (
+            getattr(self, "staged_copy", False) and not getattr(ctx, "private_tree_scope", False)
+        ):
             ctx.authorize(path, write=True)
         key = ctx.tree_child(path).casefold()
         if key in self.keys:
@@ -27504,6 +27564,8 @@ class Change:
             ctx.metrics.update(plan_ms=round((time.monotonic()-self.created)*1000, 3),
                                change_paths=len(self.changes), change_bytes=self.size)
         self.guards = dict(ctx.versions)
+        if getattr(self, "tree_source", None) is not None and hasattr(ctx, "tree_guards"):
+            self.guards = ctx.tree_guards(self.tree_source, self.guards)
         if not self.changes:
             return result(
                 [{"path": p, "action": "unchanged"} for p in self.unchanged],
@@ -27622,7 +27684,7 @@ class Change:
         if grouped:
             # A native provider can stage independent siblings concurrently.
             # Persist all identities before the first visible rename so replay
-            # can reconcile any published prefix with the same manifest.
+            # can reconcile any published subset with the same manifest.
             for index, path in enumerate(self.changes):
                 temps[path] = prepared_path(path, cid, index)
             ctx.windows_stage_group(self.changes, temps)
@@ -27632,10 +27694,17 @@ class Change:
                     raise Fault("stale_revision")
                 entry["state"] = "publishing"
             segment.prepare(doc)
+            publish = getattr(ctx, "windows_publish_copies", None)
+            if self.name == "copy" and publish and publish(self, temps):
+                for path, entry in zip(temps, doc["entries"], strict=True):
+                    entry["state"] = "committed"
+                    entry["revision"] = journal_stamp(ctx, path)
+                return
         for index, (path, change) in enumerate(self.changes.items()):
             if not grouped and isinstance(change["new"], bytes) and path.parent.is_dir():
                 tmp = prepared_path(path, cid, index)
-                if hasattr(ctx, "windows_stage") and ctx.windows_stage(path, tmp, change):
+                authorized = getattr(segment, "authorized_temp", None)
+                if hasattr(ctx, "windows_stage") and ctx.windows_stage(path, tmp, change, authorized=authorized):
                     temps[path] = tmp
                     if overlap:
                         log_intent(tmp)
@@ -27857,13 +27926,30 @@ class Change:
             raw = encode(doc)
         space(ctx, len(raw) + 4096 + (768 if eligible or native_segment else 512) * len(self.changes))
         marker = step_log(ctx, cid)
-        with marker.open("xb") as log, contextlib.ExitStack() as streams:
+        # Prepare a private intent alongside the marker. Stage user data
+        # only after both succeed and the complete intent is installed.
+        opening = getattr(native_segment, "opening", None)
+        create_marker = getattr(native_segment, "marker", None)
+        retired = False
+        with (
+            opening(record_path, raw) if opening else contextlib.nullcontext() as prepared,
+            create_marker(marker) if create_marker else marker.open("xb") as log,
+            contextlib.ExitStack() as streams,
+        ):
             segment = None
             try:
                 if eligible:
                     segment = Segment(record_path, doc, install_intent)
                 elif native_segment:
-                    segment = native_segment(record_path, doc, raw, checksum)
+                    tmp = None
+                    if opening and not tree and len(self.changes) == 1:
+                        # Check the scratch name while the private intent
+                        # is being written. The final name is authorised
+                        # again at publication under the same parent pins.
+                        tmp = prepared_path(next(iter(self.changes)), cid, 0)
+                        ctx.authorize(tmp, write=True)
+                    segment = native_segment(record_path, doc, raw, checksum, prepared)
+                    segment.authorized_temp = tmp
                     streams.callback(segment.output.close)
                 else:
                     persist(record_path, doc)
@@ -27897,8 +27983,6 @@ class Change:
                 doc["state"] = "committed"
                 if segment:
                     segment.commit(doc)
-                    if ctx.metrics is not None:
-                        ctx.metrics.update(journal_frames=segment.number, journal_bytes=segment.position)
                 elif parent is None:
                     persist(record_path, doc)
                 else:
@@ -27918,12 +28002,20 @@ class Change:
                 if isinstance(error, FileExistsError):
                     raise Fault("already_exists", change=cid, rolled_back=True) from error
                 raise Fault("publish_failed", change=cid, rolled_back=True) from error
+            # Neither cleanup nor diagnostics may enter compensation once
+            # the terminal frame has been written successfully.
+            if create_marker:
+                with contextlib.suppress(OSError, RuntimeError, MemoryError):
+                    retired = segment.retire(log, doc)
+            if segment and ctx.metrics is not None:
+                ctx.metrics.update(journal_frames=segment.number, journal_bytes=segment.position)
         # The terminal record already owns the outcome. Cleanup failure cannot
         # turn a committed change into a request the caller should repeat.
         cleanup = time.perf_counter()
-        with contextlib.suppress(OSError):
-            # A leftover marker for a durable terminal record is ignored by pending().
-            marker.unlink(missing_ok=True)
+        if not retired:
+            with contextlib.suppress(OSError):
+                # A leftover marker for a durable terminal record is ignored by pending().
+                marker.unlink(missing_ok=True)
         if ctx.metrics is not None:
             ctx.metrics["commit_ms"] = elapsed(phase)
             ctx.metrics["cleanup_ms"] = elapsed(cleanup)
@@ -27998,10 +28090,16 @@ def control(ctx, name, a):
             tree_check(ctx, doc, undo=True)
         tx = Change(ctx, "undo change")
         for entry in reversed(doc["entries"]):
-            path = ctx.resolve(entry["path"], write=True, links=False)
+            # A checked edit resolves the exact name, checks the recorded
+            # drive before reading and refuses to follow links. Leave private
+            # recycle paths and multi-file changes to the normal resolver.
+            if (len(doc["entries"]) == 1 and entry["after"] not in (None, "tier")
+                    and not entry["path"].startswith("1/") and hasattr(ctx, "undo_target")):
+                tx.edit_input = ctx.undo_target(entry)
+            path = tx.edit_input[0] if tx.edit_input else ctx.resolve(entry["path"], write=True, links=False)
             if entry.get("drive") != drive_id(ctx, path):
                 raise Fault("drive_changed", status="denied")
-            actual = snapshot(ctx, path)
+            actual = tx.edit_input[1] if tx.edit_input else snapshot(ctx, path)
             if fingerprint(actual) != entry["after"] or (
                 actual is not DIRECTORY
                 and not revision_matches(path, entry, journal_stamp(ctx, path) or (), after_boot)
@@ -28030,7 +28128,7 @@ def control(ctx, name, a):
 
 def sorted_entries(ctx, root, *, strict=False):
     ctx.authorize(root)
-    version = ctx.record(root)
+    version = getattr(ctx, "record_folder", ctx.record)(root)
     batch = getattr(ctx, "batch_source", None)
     if batch is not None:
         key = (str(root), version, strict, type(ctx))
@@ -28164,13 +28262,26 @@ def checked_digest(reader, path, expected, cancel, stop, deadline, *, retain=Fal
     return bytes(content) if retain else content.hexdigest()
 
 
+def member_data(ctx, entries, *, hashes=False):
+    """Consume a complete, ordered selection. Providers may overlap bounded reads."""
+    batch = getattr(ctx, "read_members", None)
+    if batch:
+        yield from batch(entries, hashes=hashes)
+        return
+    for path, kind, _, info in entries:
+        data = None
+        if kind == "file":
+            data = filehash(ctx, path, info) if hashes else ctx.read(path, observed=info)
+        yield path, kind, info, data
+
+
 def file_manifest(ctx, root, hidden, *, strict=False):
     entries = walk(ctx, root, {"hidden": hidden, "strict": strict}, recursive=True)
     reader = ctx.manifest_reader(root) if hasattr(ctx, "manifest_reader") else None
     if reader is None:
         return {
-            p.relative_to(root).as_posix(): filehash(ctx, p, info) if k == "file" else k
-            for p, k, _, info in entries
+            p.relative_to(root).as_posix(): value if k == "file" else k
+            for p, k, _, value in member_data(ctx, entries, hashes=True)
         }
 
     manifest, pending = {}, deque()
@@ -28208,14 +28319,21 @@ def file_manifest(ctx, root, hidden, *, strict=False):
 
 
 def compare_files(ctx, a):
-    left, right = (ctx.resolve(a[k]) for k in ("left", "right"))
-    for p in (left, right):
-        if not ctx.record(p):
-            raise Fault("not_found", path=ctx.display(p))
-    if left.is_dir() != right.is_dir():
-        raise Fault("type_mismatch")
+    pair = getattr(ctx, "compare_pair", None)
+    observed = pair(a["left"], a["right"]) if pair else None
+    if observed is None:
+        left, right = (ctx.resolve(a[k]) for k in ("left", "right"))
+        for p in (left, right):
+            if not ctx.record(p):
+                raise Fault("not_found", path=ctx.display(p))
+        folders = left.is_dir()
+        if folders != right.is_dir():
+            raise Fault("type_mismatch")
+    else:
+        left, right, first, second = observed
+        folders = False
     rows = []
-    if left.is_dir():
+    if folders:
         x, y = file_manifest(ctx, left, True), file_manifest(ctx, right, True)
         for path in sorted(x.keys() | y.keys()):
             if x.get(path) != y.get(path):
@@ -28227,19 +28345,23 @@ def compare_files(ctx, a):
                 )
     else:
         if a.get("json"):
-
-            equal = json_equal(
-                parse_json(ctx.read(left).decode("utf-8-sig")),
-                parse_json(ctx.read(right).decode("utf-8-sig")),
-            )
+            one = parse_json((first if observed is not None else ctx.read(left)).decode("utf-8-sig"))
+            two = parse_json((second if observed is not None else ctx.read(right)).decode("utf-8-sig"))
+            equal = json_equal(one, two)
+        elif observed is not None:
+            equal = first == second
         else:
             equal = filehash(ctx, left) == filehash(ctx, right)
         if not equal:
             entry = {"path": ctx.display(left), "right": ctx.display(right), "state": "changed"}
             if not a.get("names") and not a.get("summary"):
-                if max(left.stat().st_size, right.stat().st_size) <= 256 * 1024:
+                size = (max(len(first), len(second)) if observed is not None
+                        else max(left.stat().st_size, right.stat().st_size))
+                if size <= 256 * 1024:
                     try:
-                        x, y = (ctx.read(p).decode().splitlines(True) for p in (left, right))
+                        if observed is None:
+                            first, second = ctx.read(left), ctx.read(right)
+                        x, y = (data.decode().splitlines(True) for data in (first, second))
                         entry["diff"] = "".join(difflib.unified_diff(x, y, entry["path"], entry["right"]))
                     except UnicodeError:
                         entry["binary"] = True
@@ -28250,7 +28372,7 @@ def compare_files(ctx, a):
         [] if a.get("summary") else rows,
         "different" if rows else "equal",
         status="failed" if rows else "ok",
-        kind="tiers" if left.is_dir() else "files",
+        kind="tiers" if folders else "files",
         equal=not rows,
         differences=len(rows),
         schema="difference",
@@ -29399,7 +29521,7 @@ def perform_files(ctx, name, a, incoming):
             row["sha256"] = filehash(ctx, path)
         return result([row], "details")
     if name == "hash":
-        if path.is_dir() and a.get("recursive"):
+        if a.get("recursive") and path.is_dir():
             return result(
                 [
                     {"path": k, "sha256": v if v != "tier" else None}
@@ -29772,6 +29894,10 @@ def threshold(text, constants):
 
 
 def key(value):
+    # Joins, groups and distinct values need equality, not JSON spelling.
+    # Strings already have a unique hashable representation.
+    if type(value) is str:
+        return ("str", value)
     return (type(value).__name__, json_text(value))
 
 
@@ -30131,7 +30257,12 @@ def recast(row, parts, new):
     return out
 
 
-def transform(name, a, row, i):
+def extraction_plan(a):
+    indices = [int(x) - 1 for x in a["positions"]]
+    return tuple(zip(a["names"], indices)), max(indices) + 1, frozenset(a["names"])
+
+
+def transform(name, a, row, i, extraction=None):
     if name == "add field":
         if a["new"] in row:
             raise Fault("duplicate_field", field=a["new"])
@@ -30143,13 +30274,16 @@ def transform(name, a, row, i):
     text = field_value(row, "text")
     if not isinstance(text, str):
         raise Fault("incompatible_input")
-    if set(row).intersection(a["names"]):
+    pairs, stop, names = extraction or extraction_plan(a)
+    if not names.isdisjoint(row):
         raise Fault("duplicate_field")
-    indices = [int(x) - 1 for x in a["positions"]]
-    values = text.split(a.get("separator"), max(indices) + 1)
-    if len(values) <= max(indices):
+    values = text.split(a.get("separator"), stop)
+    if len(values) < stop:
         raise Fault("short_record", row=i, line=row.get("line"))
-    return {**row, **{k: values[j] for k, j in zip(a["names"], indices)}}
+    result = row.copy()
+    for k, j in pairs:
+        result[k] = values[j]
+    return result
 
 
 def group_key(v):
@@ -30355,9 +30489,10 @@ def perform_queries(ctx, name, a, incoming):
         return result(grouped(ctx, a, incoming), "aggregated")
 
     def generate():
+        extraction = extraction_plan(a) if name in ("extract words", "extract columns") else None
         for i, row in enumerate(incoming, 1):
             try:
-                yield transform(name, a, row, i)
+                yield transform(name, a, row, i, extraction)
             except Fault as e:
                 e.fields.setdefault("row", i)
                 raise
@@ -30435,9 +30570,9 @@ class Stream:
         # variant fits the byte budget. Continue checking rows and deadlines.
         self.bounded = (receipt.get("directive") == "show value" and answer.code == "value"
                         and 2 * LIMITS["values"] <= LIMITS["total"])
-        # These operators can only reorder or drop rows. Propagate the
-        # existing byte bound without serialising the same rows at each hop.
-        if isinstance(incoming, Stream) and incoming.bounded and receipt.get("directive") in (
+        # Every upstream Stream enforces this same byte budget before
+        # yielding each row. Reordering or dropping rows cannot increase it.
+        if isinstance(incoming, Stream) and receipt.get("directive") in (
             "where", "take", "skip", "take last", "reverse order", "remove duplicates", "sort by",
             "sort numerically by",
         ):
@@ -30461,7 +30596,7 @@ class Stream:
             if not self.rows:
                 self.first = round(1000 * (time.perf_counter() - self.start), 3)
             if not self.bounded:
-                self.size += len(encode(row))
+                self.size += row_size(row)
             self.rows += 1
             if self.rows > (20_000_000 if self.ctx.large_stream else LIMITS["rows"]) or self.size > (2**32 if self.ctx.large_stream else LIMITS["total"]):
                 raise Fault("limit_exceeded", limit="stream")
@@ -31414,11 +31549,12 @@ def pack(ctx, source, destination, a):
         if zip_format
         else tarfile.open(fileobj=output, mode="w", format=tarfile.PAX_FORMAT)
     ) as archive:
-        for path, kind, _, info in files:
+        for path, kind, _, data in member_data(ctx, files):
             if kind not in ("tier", "file"):
                 raise Fault("unsupported_file")
             name = path.relative_to(source).as_posix() if path != source else path.name
-            data = b"" if kind == "tier" else ctx.read(path, observed=info)
+            if kind == "tier":
+                data = b""
             check.add(name, kind == "tier", len(data))
             if zip_format:
                 item = zipfile.ZipInfo(name + ("/" if kind == "tier" else ""))
@@ -31436,8 +31572,9 @@ def pack(ctx, source, destination, a):
     return output.getvalue()
 
 
-def contents(ctx, path):
-    raw = ctx.read(path)
+def contents(ctx, path, *, raw=None):
+    if raw is None:
+        raw = ctx.read(path)
     stream = io.BytesIO(raw)
     check = members()
     if extension(path) == ".zip":
@@ -31463,6 +31600,34 @@ def contents(ctx, path):
                     yield name, data
 
 
+def verified_members(ctx, source):
+    # Never key an archive on its path or timestamps. Read every byte under
+    # the current permissions, even if the verified manifest is still hot.
+    index = getattr(ctx, "file_indexes", None)
+    raw = ctx.read(source)
+    if index is not None and hasattr(index, "archive"):
+        key = extension(source), digest(raw), LIMITS["changes"], LIMITS["file"], LIMITS["output"]
+        rows = index.archive(key)
+        if rows is not None:
+            for row in rows:
+                ctx.tick(row["size"])
+            return rows
+    else:
+        index = None
+    rows = [
+        {
+            "path": path,
+            "kind": "tier" if data is DIRECTORY else "file",
+            "size": 0 if data is DIRECTORY else len(data),
+            "sha256": None if data is DIRECTORY else digest(data),
+        }
+        for path, data in contents(ctx, source, raw=raw)
+    ]
+    if index is not None:
+        index.save_archive(key, rows)
+    return rows
+
+
 def perform_archives(ctx, name, a, incoming):
     try:
         source = ctx.resolve(a.get("source", a.get("path")))
@@ -31475,19 +31640,10 @@ def perform_archives(ctx, name, a, incoming):
                 payload = pack(ctx, source, dest, a)
             tx.put(dest, payload, source=source)
             return tx.finish(a.get("preview"))
-        entries = contents(ctx, source)
         if name != "unpack":
-            rows = [
-                {
-                    "path": path,
-                    "kind": "tier" if data is DIRECTORY else "file",
-                    "size": 0 if data is DIRECTORY else len(data),
-                    "sha256": None if data is DIRECTORY else digest(data),
-                }
-                for path, data in entries
-            ]
+            rows = verified_members(ctx, source)
             return result(rows, "verified", unpacked_bytes=sum(r["size"] for r in rows))
-        entries = list(entries)
+        entries = list(contents(ctx, source))
         tx = Change(ctx, name)
         dest = ctx.resolve(a["destination"], write=True)
         tx.put(dest, DIRECTORY)
@@ -31533,17 +31689,18 @@ def attached(ctx, binary=False):
     return ctx.input.encode()
 
 
+def matching_children(ctx, root, pattern):
+    return (root / name for name in sorted_entries(ctx, root)
+            if not name.startswith(".") and fnmatch.fnmatchcase(name, pattern))
+
+
 def selection(ctx, value, wildcard, tier):
     if wildcard:
         directory, separator, pattern = value.replace(os.sep, "/").rpartition("/")
         if not pattern or any(ch in directory for ch in "*?["):
             raise Fault("invalid_pattern", "Only the last path component can be a wildcard.")
         root = ctx.resolve(directory + "/" if separator else ".")
-        rows = [
-            root / name
-            for name in sorted_entries(ctx, root)
-            if not name.startswith(".") and fnmatch.fnmatchcase(name, pattern)
-        ]
+        rows = matching_children(ctx, root, pattern)
         paths = [p for p in rows if p.is_dir() == tier]
     else:
         paths = [ctx.resolve(value, links=False)]
@@ -31570,6 +31727,7 @@ def plan_tree_members(tx, source, target, entries):
         raise Fault("selection_too_large")
     remaining = LIMITS["output"] - tx.size
     pool = io_workers()
+    read_small = getattr(ctx, "read_tree_files", None)
     for start in range(1, len(entries), 8):
         reading = time.perf_counter()
         pending, small = {}, {}
@@ -31594,6 +31752,9 @@ def plan_tree_members(tx, source, target, entries):
                 if ctx.metrics is not None:
                     ctx.metrics["content_opens"] = ctx.metrics.get("content_opens", 0) + 1
                 if info.st_size <= 65536:
+                    if read_small:
+                        small[path] = expected
+                        continue
                     # Reuse pinned ancestors on the planning thread. A worker
                     # would have to open the entire chain again for each leaf.
                     small[path] = checked_digest(reader, path, expected, ctx.cancel, ctx.stop,
@@ -31601,6 +31762,8 @@ def plan_tree_members(tx, source, target, entries):
                     continue
                 pending[path] = pool.submit(checked_digest, reader, path, expected,
                                             ctx.cancel, ctx.stop, ctx.deadline, retain=True)
+            if read_small and small:
+                small = read_small(small)
         finally:
             if pending:
                 join_workers(list(pending.values()))
@@ -31625,8 +31788,10 @@ def transfer(tx, source, target, move=False, sync=False):
     if directory:
         if inside(ctx.state, source):
             raise Fault("protected_target", status="denied")
-        entries.extend((p, k, info) for p, k, _, info in
-                       walk(ctx, source, {"hidden": True, "strict": staged}, recursive=True))
+        traversal = ctx.tree_entries(source) if staged and hasattr(ctx, "tree_entries") else None
+        if traversal is None:
+            traversal = walk(ctx, source, {"hidden": True, "strict": staged}, recursive=True)
+        entries.extend((p, k, info) for p, k, _, info in traversal)
     if staged and any(info is not None and not info.st_mode & stat.S_IWRITE for _, _, info in entries):
         # Private staging currently creates normal writable Windows files.
         # Leave unusual modes to the existing per-path publisher.
@@ -31640,6 +31805,7 @@ def transfer(tx, source, target, move=False, sync=False):
     started = time.monotonic()
     if staged:
         tx.put(target, DIRECTORY, source=source, mode=stat.S_IMODE(source.stat().st_mode) & 0o777)
+        tx.tree_source = source
         with getattr(ctx, "batch_scope", contextlib.nullcontext)():
             plan_tree_members(tx, source, target, entries)
         if ctx.metrics is not None:
@@ -31709,7 +31875,7 @@ def copy_move(ctx, tx, name, a):
         if dest and dest.is_dir() and name != "sync" and not name.startswith("rename"):
             target = dest / source.name
         # Reuse the verified Windows tree publisher only for a new, single tree.
-        # Keep per-path authorisation and source version guards from transfer().
+        # Keep per-member scope checks and source version guards from transfer().
         if (name == "copy tier" and not a.get("preview") and len(selected) == 1
                 and getattr(ctx, "can_stage", lambda path: False)(target)
                 and ctx.drive(source) == ctx.drive(target) != 1 and not os.path.lexists(target)
@@ -31726,22 +31892,24 @@ def decode(raw):
 
 
 def replace_text(ctx, tx, a):
+    observed = None
     if "paths" in a:
         paths = [ctx.resolve(p, write=True) for p in a["paths"]]
         if len(set(paths)) != len(paths):
             raise Fault("duplicate_target")
-    elif (path := ctx.resolve(a["path"], write=True)).is_dir():
-        if not a.get("matching"):
-            raise Fault("selection_required", "Choose files with matching.")
-        paths = [p for p, *_ in walk(ctx, path, a, recursive=True, kind="file")]
     else:
-        paths = [path]
+        path, observed = tx.edit_target(a)
+        if observed is None and path.is_dir():
+            if not a.get("matching"):
+                raise Fault("selection_required", "Choose files with matching.")
+            paths = [p for p, *_ in walk(ctx, path, a, recursive=True, kind="file")]
+        else:
+            paths = [path]
     if not paths:
         raise Fault("no_matches")
     invalid, totals = [], []
     for file in paths:
-        read = getattr(ctx, "read_for_edit", ctx.read) if len(paths) == 1 and not a.get("preview") else ctx.read
-        raw = read(file)
+        raw = observed if observed is not None else ctx.read(file)
         bom, text = decode(raw)
         start, end = 0, len(text)
         if "line" in a:
@@ -31782,9 +31950,9 @@ def replace_text(ctx, tx, a):
 
 
 def edit(ctx, tx, name, a):
-    target = ctx.resolve(a["path"], write=True)
-    read = getattr(ctx, "read_for_edit", ctx.read) if not a.get("preview") else ctx.read
-    raw = read(target)
+    target, raw = tx.edit_target(a)
+    if raw is None:
+        raw = ctx.read(target)
     bom, text = decode(raw)
     eol = "\r\n" if "\r\n" in text else "\n"
     # Match text_lines() exactly. Unicode separators and a bare CR are data.
@@ -31980,6 +32148,12 @@ def irreversible(ctx, name, a):
 
 def perform_changes(ctx, name, a, incoming):
     try:
+        # Keep only stable parent handles through planning and publication.
+        # A move, deletion or directory recovery must be free to rename them.
+        if (name in ("copy", "replace", "edit files", "insert", "replace lines", "remove lines",
+                     "convert", "format") and hasattr(ctx, "batch_scope")):
+            with ctx.batch_scope():
+                return change(ctx, name, a, incoming)
         return change(ctx, name, a, incoming)
     except Fault as error:
         if (
@@ -32113,8 +32287,9 @@ def declarations(tree):
             yield qualified, kind, start, node
 
 
-def parse_python(ctx, path):
-    raw = ctx.read(path)
+def parse_python(ctx, path, raw=None):
+    if raw is None:
+        raw = ctx.read(path)
     pool = getattr(ctx, "source_pool", None)
     if pool is not None:
         return pool.index.parse(ctx, path, raw)
@@ -32205,14 +32380,16 @@ def project_search(ctx, a, on_match=None):
 def inspect(ctx, name, a, paths, scope=None):
     diagnostics, rows = [], []
     symbol = a.get("symbol")
-    for path in paths:
+    sources = getattr(ctx, "source_bytes", None)
+    documents = sources(paths) if sources and scope is None else ((p, None) for p in paths)
+    for path, raw in documents:
         ctx.tick()
         location = ctx.display(path)
         try:
             if name in ("check syntax", "check project"):
-                compile(ctx.read(path), str(path), "exec", dont_inherit=True)
+                compile(raw if raw is not None else ctx.read(path), str(path), "exec", dont_inherit=True)
                 continue
-            tree = scope if scope is not None else parse_python(ctx, path)
+            tree = scope if scope is not None else parse_python(ctx, path, raw)
         except (SyntaxError, ValueError) as error:
             diagnostics.append(
                 {
@@ -33337,7 +33514,7 @@ def collect(ctx, outcome, started, maximum=None, emit=None):
                 first = elapsed(started)
             if len(items) >= LIMITS["rows"]:
                 raise Fault("limit_exceeded", limit="rows")
-            size += len(encode(item))
+            size += row_size(item)
             if size > LIMITS["output"]:
                 raise Fault("limit_exceeded", limit="output")
             if not len(items) % 128:
@@ -33434,13 +33611,17 @@ class BatchSource:
 
 
 READ_SOURCES = frozenset(("hash", "search", "list files", "list tiers", "read", "search files", "search tiers"))
+PLAN_SOURCES = READ_SOURCES | {
+    "verify", "compare", "check json", "find references to", "find definition",
+    "show outline of", "show dependencies of",
+}
 
 
-def independent_source(steps, extra=()):
+def independent_source(steps, extra=(), *, recursive=False):
     """Only pure file queries and their stateless record reductions may overlap."""
     first = steps[0]
     return ((first.name in READ_SOURCES or first.name in extra)
-            and not (first.name == "hash" and first.args.get("recursive"))
+            and not (first.name == "hash" and first.args.get("recursive") and not recursive)
             and not first.args.keys() & {"streaming", "each", "conditional", "updates", "delta", "trace",
                                          "sites", "implementations", "signatures", "enclosing", "complete_lines"}
             and all(s.spec.effect == "read" and "reference" not in s.args
@@ -33512,7 +33693,9 @@ def independent_reads(ctx, steps, bounds):
     counts = {}
     spans = list(pairwise(bounds))
     for start, end in spans:
-        if not independent_source(steps[start:end]):
+        # A provider can isolate a recursive manifest in its own checked
+        # reader. Keep the final cross-branch revision check in all cases.
+        if not independent_source(steps[start:end], recursive=hasattr(ctx, "read_branch")):
             continue
         try:
             path = ctx.lexical_path(steps[start].args.get("path", "."))
@@ -33522,6 +33705,7 @@ def independent_reads(ctx, steps, bounds):
         counts[str(path)] = counts.get(str(path), 0) + 1
     threaded = workers and workers.limit > 1 and not hasattr(ctx, "workspace")
     heavy = {start: cost for start, path in paths.items() if threaded and counts[str(path)] == 1
+             and not (steps[start].name == "hash" and steps[start].args.get("recursive"))
              and (cost := workers.parallel_cost(ctx, steps[start], path))}
     lock = threading.Lock()
     pending = {}
@@ -33668,6 +33852,10 @@ def chain(ctx, steps):
     # A bounded read may save one complete value. A downstream error must
     # never replace a previous binding with a partial or unverified window.
     if not steps or "complete_lines" not in steps[0].args:
+        if (steps and steps[0].name == "compare" and hasattr(ctx, "comparison_scope")
+                and all(s.spec.effect == "read" for s in steps)):
+            with ctx.comparison_scope():
+                return run_chain(ctx, steps)
         return run_chain(ctx, steps)
     save = next((i for i, s in enumerate(steps) if s.name == "remember as"), None)
     if save is None:
@@ -33696,6 +33884,17 @@ def chain(ctx, steps):
 
 def run_chain(ctx, steps, *, first_error=None):
     ctx.pure_read = all(step.spec.effect == "read" for step in steps)
+    # Materialised sources still collect, bound and receipt their own rows.
+    # A private chain of pure record reductions has just one visibility
+    # boundary. Validate there, after the last consumer. Never defer across
+    # an emitted row, a stored value, a fallback or a change.
+    reduce_only = (len(steps) > 1 and ctx.pure_read and not getattr(ctx, "row_event", None)
+                   and steps[0].name in ("hash", "compare", "verify", "list contents of",
+                                         "show outline of", "show dependencies of",
+                                         "find definition", "find references to")
+                   and all(s.link == "then" and s.spec.family == "records"
+                           and s.name in CONSUMERS for s in steps[1:]))
+    pending_check = False
     # Only pure record reductions may consume the verified text subset of a
     # mixed tree. No partial data can reach a write, program or saved value.
     ctx.subset_search = bool(ctx.pure_read and steps[0].name == "search" and len(steps) > 1
@@ -33794,7 +33993,9 @@ def run_chain(ctx, steps, *, first_error=None):
             if ctx.demand is not None:
                 outcome.data["demand"] = ctx.demand
             if step.spec.effect == "read" and step.name not in ("watch", "follow"):
-                ctx.recheck(ctx.versions)
+                pending_check = bool(reduce_only and next_step and outcome.status == "ok" and outcome.predicate)
+                if not pending_check:
+                    ctx.recheck(ctx.versions)
         except UpstreamError:
             outcome = None
         except Exception as error:  # noqa: BLE001 - isolate the provider at the request boundary
@@ -33829,6 +34030,9 @@ def run_chain(ctx, steps, *, first_error=None):
             receipt["value"] = outcome.predicate
         receipts.append(receipt)
         output, previous = outcome, outcome
+    if pending_check:
+        # A failing or short-circuited reducer may have skipped collection.
+        ctx.recheck(ctx.versions)
     final = reasons[0] if reasons else output
     if ctx.subset_search and receipts[0].get("verified_subset"):
         receipts[0]["status"] = "partial"
@@ -34818,15 +35022,16 @@ class Engine:
         # resolves the live value by name, checks quotas and emits receipts.
         language = self.ctx.language
         if (not isinstance(text, str) or len(text) > 512 or language.services
-                or not text.startswith(("from ", "hash ", "list files", "list tiers", "search ", "read "))):
+                or not text.startswith(("from ", "hash ", "list files", "list tiers", "search ", "read ",
+                                        "verify ", "compare ", "check json ", "find ", "show "))):
             return language.parse(text)
         cached = self.query_plans.get(text)
         if cached is not None and cached[0] is language:
             self.query_plans.move_to_end(text)
             return cached[1]
         steps = language.parse(text)
-        if steps and all(s.spec.effect == "read" and (s.spec.family == "records" or s.name in
-                         ("hash", "list files", "list tiers", "search", "read")) for s in steps):
+        if steps and all(s.spec.effect == "read" and (s.spec.family == "records" or s.name in PLAN_SOURCES)
+                         for s in steps):
             self.query_plans[text] = language, steps
             if len(self.query_plans) > 128:
                 self.query_plans.popitem(last=False)
