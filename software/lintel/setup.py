@@ -24,6 +24,9 @@ LOCAL = Path(os.environ["LOCALAPPDATA"])
 HOME = LOCAL / "Programs/Lintel"
 FRAGMENT = LOCAL / "Microsoft/Windows Terminal/Fragments/Lintel/lintel.json"
 COMMAND = LOCAL / "Microsoft/WinGet/Links/lintel.exe"
+BPL_FRAGMENT = FRAGMENT.parents[1] / "LintelBpl/bpl.json"
+BPL_GUID = "{d7dc8995-d9bd-467a-9554-519394c51c55}"
+PYTHONW = Path(sys.executable).with_name("pythonw.exe")
 
 ENTRY = b"""import os, sys
 directory = os.path.dirname(os.path.realpath(sys.argv[0]))
@@ -36,8 +39,6 @@ sys.path[:0] = [app, os.path.join(app, 'lib')]
 for f in (sys.stdin,sys.stdout,sys.stderr):
     if f is not None:
         f.reconfigure(encoding='utf-8',newline='\\n' if f!=sys.stdin else None)
-from lintel_windows.quick import start
-raise SystemExit(start())
 """
 
 
@@ -58,17 +59,21 @@ def check_python():
         raise RuntimeError("Choose 64-bit CPython 3.13, 3.14 or 3.15 for Windows x64. Current interpreter - " + sys.executable)
 
 
-def assemble(archive, folder):
-    check_python()
-    version = sys.version_info
-    stub = archive.read("launcher.bin")
+def launcher(path, stub, interpreter, entry):
     with io.BytesIO() as buf:
         with zipfile.ZipFile(buf, "w") as exe:
-            exe.writestr("__main__.py", ENTRY)
-        replace(
-            folder / "bin/lintel.exe",
-            stub + f'#!"{sys.executable}" -I -S -B -X utf8\n'.encode() + buf.getvalue(),
-        )
+            exe.writestr("__main__.py", ENTRY + entry.encode())
+        replace(path, stub + f'#!"{interpreter}" -I -S -B -X utf8\n'.encode() + buf.getvalue())
+
+
+def assemble(archive, folder, *, bpl=False):
+    check_python()
+    version = sys.version_info
+    launcher(folder / "bin/lintel.exe", archive.read("launcher.bin"), sys.executable,
+             "from lintel_windows.quick import start\nraise SystemExit(start())\n")
+    if bpl:
+        launcher(folder / "Bpl/LintelBpl.exe", archive.read("windowed.bin"), PYTHONW,
+                 f"from lintel_windows.quick import open_procedure\nraise SystemExit(open_procedure({BPL_GUID!r}))\n")
     for name, expected in json.loads(archive.read("manifest.json")).items():
         data = archive.read(name)
         if digest(data) != expected:
@@ -109,6 +114,105 @@ def profile(archive):
         commandline=f'"{HOME / "bin/lintel.exe"}" --cd 1/', icon=str(HOME / "The One OS.28.png")
     )
     return json.dumps(info, ensure_ascii=False).encode()
+
+
+def procedure_profile():
+    return json.dumps({"profiles": [{
+        "name": "Lintel Scripts", "guid": BPL_GUID, "hidden": True,
+        "tabTitle": "Lintel Script", "suppressApplicationTitle": True,
+        "commandline": f'"{HOME / "bin/lintel.exe"}"', "icon": str(HOME / "The One OS.28.png"),
+        "closeOnExit": "always", "font": {"face": "Fira Code", "size": 10.5},
+        "colorScheme": "Lintel Brick", "padding": "8, 8, 8, 8", "historySize": 10000,
+    }]}, ensure_ascii=False).encode()
+
+
+PROGID = "Lintel.BrickScript"
+CLASSES = r"Software\Classes"
+USER_CHOICE = r"Software\Microsoft\Windows\CurrentVersion\Explorer\FileExts\.bpl\UserChoice"
+
+
+def reg_value(path, name="", root=winreg.HKEY_CURRENT_USER):
+    try:
+        with winreg.OpenKey(root, path) as key:
+            return winreg.QueryValueEx(key, name)
+    except FileNotFoundError:
+        return None
+
+
+def other_bpl_default():
+    # Never change a protected UserChoice or displace another registered application.
+    for value in (reg_value(USER_CHOICE, "ProgId"), reg_value(".bpl", root=winreg.HKEY_CLASSES_ROOT)):
+        if value and str(value[0]).casefold() not in ("", PROGID.casefold()):
+            return True
+    return False
+
+
+def registration(legacy=False):
+    directory = LOCAL / "Lintel/Bpl" if legacy else HOME / "Bpl"
+    icon = directory / "Brick.ico" if legacy else HOME / "Brick.ico"
+    return {
+        (PROGID, ""): ("Lintel Brick Procedure", winreg.REG_SZ),
+        (PROGID + r"\DefaultIcon", ""): (f"{icon},0", winreg.REG_SZ),
+        (PROGID + r"\shell", ""): ("open", winreg.REG_SZ),
+        (PROGID + r"\shell\open", ""): ("Run with Lintel", winreg.REG_SZ),
+        (PROGID + r"\shell\open\command", ""): (f'"{directory / "LintelBpl.exe"}" "%1"', winreg.REG_SZ),
+        (".bpl", ""): (PROGID, winreg.REG_SZ),
+        (r".bpl\OpenWithProgids", PROGID): (None, winreg.REG_NONE),
+    }
+
+
+def association_plan(enable, previous):
+    if not enable and not previous.get("bpl"):
+        return []
+    values = registration()
+    legacy = registration(legacy=True)
+    changes = []
+    for (key, name), expected in values.items():
+        path = CLASSES + "\\" + key
+        old = reg_value(path, name)
+        if not enable:
+            if old == expected:
+                changes.append((path, name, old, None))
+        elif old != expected:
+            if key == ".bpl" and (old is not None or other_bpl_default()):
+                continue
+            if old is not None and old != legacy[key, name]:
+                raise ValueError("Custom .bpl registration preserved. Disable Explorer integration or review " + path)
+            changes.append((path, name, old, expected))
+    return changes if enable else changes[::-1]
+
+
+def write_registration(path, name, value):
+    if value is not None:
+        data, kind = value
+        with winreg.CreateKey(winreg.HKEY_CURRENT_USER, path) as key:
+            winreg.SetValueEx(key, name, 0, kind, data)
+        return
+    with winreg.OpenKey(winreg.HKEY_CURRENT_USER, path, 0, winreg.KEY_READ | winreg.KEY_SET_VALUE) as key:
+        winreg.DeleteValue(key, name)
+        empty = winreg.QueryInfoKey(key)[:2] == (0, 0)
+    if empty:
+        with contextlib.suppress(FileNotFoundError):
+            winreg.DeleteKey(winreg.HKEY_CURRENT_USER, path)
+
+
+@contextlib.contextmanager
+def apply_association(changes):
+    applied = []
+    try:
+        for path, name, old, new in changes:
+            if reg_value(path, name) != old:
+                raise RuntimeError("The .bpl association changed during setup. Run setup again.")
+            write_registration(path, name, new)
+            applied.append((path, name, old))
+        yield
+    except BaseException:
+        for path, name, old in reversed(applied):
+            write_registration(path, name, old)
+        raise
+    finally:
+        if applied:
+            ctypes.windll.shell32.SHChangeNotify(0x08000000, 0, None, None)
 
 
 def fonts():
@@ -154,6 +258,9 @@ def uninstall():
     info = json.loads((HOME / "install.json").read_text("utf8"))
     if info.get("runtime") != "windows-native" or HOME.resolve() != HOME:
         raise ValueError("No managed native installation.")
+    with apply_association(association_plan(False, info)):
+        if BPL_FRAGMENT.is_file() and digest(BPL_FRAGMENT.read_bytes()) == info.get("bpl_fragment_sha"):
+            BPL_FRAGMENT.unlink()
     for key, path in (("fragment_sha", FRAGMENT), ("command_sha", COMMAND)):
         if path.is_file() and digest(path.read_bytes()) == info.get(key):
             path.unlink()
@@ -202,7 +309,7 @@ def install(archive, lab, options):
         if not folder.name.startswith("Lintel-Lab-"):
             raise ValueError("Use a separate Lintel-Lab- directory.")
         folder.mkdir(parents=True, exist_ok=True)
-        assemble(archive, folder)
+        assemble(archive, folder, bpl=PYTHONW.is_file())
         print(folder / "bin/lintel.exe")
         return
     progress(options, "Checking package contents and starting a temporary copy")
@@ -211,8 +318,8 @@ def install(archive, lab, options):
     staging = tempfile.TemporaryDirectory(prefix="Lintel-check-") if options.check_only else installation_stage()
     with staging as scratch:
         stage = Path(scratch) / "package"
-        meta = assemble(archive, stage)
-        meta.update(aliases=options.aliases, terminal=options.terminal)
+        meta = assemble(archive, stage, bpl=options.bpl)
+        meta.update(aliases=options.aliases, terminal=options.terminal, bpl=options.bpl)
         replace(stage / "app/lintel_windows/release.json", json.dumps(meta).encode())
         binary = stage / "bin/lintel.exe"
         env = {k: v for k, v in os.environ.items() if not k.startswith("LINTEL_")}
@@ -278,6 +385,18 @@ def install(archive, lab, options):
         managed_profile = fragment is not None and digest(fragment) == previous.get("fragment_sha")
         if options.terminal and fragment is not None and not managed_profile:
             raise ValueError("A custom Terminal profile was preserved. Choose command line only or review " + str(FRAGMENT))
+        changes = association_plan(options.bpl, previous)
+        procedure = procedure_profile() if options.bpl else None
+        if options.bpl or previous.get("bpl"):
+            current = BPL_FRAGMENT.read_bytes() if BPL_FRAGMENT.exists() else None
+            owned = current is not None and digest(current) == previous.get("bpl_fragment_sha")
+            if options.bpl and current is not None and not owned:
+                # The original standalone launcher used the same profile with different indentation.
+                if json.loads(current) != json.loads(procedure):
+                    raise ValueError("Custom Terminal profile preserved. Disable Explorer integration or review " +
+                                     str(BPL_FRAGMENT))
+            if options.bpl or owned:
+                saved[BPL_FRAGMENT] = current
         if options.codex != "skip":
             progress(options, "Checking Codex settings and testing the Brick tool")
         apply_codex = codex_plan(stage, options)
@@ -299,12 +418,17 @@ def install(archive, lab, options):
                 p.relative_to(HOME).as_posix(): digest(p.read_bytes()) for p in HOME.rglob("*") if p.is_file()
             }
             info.update(fragment_sha=digest(profile(archive)) if options.terminal else None,
+                        bpl_fragment_sha=digest(procedure) if procedure else None,
                         command_sha=digest(command.read_bytes()))
             replace(HOME / "install.json", json.dumps(info).encode())
             if options.terminal:
                 replace(FRAGMENT, profile(archive))
             elif managed_profile:
                 FRAGMENT.unlink()
+            if procedure:
+                replace(BPL_FRAGMENT, procedure)
+            elif BPL_FRAGMENT in saved:
+                BPL_FRAGMENT.unlink()
             # The stable entry needs its own absolute install root when copied to PATH.
             replace(COMMAND, command.read_bytes())
             subprocess.run(
@@ -313,8 +437,9 @@ def install(archive, lab, options):
             added = not previous.get("added_path", False) and path_entry()
             info["added_path"] = previous.get("added_path", False) or added
             replace(HOME / "install.json", json.dumps(info).encode())
-            if apply_codex:
-                apply_codex()
+            with apply_association(changes):
+                if apply_codex:
+                    apply_codex()
         except BaseException:
             if added:
                 path_entry(True)
@@ -337,6 +462,8 @@ def setup_options(parser):
     mode.add_argument("--check-only", action="store_true", help="verify in a temporary folder without installing")
     parser.add_argument("--terminal", action=argparse.BooleanOptionalAction, default=None,
                         help="add the Windows Terminal profile and bundled font")
+    parser.add_argument("--bpl", action=argparse.BooleanOptionalAction, default=None,
+                        help="register .bpl procedures with Explorer and Windows Terminal")
     parser.add_argument("--aliases", action=argparse.BooleanOptionalAction, default=None,
                         help="use the shortest Brick aliases or show full directives")
     parser.add_argument("--codex", choices=("skip", "plugin", "tool", "both"),
@@ -359,7 +486,11 @@ def previous_choices(args):
     args.updating = bool(previous)
     args.installed = previous.get("version", "earlier release")
     if args.terminal is None:
-        args.terminal = previous.get("terminal", True)
+        args.terminal = args.bpl is True or previous.get("terminal", True)
+    args.bpl_available = PYTHONW.is_file() and (LOCAL / "Microsoft/WindowsApps/wt.exe").is_file()
+    if args.bpl is None:
+        args.bpl = args.terminal and previous.get("bpl", args.bpl_available)
+    args.bpl_other = other_bpl_default() if args.bpl_available else False
     args.config = Path(os.environ.get("CODEX_HOME") or Path.home() / ".codex")
     args.custom = False
     args.codex_explicit = args.codex is not None
@@ -466,6 +597,16 @@ def questions(args, source):
         (False, "Command line only",
          "Type lintel in a terminal. Omit the managed Terminal profile. Existing fonts stay installed."),
     ], args.terminal)
+    if args.terminal and args.bpl_available:
+        args.bpl = ask("How should File Explorer handle .bpl files?", [
+            (True, "Run with Lintel in Windows Terminal",
+             "Add the Brick icon and wait for a key after the procedure finishes. Only open files you trust. "
+             "If another app is the default, use Open with to select Lintel."),
+            (False, "Command line only",
+             "Skip or remove Lintel's managed file association. You can still run lintel FILE.bpl."),
+        ], args.bpl)
+    else:
+        args.bpl = False
     args.aliases = ask("How should Lintel display Brick directives?", [
         (False, "Full directives", "Show open tier and search. This makes Brick easier to learn."),
         (True, "Shortest aliases", "Show ot for open tier and s for search. Both forms still work."),
@@ -524,6 +665,13 @@ def review(args, source):
     line("Install folder", HOME)
     line("Command", "lintel for this Windows user")
     line("Terminal menu", "The One OS and Fira Code" if args.terminal else "Command line only")
+    if args.bpl:
+        line(".bpl procedures", "Open with Lintel, keep current default" if args.bpl_other else
+             "Run in Windows Terminal with the Brick icon")
+    else:
+        line(".bpl procedures", "Command line only")
+        if args.terminal and not args.bpl_available:
+            print("  Explorer integration requires the Windows Terminal wt.exe alias and pythonw.exe.")
     line("Brick directives", "Shortest aliases" if args.aliases else "Full directives")
     line("Codex", {"plugin": "Local Lintel plugin with Brick and the skill", "both": "Standalone Brick and skill",
                    "tool": "Brick tool only", "skip": "Lintel only, leave Codex unchanged"}[args.codex])
@@ -650,6 +798,9 @@ def run_setup(args, version, prepare=None):
             except (Cancelled, EOFError, KeyboardInterrupt):
                 print("\nSetup cancelled. Lintel and Codex settings were left alone.")
                 return 0
+            if args.bpl and (not args.terminal or not args.bpl_available):
+                raise ValueError("Choose the Terminal profile and enable the Windows Terminal wt.exe alias "
+                                 "with pythonw.exe installed, or choose --no-bpl.")
             args.step = 0
             args.total = 1 + 2 * source + (args.codex != "skip") + (not args.check_only)
             print("\nVerifying only. No installation or Codex changes." if args.check_only else "\nPreparing Lintel")
@@ -663,6 +814,11 @@ def run_setup(args, version, prepare=None):
                 print("\nLintel is ready. Open a new terminal and type lintel.")
                 if args.terminal:
                     print("You can also choose The One OS in Windows Terminal.")
+                if args.bpl:
+                    if args.bpl_other:
+                        print("Your .bpl default was kept. Choose Open with to use Lintel.")
+                    else:
+                        print("Double-click a trusted .bpl file to run it in Windows Terminal.")
                 if args.codex == "plugin":
                     print("Restart Codex, then look for Lintel under The One OS in Plugins.")
                 elif args.codex != "skip":

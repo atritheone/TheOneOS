@@ -37,6 +37,12 @@ def native_step(step):
     return step.name == "pipe to" or step.name == "run" and not brick.isolated_python(step.args)
 
 
+def uses_input(step):
+    return bool(step.args.get("attached")) or step.name in (
+        "save text to", "append text to", "save bytes to", "append bytes to",
+        "replace lines", "save recipe", "send input to")
+
+
 def environment():
     # Don't pass the MCP server's config, tokens, Python injection variables or grants.
     names = {
@@ -235,10 +241,12 @@ class Resolver:
         try:
             # Discovery and pipes take a tool and an optional working path.
             # Both forms of run take the same target and working directory.
+            script = False
             if step.name != "run":
                 target, cwd = args["tool"], ctx.resolve(args.get("path", "."))
             else:
                 target, cwd = args["path"], ctx.resolve(args.get("cwd", "."))
+                script = target.casefold().endswith(".bpl")
                 if target.casefold().endswith(".py") and not step.spelling.casefold().startswith("launch"):
                     # Keep the same script when switching from the isolated Runner.
                     # Old launch commands still use explicit paths or PATH, never an implicit local file.
@@ -250,6 +258,10 @@ class Resolver:
                 raise brick.Fault("invalid_working_directory")
             with pinned(cwd):
                 env = process_environment(self.env, args)
+                if script:
+                    from .bpl import prepare
+
+                    return prepare(ctx, target, cwd, args, env, self.mode)
                 dirs = tuple(directories(env.get("PATH", ""))) if args.keys() & {"environment", "inherit"} else self.dirs
                 tool = self.locate(ctx, target, cwd, dirs)
                 exe = tool

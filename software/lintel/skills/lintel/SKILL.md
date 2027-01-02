@@ -29,4 +29,6 @@ Use `tier` only if the working directory is unknown or may have changed. One aut
 
 Use `run NAME with 'ARG'` for a Windows program by name or path. `run FILE.py` uses an isolated copy. Use `run FILE.py native` only when the original script should run with Windows Python. Native programs have Windows user rights outside the project and no undo. Quote literal keywords. Use `find windows tool NAME` for discovery, `then pipe to TOOL` for stdout or `saving output to FILE` for a file. Inline panels save attached input in protected local history. Keep secrets out of attachments.
 
+Use `check syntax FILE.bpl` to validate a Brick script without running it. Use `run FILE.bpl with 'ARG'` for an authorised script. It starts in the current tier with its own session. See `help bpl`.
+
 Use `behind` for long jobs while doing independent work, `with open input` for a pipe or `interactive` for a terminal. `send input to ID` takes `input` without an added newline. `close input of ID`, `interrupt operation ID`, `stop operation ID`. Follow running IDs with `session operations`, `read log ID last 20 lines` and `wait for ID`. Check exit, stderr and truncation.

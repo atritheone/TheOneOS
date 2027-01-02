@@ -80,6 +80,7 @@ def build(cache, target, offline, report=None):
         if name.startswith("pip-"):
             with zipfile.ZipFile(io.BytesIO(data)) as archive:
                 files["launcher.bin"] = archive.read("pip/_vendor/distlib/t64.exe")
+                files["windowed.bin"] = archive.read("pip/_vendor/distlib/w64.exe")
     for p in sorted((HERE / "assets").iterdir()):
         files["assets/" + p.name] = p.read_bytes()
     for p in sorted((HERE / "windows/lintel_windows").glob("*.py")):

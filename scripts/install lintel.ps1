@@ -5,12 +5,17 @@ Install or update Lintel for this Windows account from a local checkout.
 .DESCRIPTION
 Run from any directory. Setup locates 64-bit CPython 3.13, 3.14 or 3.15 and uses
 the checked-out files, including local edits. No Git, pip or Lintel command
-is required. Choose the Terminal profile, Brick directives and Codex options.
+is required. Choose the Terminal profile, .bpl association, Brick directives and Codex options.
 A new installation includes the local Codex plugin by default. Setup leaves
 AGENTS.md unchanged unless you choose to add the shell preference.
 .PARAMETER LintelOnly
 Install Lintel without connecting to Codex. No Codex installation is required.
 Any existing Codex integration and instructions are left unchanged.
+.PARAMETER Bpl
+Register Lintel Brick Procedures in Explorer and run them in Windows Terminal.
+This is the default when Windows Terminal and pythonw.exe are available.
+.PARAMETER NoBpl
+Skip or remove Lintel's managed .bpl association. The command line still works.
 .PARAMETER CheckOnly
 Build and test in a disposable folder without installing or registering.
 .PARAMETER Offline
@@ -27,6 +32,8 @@ param(
     [switch] $CheckOnly,
     [switch] $Offline,
     [switch] $LintelOnly,
+    [switch] $Bpl,
+    [switch] $NoBpl,
     [switch] $NoPause,
     [switch] $Yes
 )
@@ -137,6 +144,9 @@ try {
     $arguments = @('-I', '-B', '-X', 'utf8', $source, 'install', '--log', $logFile)
     if ($Offline) { $arguments += '--offline' }
     if ($LintelOnly) { $arguments += @('--codex', 'skip') }
+    if ($Bpl -and $NoBpl) { throw 'Choose either -Bpl or -NoBpl.' }
+    if ($Bpl) { $arguments += '--bpl' }
+    if ($NoBpl) { $arguments += '--no-bpl' }
     if ($CheckOnly) { $arguments += '--check-only' }
     elseif ($NoPause -or $Yes) { $arguments += '--yes' }
     else { $arguments += '--interactive' }

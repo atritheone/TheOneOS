@@ -730,7 +730,7 @@ def tool(allow_writes, allow_tests=False, execution="off", host_managed=False, a
     if execution != "off":
         scope += f" Windows user rights ({execution}) - {run} TOOL with 'ARG' [with input | interactive] [behind]."
     if host_managed:
-        scope += f" {run} FILE.py uses an isolated copy."
+        scope += f" {run} FILE.bpl runs a Brick script. {run} FILE.py uses an isolated copy."
     if execution == "native":
         scope += f" {run} FILE.py native uses Windows Python."
     if allow_tests:

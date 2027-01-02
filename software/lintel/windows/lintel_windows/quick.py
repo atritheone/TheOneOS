@@ -172,8 +172,69 @@ def eligible(args):
     return args[offset : offset + 1] in (["execute"], ["--json"])
 
 
+def open_procedure(profile):
+    """Windowless Explorer entry point. Keep filenames out of Terminal's command grammar."""
+    import base64
+    import subprocess
+    from pathlib import Path
+
+    try:
+        if len(sys.argv) != 2:
+            raise ValueError("Choose one .bpl file.")
+        path = Path(sys.argv[1]).absolute()
+        if path.suffix.casefold() != ".bpl" or not path.is_file():
+            raise ValueError("Choose an existing .bpl file.")
+        terminal = Path(os.environ["LOCALAPPDATA"]) / "Microsoft/WindowsApps/wt.exe"
+        if not terminal.is_file():
+            raise ValueError("Install Windows Terminal and enable its wt.exe app execution alias.")
+        lintel = Path(__file__).resolve().parents[2] / "bin/lintel.exe"
+        token = base64.b64encode(str(path).encode("utf-16-le")).decode("ascii")
+        return subprocess.call([terminal, "-w", "new", "new-tab", "-p", profile, "-d", ".", "--",
+                                lintel, "--bpl-terminal", token], cwd=lintel.parent)
+    except (OSError, ValueError) as error:
+        c.windll.user32.MessageBoxW(None, str(error), "Lintel", 0x10)
+        return 1
+
+
+def terminal_procedure(token):
+    """Use the normal --file path and keep only Explorer's dedicated tab open."""
+    import base64
+    import msvcrt
+    from pathlib import Path
+
+    try:
+        path = Path(base64.b64decode(token, validate=True).decode("utf-16-le"))
+        if not path.is_absolute() or path.suffix.casefold() != ".bpl":
+            raise ValueError("Choose a .bpl file.")
+        os.chdir(path.parent)
+        sys.argv[1:] = ["--file", str(path)]
+        code = main()
+    except (OSError, ValueError) as error:
+        print("Lintel -", error, file=sys.stderr)
+        code = 125
+    if sys.stdin.isatty() and sys.stdout.isatty():
+        sys.stdout.flush()
+        sys.stderr.flush()
+        # CONSOLE_SCREEN_BUFFER_INFO begins with size and cursor position.
+        info = (c.c_short * 11)()
+        if k.GetConsoleScreenBufferInfo(c.c_void_p(msvcrt.get_osfhandle(1)), c.byref(info)) and info[2]:
+            print()
+        if code:
+            print("Exit code -", code)
+        if code or info[2] or info[3]:
+            print("\n")
+        print("Press any key to close...", end="", flush=True)
+        try:
+            msvcrt.getwch()
+        except (KeyboardInterrupt, OSError):
+            pass
+    return code
+
+
 def start():
     args = sys.argv[1:]
+    if len(args) == 2 and args[0] == "--bpl-terminal":
+        return terminal_procedure(args[1])
     if (
         args[:1] == ["--local"]
         and eligible(args[1:])

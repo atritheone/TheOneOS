@@ -8,9 +8,10 @@ import os
 import re
 import shutil
 import sys
+import secrets
 import ctypes
 import msvcrt
-from .storage import k
+from .storage import BAD, k
 from pathlib import Path
 
 import windows_brick as brick
@@ -136,6 +137,44 @@ def prompt():
             emit(RESET + "\x1b[?2004l\x1b[?1000l\x1b[?1006l")
 
 
+def history_stream(path, *, lock=False):
+    """Keep the same account's history usable across elevated and ordinary prompts."""
+    from .execution import checked
+    from .files import check_handle
+    from .quick import identity
+
+    class SecurityAttributes(ctypes.Structure):
+        _fields_ = [("size", ctypes.c_ulong), ("descriptor", ctypes.c_void_p), ("inherit", ctypes.c_int)]
+
+    # An elevated token can default to Administrators as owner. OWNER RIGHTS
+    # alone then excludes the same user's ordinary token after the next save.
+    adv = ctypes.WinDLL("advapi32", use_last_error=True)
+    sid = ctypes.c_wchar_p()
+    checked(adv.ConvertSidToStringSidW(identity(os.getpid())[0], ctypes.byref(sid)))
+    try:
+        acl = f"O:{sid.value}D:P(A;;FA;;;SY)(A;;FA;;;BA)(A;;FA;;;{sid.value})"
+    finally:
+        k.LocalFree(sid)
+    descriptor = ctypes.c_void_p()
+    checked(adv.ConvertStringSecurityDescriptorToSecurityDescriptorW(acl, 1, ctypes.byref(descriptor), None))
+    try:
+        attrs = SecurityAttributes(ctypes.sizeof(SecurityAttributes), descriptor, False)
+        # OPEN_ALWAYS for the shared lock. CREATE_NEW for a private replacement.
+        h = k.CreateFileW(str(path), 0x40000000, 3 if lock else 0, ctypes.byref(attrs),
+                          4 if lock else 1, 0x00200080, None)
+        if h == BAD:
+            raise ctypes.WinError(ctypes.get_last_error())
+    finally:
+        k.LocalFree(descriptor)
+    try:
+        check_handle(h)
+        fd = msvcrt.open_osfhandle(h, os.O_WRONLY | os.O_BINARY | os.O_NOINHERIT)
+    except BaseException:
+        k.CloseHandle(h)
+        raise
+    return os.fdopen(fd, "wb" if lock else "w", encoding=None if lock else "utf-8")
+
+
 class Console:
     def __init__(self, engine):
         self.engine = engine
@@ -144,7 +183,14 @@ class Console:
         self.aliases = getattr(self.ctx, "aliases", None)
         self.terminal = sys.stdout.isatty()
         self.path = Path(self.host.HISTFILE)
-        self.history = history(self.path) if self.ctx.gui else []
+        self.history = []
+        self.save_history = True
+        if self.ctx.gui:
+            try:
+                self.history = history(self.path)
+            except (OSError, UnicodeError):
+                # An unreadable history is not an empty one. Never overwrite it.
+                self.save_history = False
         self.keys = keys()
         self.screen = Screen(shutil.get_terminal_size((80, 24))) if self.terminal and self.ctx.gui else None
         self.batching = False
@@ -158,15 +204,32 @@ class Console:
             text = self.aliases.sentence(text)
             if text == self.aliases.name("clear history"):
                 return
-        with (self.path.parent / "history.lock").open("ab") as guard:
+        if self.save_history:
+            try:
+                self.store_history(text)
+                return
+            except (OSError, UnicodeError, Fault):
+                self.save_history = False
+                self.write("Cannot save history. Keeping commands in this session only.")
+        self.append_history(self.history, text)
+
+    def append_history(self, values, text):
+        if not values or values[-1] != text:
+            values.append(text)
+        self.history = values[-2000:]
+
+    def store_history(self, text):
+        with history_stream(self.path.parent / "history.lock", lock=True) as guard:
             exclusive(guard)
-            values = history(self.path)
-            if not values or values[-1] != text:
-                values.append(text)
-            self.history = values[-2000:]
-            tmp = self.path.with_suffix(".tmp")
-            tmp.write_text("\n".join(self.history) + "\n", encoding="utf-8")
-            tmp.replace(self.path)
+            self.append_history(history(self.path), text)
+            tmp = self.path.with_name(f"history-{secrets.token_hex(12)}.tmp")
+            stream = history_stream(tmp)
+            try:
+                with stream:
+                    stream.write("\n".join(self.history) + "\n")
+                os.replace(tmp, self.path)
+            finally:
+                tmp.unlink(missing_ok=True)
 
     def write(self, value, colour=None, *, bold=False):
         if not self.terminal:
@@ -484,6 +547,9 @@ class Console:
 
     def submit(self, text, *, upload=None):
         reply = self.engine.run(text, **({"upload": upload} if upload else {}))
+        return self.display(reply)
+
+    def display(self, reply):
         if self.host.exit:
             return 0
         if reply.get("schema") == "native.v1" and not self.ctx.gui:
@@ -572,6 +638,8 @@ class Console:
 
     def loop(self):
         self.host.services.start(self)
+        if not self.save_history:
+            self.write("Cannot read saved history. Keeping commands in this session only.")
         while not self.host.exit:
             try:
                 text = self.read()

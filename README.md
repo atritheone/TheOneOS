@@ -98,6 +98,8 @@ If scripts are disabled, use `python -I software/lintel/setup.py` from the repos
 
 Open a new terminal. Run `lintel --local --status` to check the installation, then `lintel --here` to start in your current folder. Run `lintel` for the default drive.
 
+**Lintel Brick Procedures** (`.bpl`) open in Windows Terminal by default when its `wt.exe` alias and `pythonw.exe` are available. Double-click a trusted procedure to run it in its own folder. If another app is already the default, use **Open with**. The window shows an exit code only on failure and waits for a key to close. Use `-NoBpl` or `--no-bpl` to skip or remove the association. The command line always supports `lintel FILE.bpl` and `lintel --help bpl`.
+
 Try these commands in Brick.
 
 ```text

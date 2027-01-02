@@ -18,7 +18,7 @@ BOOT = time.monotonic()
 import windows_brick as brick
 from windows_brick import Engine, Fault, available, ident, inside, persist, quote, result
 from . import packages
-from .execution import MODES
+from .execution import MODES, uses_input
 from .files import language as windows_language
 from .programs import Operations, foreground
 from .storage import DATA, checked_stat, exclusive
@@ -191,6 +191,27 @@ class Host:
         return f"“{spec.name}” requires a desktop or system service running on The One OS outside Lintel."
 
     def provide(self, ctx, step, a, incoming):
+        if step.name == "check syntax" and a.get("path", "").casefold().endswith(".bpl"):
+            from .bpl import check_syntax
+
+            return check_syntax(ctx, a["path"])
+        if step.name in ("help", "show requirements for") and a.get("topic"):
+            topic = a["topic"].casefold()
+            if topic in ("bpl", ".bpl"):
+                from .bpl import guide
+
+                return guide(ctx)
+            spec = ctx.language.by_name.get(topic)
+            if spec and spec.name in ("run", "check syntax"):
+                answer = brick.explain(ctx, step.name, a)
+                info = answer.items[0]
+                if spec.name == "run":
+                    info["description"] += " Run FILE.bpl starts a fresh Brick session. See help bpl."
+                    info["examples"] = [*info["examples"], "run build.bpl with 'release'"]
+                else:
+                    info["description"] += " For a .bpl file, check every script branch without execution."
+                    info["examples"] = [*info["examples"], "check syntax build.bpl"]
+                return answer
         if step.name == "run tests in" and (hasattr(ctx, "connector_policy") or a.get("unittest")):
             from .programs import run_suite
             return run_suite(ctx, a)
@@ -618,6 +639,10 @@ HELP = """Lintel    The One OS on Windows
   lintel                                   Open Brick at 1/
   lintel tier                              Run a directive in the Windows working tier
   lintel --cd 1/ 'list drives'             Choose a starting tier
+  lintel build.bpl [args...]               Run a UTF-8 Brick script in the current tier
+  lintel --file FILE.bpl [args...]         Explicit script path
+  lintel --check FILE.bpl [args...]        Check all branches without running the script
+  lintel --help bpl                        Script syntax, examples and exit codes
   lintel -e 'read 2/Users/example/a.txt'    Write plain text to stdout
   lintel execute 'list drives'             Return a Brick JSON receipt
   lintel session --jsonl                    Keep a Brick session open over stdin/stdout
@@ -667,6 +692,19 @@ def configure(args, current, drives):
         if len(args) < 2:
             raise Fault("missing_directive")
         return "json", start or "1/", args[1:]
+    if args[:1] in (["--file"], ["--check"]):
+        if len(args) < 2 or not args[1].casefold().endswith(".bpl"):
+            raise Fault("invalid_arguments", "Choose a .bpl file. See lintel --help bpl.")
+        mode = "check-script" if args[0] == "--check" else "script"
+        return mode, start or translate(drives, current), args[1:]
+    if args and not args[0].startswith("-") and args[0].casefold().endswith(".bpl"):
+        # A whole quoted directive such as 'read build.bpl' must remain a
+        # directive. Use --file to disambiguate a filename beginning with one.
+        if len(args) == 1 and any(c.isspace() for c in args[0]):
+            with contextlib.suppress(Fault):
+                if windows_language().head(list(brick.tokens(args[0], comparisons=True)))[0]:
+                    return "plain", start or translate(drives, current), args
+        return "script", start or translate(drives, current), args
     if args[:1] in (["-e"], ["--exec"], ["--"]):
         args = args[1:]
         if not args:
@@ -710,6 +748,11 @@ def run(drives, current, args, channel, language=None):
     started = BOOT if language is None else time.monotonic()
     if args in (["--help"], ["-h"]):
         print(HELP)
+        return 0
+    if args in (["--help", "bpl"], ["-h", "bpl"]):
+        from .bpl import HELP as script_help
+
+        print(script_help)
         return 0
     release = json.loads((HERE / "release.json").read_bytes())
     if args == ["--version"]:
@@ -774,7 +817,9 @@ def run(drives, current, args, channel, language=None):
         mode, start, words = "mcp", translate(drives, current), []
     else:
         mode, start, words = ("status", "1/", []) if args == ["--status"] else configure(args, current, drives)
-    host = Host(drives, release, shared=mode == "json" or bool(words))
+    script = mode in ("script", "check-script")
+    one_shot = bool(words) and not script
+    host = Host(drives, release, shared=one_shot)
     host.windows = channel
     lang = language or windows_language()
     if lang.digest != release["catalogue"]:
@@ -785,7 +830,7 @@ def run(drives, current, args, channel, language=None):
         ctx.aliases = DirectiveAliases(lang)
     channel.ctx = ctx
     ctx.background_seconds = channel.host.background_seconds
-    ctx.one_shot = bool(words)
+    ctx.one_shot = one_shot
     ctx.job_stdout = channel.stdout
     ctx.job_input_limit = brick.LIMITS["input"]
     cwd = ctx.resolve(start)
@@ -814,6 +859,10 @@ def run(drives, current, args, channel, language=None):
 
             host.console = Console(engine)
             host.guiprint = host.console.write
+        if script:
+            from .bpl import run_file
+
+            return run_file(engine, words[0], words[1:], check=mode == "check-script")
         if words:
             text = sentence(words)
             parsed = []
@@ -821,8 +870,7 @@ def run(drives, current, args, channel, language=None):
                 parsed = lang.parse(text)
             # Only a standalone command can consume the input pipe. A session
             # uses its explicit attachment protocol and never borrows stdin.
-            consumers = [s for s in parsed if s.args.get("attached") or s.name in (
-                "save text to", "append text to", "save bytes to", "append bytes to", "replace lines", "save recipe")]
+            consumers = [s for s in parsed if uses_input(s)]
             if len(consumers) > 1:
                 raise Fault("invalid_input", "Use a single input consumer per command.")
             data = None
