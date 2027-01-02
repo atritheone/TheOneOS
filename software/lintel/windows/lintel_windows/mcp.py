@@ -39,8 +39,8 @@ MONITORS = frozenset(("operation details", "read log", "wait for"))
 COMMAND_URI = "ui://lintel/history-v12.html"
 SETTINGS_URI = "ui://lintel/settings-v1.html"
 PREFERENCES = "lintel://settings/current"
-PANEL_RULE = ("Omit after between Brick calls, including across code blocks. "
-              "Only on resuming after visible commentary or another tool, set after to reply or tool respectively.")
+PANEL_RULE = ("Omit after if the previous call was Brick, even across code blocks. "
+              "Use after='reply' once after visible commentary or after='tool' once after a different tool.")
 MAX_SERIES = 8
 # Codex reopens saved calls by their original URI. Advertise only the
 # current panel, but keep serving every previously shipped address.
@@ -415,6 +415,7 @@ class CommandPanel:
         self.key = key
         self.latest = False
         self.switch = Switch(key)
+        self.hook_seen = False
         self.uri = HISTORY_PREFIX + secrets.token_hex(24)
         self.archive_key = hashlib.sha256(self.uri.encode("ascii")).digest()
         self.saved = 0
@@ -458,20 +459,25 @@ class CommandHistory:
         if directive is None:
             directive = args.get("directive") if isinstance(args, dict) else None
         attachment = args.get("input") if isinstance(args, dict) else None
-        # Legacy clients can still send the original boolean. New callers must
-        # identify an interruption rather than defaulting every helper to true.
-        split = isinstance(args, dict) and (args.get("after") in ("reply", "tool") or args.get("newPanel") is True)
+        after = args.get("after") if isinstance(args, dict) else None
+        force = after == "reply" or (isinstance(args, dict) and args.get("newPanel") is True)
         with self.lock:
             # A thread can have many saved panels, but only its most recent
             # run may receive more entries. A resource URI never changes runs.
-            panel = next((p for p in reversed(self.panels.values())
-                          if p.key[0] == key[0] and not p.closed), None)
-            if panel and (panel.key != key or panel.switch.consume() or split):
-                panel.closed = True
-                panel.switch.close()
-                panel = None
-            if panel is None:
+            panel = next((p for p in reversed(self.panels.values()) if p.key[0] == key[0]), None)
+            same_turn = panel is not None and panel.key == key
+            switched = panel.switch.consume() if same_turn and not panel.closed else None
+            # A listener alone doesn't prove the hook is enabled. Once it has
+            # signalled in this turn, trust it over repeated model hints.
+            hook_seen = same_turn and (panel.hook_seen or switched is True)
+            fallback = after == "tool" and (not hook_seen or switched is None)
+            if not same_turn or panel.closed or switched or force or fallback:
+                previous = panel
                 panel = CommandPanel(key)
+                panel.hook_seen = hook_seen
+                if previous is not None:
+                    previous.closed = True
+                    previous.switch.close()
                 self.panels[panel.uri] = panel
             panel.running = directive if isinstance(directive, str) else "(invalid directive)"
             panel.input_bytes = input_size(attachment)
@@ -914,7 +920,9 @@ def tool(allow_writes, allow_tests=False, execution="off", host_managed=False, a
                           "description": "UTF-8 (128 KiB) for edits, parsing, recipes or stdin."
                           + (" Saved in protected local panel history." if inline else "")},
                 "reply": {"type": "string", "enum": REPLIES},
-                **({"after": {"enum": ["reply", "tool"], "type": "string"}} if inline else {}),
+                **({"after": {"enum": ["reply", "tool"], "type": "string",
+                              "description": "Omit between Brick calls. Only mark a visible reply or a different tool."}}
+                   if inline else {}),
             },
         },
         "annotations": {"readOnlyHint": not (allow_writes or allow_tests or execution != "off"),

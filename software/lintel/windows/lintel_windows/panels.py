@@ -28,7 +28,14 @@ class Switch:
                 pass  # The explicit newPanel argument still works.
 
     def consume(self):
-        return self.handle is not None and win.WaitForSingleObject(self.handle, 0) == 0
+        """Return None if the listener is unavailable, distinct from a quiet event."""
+        if self.handle is None:
+            return None
+        try:
+            return win.WaitForSingleObject(self.handle, 0) == 0
+        except OSError:
+            self.close()
+            return None
 
     def close(self):
         if self.handle is not None:
