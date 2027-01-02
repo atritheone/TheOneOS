@@ -12,7 +12,7 @@ import struct
 import threading
 import time
 from collections import OrderedDict
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from functools import lru_cache
 from pathlib import Path
 from types import SimpleNamespace
@@ -731,6 +731,29 @@ def writers():
     return ThreadPoolExecutor(max_workers=4, thread_name_prefix="Lintel stage")
 
 
+def work_window(fn, items, tick=None):
+    """Keep four workers busy without a barrier after every small group."""
+    source = iter(items)
+    pending = set()
+    try:
+        while True:
+            while len(pending) < 8 and (item := next(source, None)) is not None:
+                if tick:
+                    tick()
+                pending.add(writers().submit(fn, item))
+            if not pending:
+                return
+            done, pending = wait(pending, return_when=FIRST_COMPLETED)
+            for future in done:
+                future.result()
+    finally:
+        # Drain running writers before releasing pins or starting recovery.
+        for future in pending:
+            future.cancel()
+        if pending:
+            wait(pending)
+
+
 def prepare(volumes, target, scratch, entries, held):
     _, _, root = translate(volumes, target)
     _, volume_root, temp = translate(volumes, scratch)
@@ -740,9 +763,9 @@ def prepare(volumes, target, scratch, entries, held):
         or not 1 <= len(entries) <= brick.LIMITS["changes"]
     ):
         raise PermissionError()
-    with pinned(temp):
+    with pinned(temp), hold_parents():
         info = temp.lstat()
-        if not temp.is_dir() or any(temp.iterdir()) or root.exists():
+        if not stat.S_ISDIR(info.st_mode) or os.listdir(temp) or root.exists():
             raise brick.Fault("stale_revision")
         directories = {temp}
         files = {}
@@ -775,16 +798,24 @@ def prepare(volumes, target, scratch, entries, held):
                 files[child] = raw, bytes.fromhex(digest)
             children[child.parent].add(child.name)
         manifest = {temp: (info.st_ino, None)}
+        # Reuse only live, non-deletable directory handles. This nested
+        # scope releases them all before publication renames the tree.
+        guarded = {str(temp)}
         for folder in sorted(directories - {temp}, key=lambda p: len(p.parts)):
-            with pinned(folder.parent, base=temp):
+            with pinned(folder.parent, base=temp, parent_only=True):
                 folder.mkdir()
                 manifest[folder] = (folder.lstat().st_ino, None)
+            if len(guarded) <= 64:
+                with pinned(folder, base=temp, parent_only=True):
+                    if str(folder) in _pins.active:
+                        guarded.add(str(folder))
 
         observed = {}
 
         def stage(item):
             path, (content, digest) = item
-            with pinned(path.parent, base=temp):
+            parent = path.parent
+            with contextlib.nullcontext() if str(parent) in guarded else pinned(parent, base=temp):
                 stream = durable_stream(path, rename=True)
                 try:
                     write_staged(stream, content)
@@ -800,21 +831,15 @@ def prepare(volumes, target, scratch, entries, held):
                         observed[path] = current
                         held[path] = stream
                         stream = None
-                    return path, (current.st_ino, digest)
+                    manifest[path] = current.st_ino, digest
                 finally:
                     if stream is not None:
                         stream.close()
 
-        pool = writers()
-        items = list(files.items())
-        for start in range(0, len(items), 8):
-            futures = []
-            try:
-                for item in items[start : start + 8]:
-                    futures.append(pool.submit(stage, item))
-            finally:
-                brick.join_workers(futures)
-            manifest.update(f.result() for f in futures)
+        if len(files) == 1:
+            stage(next(iter(files.items())))
+        else:
+            work_window(stage, files.items())
         return (target, scratch, info.st_ino, manifest, children), observed
 
 
@@ -822,7 +847,7 @@ def verify_tree(root, manifest, held, children):
     def verify(item):
         path, (identity, digest) = item
         if digest is None:
-            with pinned(path, base=root):
+            with pinned(path, base=root, parent_only=True):
                 current = path.lstat()
                 if (
                     current.st_ino != identity
@@ -841,19 +866,13 @@ def verify_tree(root, manifest, held, children):
                 if info.st_ino != identity or sha != digest:
                     raise brick.Fault("stale_revision")
 
-    if held:
-        for item in manifest.items():
-            verify(item)
+    if held or len(manifest) < 4:
+        with hold_parents():
+            for item in manifest.items():
+                verify(item)
         close_held(held)
         return
-    items = list(manifest.items())
-    for start in range(0, len(items), 16):
-        futures = []
-        try:
-            for item in items[start : start + 16]:
-                futures.append(writers().submit(verify, item))
-        finally:
-            brick.join_workers(futures)
+    work_window(verify, manifest.items())
 
 
 @lru_cache(maxsize=64)
@@ -927,14 +946,17 @@ def checked_content(path):
 
 
 def read_digest(fd, left):
-    sha = hashlib.sha256()
+    sha = None
     while left:
         data = os.read(fd, min(131072, left))
         if not data:
             raise brick.Fault("stale_revision")
-        sha.update(data)
+        if sha is None:
+            sha = hashlib.sha256(data)
+        else:
+            sha.update(data)
         left -= len(data)
-    return sha.digest()
+    return (sha or hashlib.sha256()).digest()
 
 
 def fingerprint(path):
@@ -942,35 +964,67 @@ def fingerprint(path):
     return info.st_ino, info.st_mtime_ns, sha.hex()
 
 
-def stage_file(volumes, reservations, held, target, scratch, before, payload):
+def siblings(volumes, target, scratch):
+    """Resolve a private sibling under the exact validated target parent."""
     _, _, path = translate(volumes, target)
-    _, _, temp = translate(volumes, scratch)
-    if path.parent != temp.parent or path == temp or len(reservations) >= brick.LIMITS["changes"]:
+    parent, sep, name = scratch.rpartition("/")
+    if not sep or parent != target.rpartition("/")[0] or not re.fullmatch(
+            r"\.brick-C[0-9a-f]{16}-[0-9]{1,4}\.tmp", name):
         raise PermissionError()
+    temp = path.parent / name
+    if path == temp:
+        raise PermissionError()
+    return path, temp
+
+
+def reserve(reservations, held, path, temp, target, scratch, before, payload):
+    original = fingerprint(path) if before is not None else None
+    if original and original[-1] != before or not original and path.exists():
+        raise brick.Fault("stale_revision")
+    stream, info = stage(temp, payload)
+    try:
+        digest = read_digest(stream.fileno(), info.st_size).hex()
+        staged = (info.st_ino, info.st_mtime_ns, digest)
+        reservations[scratch] = (target, original, staged)
+        if len(held) < 64:
+            held[temp] = stream
+            stream = None
+        return digest
+    finally:
+        if stream is not None:
+            stream.close()
+
+
+def stage_file(volumes, reservations, held, target, scratch, before, payload):
+    if len(reservations) >= brick.LIMITS["changes"]:
+        raise PermissionError()
+    path, temp = siblings(volumes, target, scratch)
     with pinned(path.parent, parent_only=True):
-        original = fingerprint(path) if before is not None else None
-        if original and original[-1] != before or not original and path.exists():
-            raise brick.Fault("stale_revision")
-        stream, info = stage(temp, payload)
-        try:
-            digest = read_digest(stream.fileno(), info.st_size).hex()
-            staged = (info.st_ino, info.st_mtime_ns, digest)
-            reservations[scratch] = (target, original, staged)
-            if len(held) < 64:
-                held[temp] = stream
-                stream = None
-            return digest
-        finally:
-            if stream is not None:
-                stream.close()
+        return reserve(reservations, held, path, temp, target, scratch, before, payload)
+
+
+def stage_group(volumes, reservations, held, entries, tick):
+    if reservations or held or not 2 <= len(entries) <= min(64, brick.LIMITS["changes"]):
+        raise PermissionError()
+    pairs = [siblings(volumes, target, scratch) for target, scratch, _, _ in entries]
+    parent = pairs[0][0].parent
+    if (any(str(path.parent) != str(parent) for path, _ in pairs)
+            or len({p for pair in pairs for p in pair}) != 2 * len(pairs)):
+        raise PermissionError()
+
+    def write(i):
+        reserve(reservations, held, *pairs[i], *entries[i])
+
+    with pinned(parent, parent_only=True):
+        work_window(write, range(len(entries)), tick)
+    return [reservations[scratch][2][-1] for _, scratch, _, _ in entries]
 
 
 def commit_file(volumes, reservations, held, target, scratch):
     approved, original, staged = reservations.pop(scratch)
     if approved != target:
         raise PermissionError()
-    _, _, path = translate(volumes, target)
-    _, _, temp = translate(volumes, scratch)
+    path, temp = siblings(volumes, target, scratch)
     with pinned(path.parent, parent_only=True):
         guard = held.pop(temp, None)
         try:

@@ -240,18 +240,23 @@ class PanelArchive:
         # Protect the rows before taking the database write lock.
         heads, entries = [], []
         for panel in panels:
-            key = hashlib.sha256(panel.uri.encode("ascii")).digest()
+            key = panel.archive_key
             if panel.saved == 0 and panel.key[0]:
                 heads.append((hashlib.sha256(panel.key[0].encode()).digest(), key))
             for index in range(panel.saved, len(panel.entries)):
                 length, packed = panel.entries[index]
-                entries.append((key, index, length, protect_entry(packed, panel.uri, index)))
+                pending = panel.protecting.pop(index, None)
+                body = pending.result() if pending else protect_entry(packed, panel.uri, index)
+                entries.append((key, index, length, body))
         db = self.connect()
         with db:
             if heads:
                 db.executemany("INSERT INTO chat_heads(chat, panel) VALUES (?, ?) "
                                "ON CONFLICT(chat) DO UPDATE SET panel=excluded.panel", heads)
-            db.executemany("INSERT INTO entries VALUES (?, ?, ?, ?)", entries)
+            if len(entries) == 1:
+                db.execute("INSERT INTO entries VALUES (?, ?, ?, ?)", entries[0])
+            else:
+                db.executemany("INSERT INTO entries VALUES (?, ?, ?, ?)", entries)
         if self.wal and self.checkpoint_due is None:
             self.checkpoint_due = time.monotonic() + 5
         for panel in panels:
@@ -278,8 +283,8 @@ class PanelArchive:
             raise ValueError("Missing panel entries")
         return total, page
 
-    def is_latest(self, uri):
-        key = hashlib.sha256(uri.encode("ascii")).digest()
+    def is_latest(self, uri, key=None):
+        key = key or hashlib.sha256(uri.encode("ascii")).digest()
         return self.connect().execute("SELECT 1 FROM chat_heads WHERE panel=?", (key,)).fetchone() is not None
 
 
@@ -289,6 +294,8 @@ class CommandPanel:
         self.latest = False
         self.switch = Switch(key)
         self.uri = HISTORY_PREFIX + secrets.token_hex(24)
+        self.archive_key = hashlib.sha256(self.uri.encode("ascii")).digest()
+        self.protecting = {}
         self.saved = 0
         self.entries = []
         self.running = None
@@ -350,7 +357,7 @@ class CommandHistory:
             panel.attachment = attachment if panel.input_bytes is not None else None
             return panel
 
-    def finish(self, panel, packet, cancelled, *, defer=False, following=None):
+    def finish(self, panel, packet, cancelled, *, defer=False, following=None, workers=None):
         result = packet.get("result")
         announce = False
         if result is None:
@@ -395,6 +402,13 @@ class CommandHistory:
                     for other in self.panels.values():
                         if other.key[0] == panel.key[0]:
                             other.latest = other is panel
+            if defer and workers and workers.limit > 1 and len(panel.protecting) < MAX_SERIES:
+                # Protect completed rows while the next directive runs. No
+                # database work on reader threads. save() joins every result
+                # before opening the transaction and acknowledging the call.
+                index = len(panel.entries)
+                with contextlib.suppress(RuntimeError):
+                    panel.protecting[index] = workers.submit(protect_entry, packed, panel.uri, index)
             panel.entries.append((len(entry), packed))
             panel.running = following
             panel.attachment = panel.input_bytes = None
@@ -474,7 +488,7 @@ class CommandHistory:
                 if panel is None or (latest and panel.saved):
                     try:
                         # A later panel can be published by a different MCP connection.
-                        latest = self.archive.is_latest(base)
+                        latest = self.archive.is_latest(base, panel.archive_key if panel else None)
                     except Exception:
                         pass  # Keep the live decision if the archive is unavailable.
                 data["lastInChat"] = latest
@@ -1386,8 +1400,18 @@ class Server:
             except (brick.Fault, ValueError, TypeError, KeyError) as exc:
                 return reject(f"Directive {index} - {exc}")
 
+        # Independent reads can hold checked ancestor handles for the series.
+        # Never carry descriptors across launches or stateful operations.
+        pure = all(brick.independent_source(steps, INSPECTIONS) for steps, _ in plans)
+        scope = getattr(self.ctx, "batch_scope", contextlib.nullcontext) if pure else contextlib.nullcontext
+        with scope():
+            return self.run_series(params, texts, plans, pure)
+
+    def run_series(self, params, texts, plans, pure):
         panel = self.history.begin(params, texts[0])
+        workers = self.ctx.read_workers
         parts = []
+        visible = {}
         for index, (text, plan) in enumerate(zip(texts, plans), 1):
             if self.ctx.cancel.is_set() or getattr(self.ctx, "disconnected", False):
                 result = {"isError": True, "content": [{"type": "text", "text": "Cancelled"}]}
@@ -1397,10 +1421,24 @@ class Server:
                 except (ValueError, TypeError, KeyError) as exc:
                     result = {"isError": True, "content": [{"type": "text", "text": str(exc)}]}
             output = result["content"][0]["text"]
+            # Feed measured work back to the same scheduler used for 'also'
+            # and pipelined calls, without executing past a failure.
+            if pure and not result["isError"]:
+                step = plan[0][0]
+                try:
+                    path = self.ctx.lexical_path(step.args.get("path", "."))
+                except (brick.Fault, OSError, ValueError):
+                    pass
+                else:
+                    workers.observed(step, path, self.ctx.last)
+                if len(output) >= 64 and not output.startswith(("- page ", "- reuse", "{", "[")):
+                    first = visible.setdefault(output, index)
+                    if first != index:
+                        output = f"- same output as directive {first}"
             parts.append(f"- directive {index}\n{output}" if result["isError"] else output)
             following = texts[index] if index < len(texts) and not result["isError"] else None
             self.history.finish(panel, {"result": result}, self.ctx.cancel.is_set(),
-                                defer=following is not None, following=following)
+                                defer=following is not None, following=following, workers=workers)
             if following is None:
                 if index < len(texts):
                     parts[-1] += f"\nSkipped - {len(texts) - index} remaining"
@@ -1776,7 +1814,7 @@ class Server:
                 # Share a transaction only over reads that have already
                 # finished. Never wait for the next call or acknowledge early.
                 defer = bool(job and self.pending and self.pending[0].future.done())
-                self.history.finish(panel, packet, cancel.is_set(), defer=defer)
+                self.history.finish(panel, packet, cancel.is_set(), defer=defer, workers=self.ctx.read_workers)
                 if defer:
                     replies.append(packet)
                     continue

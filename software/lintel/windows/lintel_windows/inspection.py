@@ -11,6 +11,7 @@ import threading
 import time
 from collections import Counter, OrderedDict, defaultdict, deque
 from fnmatch import fnmatchcase
+from functools import cached_property
 from itertools import groupby
 
 import windows_brick as brick
@@ -115,12 +116,8 @@ class Module:
         self.tree = tree
         self.path = path
         self.lines = raw.decode("utf-8-sig").replace("\r\n", "\n").replace("\r", "\n").split("\n")
-        self.defs = sorted(brick.declarations(self.tree), key=lambda d: d[2])
-        self.names = defaultdict(list)
         self.imports = defaultdict(list)
         self.constants = defaultdict(list)
-        for decl in self.defs:
-            self.names[decl[0]].append(decl)
         for node in self.tree.body:
             if isinstance(node, (ast.Import, ast.ImportFrom)):
                 for alias in node.names:
@@ -130,8 +127,40 @@ class Module:
                 for target in node.targets if isinstance(node, ast.Assign) else [node.target]:
                     if isinstance(target, ast.Name):
                         self.constants[target.id].append(node)
-        # Conservative cache weight for the source, AST nodes and name tables.
-        self.weight = len(raw) * 6 + 640 * sum(1 for _ in ast.walk(self.tree))
+        # Index in the same breadth-first walk used for cache accounting.
+        # Keep AST nodes, never rendered rows or previously authorised paths.
+        outline, definitions, imports = [], [], []
+        references = defaultdict(list)
+        count = 0
+        for node in ast.walk(tree):
+            count += 1
+            if isinstance(node, brick.DECLARATIONS):
+                outline.append(node)
+                definitions.append(node)
+            elif isinstance(node, (ast.Import, ast.ImportFrom)):
+                imports.append(node)
+            elif isinstance(node, ast.Name):
+                if isinstance(node.ctx, ast.Store):
+                    definitions.append(node)
+                elif isinstance(node.ctx, ast.Load):
+                    references[node.id].append(node)
+            elif isinstance(node, ast.Attribute):
+                references[node.attr].append(node)
+        tree._brick_nodes = {"show outline of": outline, "find definition": definitions,
+                             "show dependencies of": imports}
+        tree._brick_references = dict(references)
+        self.weight = len(raw) * 6 + 672 * count + 160 * len(references)
+
+    @cached_property
+    def defs(self):
+        return sorted(brick.declarations(self.tree), key=lambda d: d[2])
+
+    @cached_property
+    def names(self):
+        names = defaultdict(list)
+        for decl in self.defs:
+            names[decl[0]].append(decl)
+        return names
 
     def select(self, symbol):
         return [d for d in self.defs if symbol in (d[0], d[3].name)]

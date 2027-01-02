@@ -531,6 +531,17 @@ class LintelContext(Context):
     def windows_publish(self, path, temp):
         self.host.windows.call("commit_file", target=self.display(path), scratch=self.display(temp))
 
+    def windows_stage_group(self, changes, temps):
+        entries = []
+        for path, change in changes.items():
+            self.tick()
+            self.authorize(temps[path], write=True)
+            entries.append((self.display(path), self.display(temps[path]), change["before"], change["new"]))
+        digests = self.host.windows.call("stage_group", entries=entries)
+        for change, digest in zip(changes.values(), digests, strict=True):
+            if digest != change["after"]:
+                raise Fault("stale_revision")
+
     def windows_stage(self, path, temp, change):
         data = change["new"]
 

@@ -27618,8 +27618,22 @@ class Change:
             entry["state"] = "publishing"
             progress(log, 0, entry)
 
+        grouped = segment is not None and len(self.changes) > 1
+        if grouped:
+            # A native provider can stage independent siblings concurrently.
+            # Persist all identities before the first visible rename so replay
+            # can reconcile any published prefix with the same manifest.
+            for index, path in enumerate(self.changes):
+                temps[path] = prepared_path(path, cid, index)
+            ctx.windows_stage_group(self.changes, temps)
+            for tmp, entry in zip(temps.values(), doc["entries"], strict=True):
+                entry["staged"], entry["attributes"] = staged_evidence(ctx, tmp)
+                if entry["attributes"][-1] != 1:
+                    raise Fault("stale_revision")
+                entry["state"] = "publishing"
+            segment.prepare(doc)
         for index, (path, change) in enumerate(self.changes.items()):
-            if isinstance(change["new"], bytes) and path.parent.is_dir():
+            if not grouped and isinstance(change["new"], bytes) and path.parent.is_dir():
                 tmp = prepared_path(path, cid, index)
                 if hasattr(ctx, "windows_stage") and ctx.windows_stage(path, tmp, change):
                     temps[path] = tmp
@@ -27639,7 +27653,7 @@ class Change:
                     temps[path] = tmp
                 else:
                     temps[path] = stage(path, data, change["mode"], temporary=tmp)
-            if path in temps:
+            if path in temps and not grouped:
                 staged, attrs = staged_evidence(ctx, temps[path])
                 if overlap and (entry.get("staged") != staged or entry.get("attributes") != attrs):
                     raise Fault("stale_revision")
@@ -27658,7 +27672,7 @@ class Change:
                     raise Fault("stale_revision", path=ctx.display(path))
             elif not segment:
                 ctx.recheck({path: self.guards[path]})
-            if not overlap:
+            if not overlap and not grouped:
                 entry["state"] = "publishing"
                 if segment:
                     segment.prepare(doc)
@@ -27690,7 +27704,7 @@ class Change:
             if overlap:
                 return path.parent
             syncdir(path.parent)
-            if len(self.changes) > 1:
+            if len(self.changes) > 1 and not grouped:
                 progress(log, index, entry)
 
     def _publish_batch(self, doc, segment):
@@ -27825,12 +27839,19 @@ class Change:
             for path, e in zip(self.changes, doc["entries"]):
                 e["parent"] = list(journal_stamp(ctx, path.parent)[:2])
         native_segment = None
-        if doc.get("provider") and (tree or (len(self.changes) == 1 and isinstance(
-                next(iter(self.changes.values()))["new"], bytes))):
+        if doc.get("provider") and (tree or (
+            len(parents) == 1 and all(isinstance(c["new"], bytes) for c in self.changes.values())
+            and (len(self.changes) == 1 or (
+                hasattr(ctx, "windows_stage_group") and len(self.changes) <= 64
+                and all(ctx.can_stage(path) for path in self.changes)
+            ))
+        )):
             native_segment = getattr(ctx, "segment_writer", None)
         if native_segment:
             if not tree:
-                doc["entries"][0]["parent"] = list(journal_stamp(ctx, next(iter(self.changes)).parent)[:2])
+                parent_id = list(journal_stamp(ctx, next(iter(parents)))[:2])
+                for entry in doc["entries"]:
+                    entry["parent"] = parent_id
             raw, checksum = segment_frame(0, "", cid, "intent", doc)
         else:
             raw = encode(doc)
@@ -28158,7 +28179,11 @@ def file_manifest(ctx, root, hidden, *, strict=False):
         manifest[key] = job.result()
         ctx.tick()
 
-    with ThreadPoolExecutor(max_workers=4, thread_name_prefix="Brick digest") as pool:
+    pool = io_workers()
+    scope = getattr(ctx, "batch_scope", contextlib.nullcontext)
+    with scope(), contextlib.ExitStack() as stack:
+        # The pool is shared. Drain our own live jobs even on an early fault.
+        stack.callback(lambda: wait([future for _, future in pending]))
         for path, kind, _, info in entries:
             key = path.relative_to(root).as_posix()
             manifest[key] = kind
@@ -28170,6 +28195,9 @@ def file_manifest(ctx, root, hidden, *, strict=False):
                 ctx.tick(info.st_size)
                 if ctx.metrics is not None:
                     ctx.metrics["content_opens"] = ctx.metrics.get("content_opens", 0) + 1
+                if info.st_size <= 65536:
+                    manifest[key] = checked_digest(reader, path, expected, ctx.cancel, ctx.stop, ctx.deadline)
+                    continue
                 pending.append((key, pool.submit(checked_digest, reader, path, expected,
                                                  ctx.cancel, ctx.stop, ctx.deadline)))
                 if len(pending) >= 8:
@@ -29620,6 +29648,8 @@ def serialize(rows, suffix, *, schema=None, existing=b""):
 
 
 def field_value(row, field, literal=False):
+    if isinstance(row, dict) and (literal or "." not in field and field != "first word") and field in row:
+        return row[field]
     if field == "first word" and not literal and "text" in row:
         words = row["text"].split(None, 1)
         return words[0] if words else ""
@@ -29637,6 +29667,11 @@ def field_value(row, field, literal=False):
 
 
 def numeric(value, row=None):
+    # Small integers are already finite and within the decimal bounds.
+    if type(value) is int and value.bit_length() <= 63:
+        return Decimal(value)
+    if type(value) is str and len(value) <= 18 and value.isascii() and value.isdecimal():
+        return Decimal(value)
     if isinstance(value, bool) or not isinstance(value, (str, int, float, Decimal)):
         raise Fault("invalid_number", row=row)
     try:
@@ -29675,7 +29710,7 @@ def measure(text):
         )
 
 
-def satisfies(row, a):
+def satisfies(row, a, constants=None):
     if "lhs" in a:
 
         left, right = cell(row, a, "lhs"), cell(row, a, "rhs")
@@ -29701,13 +29736,13 @@ def satisfies(row, a):
         if isinstance(value, bool) or value is None:
             equal = other.casefold() == json.dumps(value)
         elif isinstance(value, (int, float, Decimal)):
-            equal = numeric(value) == measure(other)
+            equal = numeric(value) == threshold(other, constants)
         else:
             equal = value == other
         return equal if op == "is" else not equal
     if op in ("exceeds", "is below"):
-        number, threshold = numeric(value), measure(other)
-        return number > threshold if op == "exceeds" else number < threshold
+        number, limit = numeric(value), threshold(other, constants)
+        return number > limit if op == "exceeds" else number < limit
     if not isinstance(value, str):
         raise Fault("incompatible_input")
     if op in ("is after", "is before"):
@@ -29724,6 +29759,16 @@ def satisfies(row, a):
     if op == "matches":
         return pattern(other, True).search(value) is not None
     raise Fault("invalid_operator")
+
+
+def threshold(text, constants):
+    # Lazily bind numeric literals per query. Empty inputs and text-only
+    # equality tests must never attempt to parse a number.
+    if constants is None:
+        return measure(text)
+    if text not in constants:
+        constants[text] = measure(text)
+    return constants[text]
 
 
 def key(value):
@@ -29873,17 +29918,21 @@ def perform_records(ctx, name, a, incoming):
 
     def transformed():
         seen = set()
+        constants = {}
+        omitted = set(a["fields"]) if name == "omit" else None
+        literals = a.get("literal_fields", ())
+        if name == "keep":
+            names_by_field = [(f, f.split()) for f in a["fields"]]
         for i, row in enumerate(incoming, 1):
             if name == "where":
-                if satisfies(row, a):
+                if satisfies(row, a, constants):
                     yield row
             elif name == "get":
                 selected = value(row)
                 yield selected if isinstance(selected, dict) else {field: selected}
             elif name == "keep":
-                fields, literals = [], a.get("literal_fields", ())
-                for field_name in a["fields"]:
-                    names = field_name.split()
+                fields = []
+                for field_name, names in names_by_field:
                     if (field_name not in row and field_name not in literals and len(names) > 1
                             and all(n in row for n in names)):
                         fields.extend(names)
@@ -29893,7 +29942,6 @@ def perform_records(ctx, name, a, incoming):
                     raise Fault("invalid_field")
                 yield {f: field_value(row, f, f in literals) for f in fields}
             elif name == "omit":
-                omitted = set(a["fields"])
                 if not omitted <= row.keys():
                     raise Fault("missing_field")
                 yield {k: v for k, v in row.items() if k not in omitted}
@@ -30114,6 +30162,14 @@ def group_key(v):
 
 def grouped(ctx, a, incoming):
     specs = measures(a)
+    constants = {}
+    # Multiple reductions over the same field share its conversion per row.
+    # Preserve the original evaluation order for errors and conditional counts.
+    first = {}
+    slots = []
+    for j, (op, field, _) in enumerate(specs):
+        slots.append(first.setdefault(field, j) if field and op != "count" else j)
+    numbers = [None] * len(specs)
     groups = {}
     budget = 0
 
@@ -30150,8 +30206,7 @@ def grouped(ctx, a, incoming):
             groups[key] = [k, 0, [None if op in ("maximum", "minimum") else 0 for op, _, _ in specs]]
         return groups[key]
 
-    if "group" not in a:
-        ensure(None)
+    single_group = ensure(None) if "group" not in a else None
     for v in a.get("groups", ()):
         ensure(v)
     source = (count_source() if a == {"group": "path", "metrics": ["count"]}
@@ -30162,7 +30217,7 @@ def grouped(ctx, a, incoming):
         for i, row in enumerate(source, 1):
             ctx.tick()
             try:
-                if "operator" in a and not satisfies(row, a):
+                if "operator" in a and not satisfies(row, a, constants):
                     continue
                 if a.get("group") == "extension" and ctx.incoming_schema == "path" and "name" in row:
                     k = Path(row["name"]).suffix
@@ -30170,15 +30225,20 @@ def grouped(ctx, a, incoming):
                     k = cell(row, a, "group") if "group" in a else None
                 if "groups" in a and group_key(k) not in groups:
                     continue
-                state = ensure(k)
+                state = single_group or ensure(k)
                 state[1] += 1
                 vals = state[2]
                 for j, (op, field, _) in enumerate(specs):
                     if op == "count":
-                        if not field or all(satisfies(row, test) for test in field):
+                        if not field or all(satisfies(row, test, constants) for test in field):
                             vals[j] += 1
                         continue
-                    n = number(field_value(row, field), i, field) if field else calculate(row, a, i)
+                    if slots[j] != j:
+                        n = numbers[slots[j]]
+                    elif field:
+                        n = numbers[j] = number(field_value(row, field), i, field)
+                    else:
+                        n = calculate(row, a, i)
                     if op in ("minimum", "maximum"):
                         if vals[j] is None or (n < vals[j] if op == "minimum" else n > vals[j]):
                             vals[j] = n
@@ -30248,6 +30308,7 @@ def ranked(ctx, name, a, incoming):
     sorting = name == "sort numerically by"
     limit = ctx.demand if sorting else a["count"]
     desc = a.get("descending") if sorting else name == "highest"
+    simple = sorting and "tie" not in a and not getattr(ctx, "large_stream", False)
 
     def sort_key(pair):
         i, row = pair
@@ -30255,6 +30316,8 @@ def ranked(ctx, name, a, incoming):
             x = field_value(row, a["field"], a.get("literal")) if sorting else cell(row, a, "primary")
             if sorting or a.get("numeric"):
                 x = number(x, i, a.get("field", a.get("primary")))
+            if simple:
+                return x
             tie = cell(row, a, "tie") if "tie" in a else None
             return (Descending(x) if desc else x, tie, i)
         except Fault as e:
@@ -30263,7 +30326,11 @@ def ranked(ctx, name, a, incoming):
 
     try:
         rows = enumerate(incoming, 1)
-        if limit is None and getattr(ctx, "large_stream", False):
+        if simple and limit is None:
+            best = sorted(rows, key=sort_key, reverse=bool(desc))
+        elif simple and desc:
+            best = heapq.nlargest(limit, rows, key=sort_key)
+        elif limit is None and getattr(ctx, "large_stream", False):
             best = external_order(ctx, rows, sort_key)
         elif limit is None:
             best = sorted(rows, key=sort_key)
@@ -30280,7 +30347,8 @@ def ranked(ctx, name, a, incoming):
 
 def perform_queries(ctx, name, a, incoming):
     if name == "count where":
-        return result([{"count": sum(satisfies(row, a) for row in incoming)}], "counted")
+        constants = {}
+        return result([{"count": sum(satisfies(row, a, constants) for row in incoming)}], "counted")
     if name in ("highest", "lowest", "sort numerically by"):
         return result(ranked(ctx, name, a, incoming), "sorted")
     if name in ("total", "summarize", "summarize by"):
@@ -30367,6 +30435,13 @@ class Stream:
         # variant fits the byte budget. Continue checking rows and deadlines.
         self.bounded = (receipt.get("directive") == "show value" and answer.code == "value"
                         and 2 * LIMITS["values"] <= LIMITS["total"])
+        # These operators can only reorder or drop rows. Propagate the
+        # existing byte bound without serialising the same rows at each hop.
+        if isinstance(incoming, Stream) and incoming.bounded and receipt.get("directive") in (
+            "where", "take", "skip", "take last", "reverse order", "remove duplicates", "sort by",
+            "sort numerically by",
+        ):
+            self.bounded = True
         self.rows, self.size = 0, 0
         self.done = self.broken = False
         self.first = None
@@ -31339,11 +31414,11 @@ def pack(ctx, source, destination, a):
         if zip_format
         else tarfile.open(fileobj=output, mode="w", format=tarfile.PAX_FORMAT)
     ) as archive:
-        for path, kind, _, _ in files:
+        for path, kind, _, info in files:
             if kind not in ("tier", "file"):
                 raise Fault("unsupported_file")
             name = path.relative_to(source).as_posix() if path != source else path.name
-            data = b"" if kind == "tier" else ctx.read(path)
+            data = b"" if kind == "tier" else ctx.read(path, observed=info)
             check.add(name, kind == "tier", len(data))
             if zip_format:
                 item = zipfile.ZipInfo(name + ("/" if kind == "tier" else ""))
@@ -31497,7 +31572,7 @@ def plan_tree_members(tx, source, target, entries):
     pool = io_workers()
     for start in range(1, len(entries), 8):
         reading = time.perf_counter()
-        pending = {}
+        pending, small = {}, {}
         batch = entries[start:start + 8]
         try:
             for path, kind, info in batch:
@@ -31518,14 +31593,21 @@ def plan_tree_members(tx, source, target, entries):
                 ctx.tick(info.st_size)
                 if ctx.metrics is not None:
                     ctx.metrics["content_opens"] = ctx.metrics.get("content_opens", 0) + 1
+                if info.st_size <= 65536:
+                    # Reuse pinned ancestors on the planning thread. A worker
+                    # would have to open the entire chain again for each leaf.
+                    small[path] = checked_digest(reader, path, expected, ctx.cancel, ctx.stop,
+                                                 ctx.deadline, retain=True)
+                    continue
                 pending[path] = pool.submit(checked_digest, reader, path, expected,
                                             ctx.cancel, ctx.stop, ctx.deadline, retain=True)
         finally:
-            join_workers(list(pending.values()))
+            if pending:
+                join_workers(list(pending.values()))
         if ctx.metrics is not None:
             ctx.metrics["tree_read_ms"] = ctx.metrics.get("tree_read_ms", 0) + elapsed(reading)
         for path, kind, info in batch:
-            data = DIRECTORY if kind == "tier" else pending[path].result()
+            data = DIRECTORY if kind == "tier" else small[path] if path in small else pending[path].result()
             tx.put_tree_member(target, target / path.relative_to(source), data,
                                source=path, mode=stat.S_IMODE(info.st_mode) & 0o777)
 
@@ -31558,7 +31640,8 @@ def transfer(tx, source, target, move=False, sync=False):
     started = time.monotonic()
     if staged:
         tx.put(target, DIRECTORY, source=source, mode=stat.S_IMODE(source.stat().st_mode) & 0o777)
-        plan_tree_members(tx, source, target, entries)
+        with getattr(ctx, "batch_scope", contextlib.nullcontext)():
+            plan_tree_members(tx, source, target, entries)
         if ctx.metrics is not None:
             ctx.metrics["transfer_plan_ms"] = elapsed(started)
         return
@@ -32156,7 +32239,12 @@ def inspect(ctx, name, a, paths, scope=None):
                     rows.append(dict(path=location, name=symbol, kind="call", caller=owner or "<module>",
                                      line=node.lineno, byte_column=node.col_offset + 1, end_line=node.end_lineno))
             continue
-        for node in ast.walk(tree):
+        # A content-verified provider may already have indexed this exact
+        # module. Scoped inspections and ordinary ASTs use the full walk.
+        nodes = getattr(tree, "_brick_nodes", {}).get(name)
+        if name == "find references to" and symbol and hasattr(tree, "_brick_references"):
+            nodes = tree._brick_references.get(symbol, ())
+        for node in (ast.walk(tree) if nodes is None else nodes):
             label, kind = None, None
             if name in ("show outline of", "find definition"):
                 if isinstance(node, DECLARATIONS):
@@ -34343,6 +34431,8 @@ def result_page(ctx, data, rows=200, cursor=None, baseline=None, inspection=None
     start = cursor["position"] if cursor else 0
     end, size = start, 0
     planner = getattr(ctx, "page_plan", None)
+    if planner and hasattr(planner, "row_limit") and getattr(ctx, "wire_rows", None) is None:
+        rows = planner.row_limit(data, start, rows)
     sizes = []
     while end < len(items) and end - start < rows:
         raw = encode(items[end])

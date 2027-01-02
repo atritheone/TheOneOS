@@ -151,8 +151,13 @@ def records(rows):
     keys = list(rows[0])
     if not keys or not all(isinstance(row, dict) and list(row) == keys for row in rows):
         return plain
-    table = {"columns": keys, "rows": [list(row.values()) for row in rows]}
-    return table if len(brick.encode(table)) < len(brick.encode(plain)) else plain
+    # Both forms encode exactly the same cells. Each repeated object
+    # contributes the encoded keys and one colon per key. The column
+    # envelope costs 12 extra bytes plus the names between its brackets.
+    key_bytes = len(brick.encode(keys)) - 1
+    if (len(rows) - 1) * key_bytes <= 11:
+        return plain
+    return {"columns": keys, "rows": [list(row.values()) for row in rows]}
 
 
 def relative(path, cwd):
@@ -595,7 +600,7 @@ def collection(result, parts=None):
 
 
 UNSAFE = re.compile(r"[\x00-\x1f\x7f-\x9f\u2028\u2029\u202a-\u202e\u2066-\u2069]")
-CONTROL = re.compile(r"(?m)^[ \t]*- (?:group|page|prefix|details|change|reuse|seen)(?=[ \t\r\n]|$)")
+CONTROL = re.compile(r"(?m)^[ \t]*- (?:group|page|prefix|details|change|reuse|seen|ranges|repeats|same output as directive)(?=[ \t\r\n]|$)")
 NUMBER = re.compile(r"[+-]?(?:\d+\.?\d*|\.\d+)(?:[eE][+-]?\d+)?")
 
 
@@ -694,6 +699,72 @@ def identifier_list(text, rows):
     if trim and len(digits) > 3 and all(v.startswith(stem + digits[:trim]) for v in values):
         prefix += digits[:trim]
     return f"- prefix {prefix}\n" + "\n".join(v[len(prefix):] for v in values)
+
+
+def compact_values(text, rows):
+    """Shorten exact runs only. Never infer a range from just its endpoints."""
+    if len(rows) < 8 or not rows[0]:
+        return None
+    key = next(iter(rows[0]))
+    first = rows[0][key]
+    if len(rows[0]) > 1:
+        # Factor a repeated identifier prefix out of a plain table. Keep
+        # every suffix digit (including leading zeros) and the column order.
+        if (len(rows) < 16 or not isinstance(first, str) or not key.isidentifier()
+                or not (match := re.fullmatch(r"([a-zA-Z]+)([0-9]+)", first))):
+            return None
+        prefix = match[1]
+        header, _, body = text.partition("\n")
+        lines = body.split("\n")
+        if (header != "\t".join(rows[0]) or len(lines) != len(rows)
+                or not all(isinstance(v := row.get(key), str) and v.startswith(prefix)
+                           and v[len(prefix):].isascii() and v[len(prefix):].isdigit()
+                           and line.startswith(v + "\t") for row, line in zip(rows, lines))):
+            return None
+        return f"- prefix {prefix} on {key}\n{header}\n" + "\n".join(line[len(prefix):] for line in lines)
+    if type(first) in (int, Decimal):
+        # Only homogeneous numeric columns, never strings or typed tables.
+        if not all(type(row.get(key)) is type(first) and len(row) == 1 for row in rows):
+            return None
+        values = [str(row[key]) for row in rows]
+        if "\n".join(values) != text:
+            return None
+        runs = []
+        for value, group in groupby(values):
+            count = sum(1 for _ in group)
+            runs.append(value if count == 1 else f"{value}×{count}")
+        if len(runs) + 6 < len(rows):
+            shorter = preferred(text, "- repeats ×N\n" + "\n".join(runs))
+            if shorter != text:
+                return shorter
+        return None
+    if not isinstance(first, str) or not re.fullmatch(r"[a-zA-Z_][a-zA-Z_.-]*[0-9]{1,12}", first):
+        return None
+    values = text.split("\n")
+    if len(values) != len(rows):
+        return None
+    pieces = []
+    for value, row in zip(values, rows):
+        match = re.fullmatch(r"([a-zA-Z_][a-zA-Z_.-]*)([0-9]{1,12})", value)
+        if not match or ".." in value or len(row) != 1 or row.get(key) != value:
+            return identifier_list(text, rows)
+        pieces.append((match[1], len(match[2]), int(match[2])))
+    spans = []
+    start = 0
+    for i in range(1, len(values) + 1):
+        prefix, width, number = pieces[i - 1]
+        if i < len(values) and pieces[i] == (prefix, width, number + 1):
+            continue
+        if i - start >= 5:
+            spans.append(values[start] + ".." + values[i - 1])
+        else:
+            spans.extend(values[start:i])
+        start = i
+    simple = identifier_list(text, rows)
+    if len(spans) < len(values):
+        choice = preferred(simple or text, "- ranges inclusive\n" + "\n".join(spans))
+        return choice if choice != text else None
+    return simple
 
 
 def capabilities(row):
@@ -1242,6 +1313,22 @@ class PagePlan:
             self.fields = cursor.get("get_fields") if cursor else None
         else:
             self.fields = {i: s.args["field"] for i, s in enumerate(steps, 1) if s.name == "get"}
+
+    def row_limit(self, data, start, default):
+        # Only automatic, explicit scalar projections may use a denser page.
+        # Keep the engine byte ceiling, renderer budget and ordinary record cap.
+        if (not self.fields or default != 200 or data["schema"] != "record.v1"
+                or data["status"] != "ok" or "groups" in data or len(data["items"]) <= start + default):
+            return default
+        last = data["steps"][-1]
+        field = self.fields.get(last["step"])
+        if last["directive"] != "get" or field is None:
+            return default
+        rows = data["items"][start:start + 512]
+        if all(isinstance(row, dict) and len(row) == 1
+               and type(row.get(field)) in (int, str, bool, float, Decimal) for row in rows):
+            return len(rows)
+        return default
 
     def __call__(self, data, start, stop, saved, raw_size):
         rows = data["items"]
@@ -2435,7 +2522,7 @@ def render(result, view, reuse=None, aliases=None, fields=None):
         header = f'- page {result["next"]} {result["total_rows"]}\n' if result["next"] else ""
         if extra:
             header += "- details " + detail_text(extra) + "\n"
-        if shortened := identifier_list(text, result["items"]):
+        if shortened := compact_values(text, result["items"]):
             return PanelText((header + shortened).encode(), header + text)
         text = header + text
     if "rows" in view or extra:

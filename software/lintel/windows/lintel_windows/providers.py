@@ -713,6 +713,8 @@ class Native:
                 cost["ms"] += (time.perf_counter() - before) * 1000
                 if op == "stage":
                     cost["bytes"] += len(args["payload"])
+                elif op == "stage_group":
+                    cost["bytes"] += sum(len(row[3]) for row in args["entries"])
                 elif op == "prepare_tree":
                     cost["bytes"] += sum(len(data) for _, data, _ in args["entries"] if data is not None)
 
@@ -726,6 +728,8 @@ class Native:
             # The poll and terminal targets are operation IDs, not paths.
             fields = () if op in ("poll_job", "console_io") else ("path", "target", "scratch")
             paths = [args[f] for f in fields if f in args]
+            if op == "stage_group":
+                paths.extend(name for row in args["entries"] for name in row[:2])
             paths.extend(args.get("records", {}))
             if op == "windows" and args.get("name") in LAUNCH:
                 if not args["args"]["_resolved"].cwd.is_relative_to(limit):
@@ -783,6 +787,8 @@ class Native:
             value = files.publish(volumes, owned, self.held)
         elif op == "stage":
             value = files.stage_file(volumes, self.reservations, self.held, **args)
+        elif op == "stage_group":
+            value = files.stage_group(volumes, self.reservations, self.held, args["entries"], self.ctx.tick)
         elif op == "commit_file":
             value = files.commit_file(volumes, self.reservations, self.held, **args)
         elif op == "verify":
