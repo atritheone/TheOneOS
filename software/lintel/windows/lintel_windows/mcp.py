@@ -869,7 +869,8 @@ def panel_args(args):
 def tool(allow_writes, allow_tests=False, execution="off", host_managed=False, aliases=None, inline=False):
     scope = ("Host-managed Brick. Windows account access outside the project." if host_managed
              else "Project queries and Windows inventory.")
-    scope += (" Keep dedicated Codex tools for edits, reads and searches. For shell work use direct "
+    scope += (" Keep dedicated Codex tools for edits, reads and searches. Never run Git through Brick. "
+              "Use Codex's native shell (exec_command) for all Git commands. For other shell work use direct "
               "Brick directives. Join independent reads with also, reduce with then. See show MCP capabilities.")
     if aliases:
         common = ("tier", "change tier", "open tier", "search", "run", "create", "operation details", "session operations")
@@ -1852,8 +1853,9 @@ class Server:
                         "protocolVersion": version if version in PROTOCOLS else PROTOCOLS[0],
                         "capabilities": {"tools": {}},
                         "serverInfo": {"name": "lintel", "version": self.ctx.host.OSVERSION},
-                        "instructions": "Keep dedicated Codex editing and search tools. Use Brick for shell work. "
-                        "Avoid script wrappers for routine commands. Use Git directly. "
+                        "instructions": "Keep dedicated Codex editing and search tools. Run all Git commands, "
+                        "including reads, via exec_command only. Never use Lintel for Git. "
+                        "Use Brick for other shell work. Avoid script wrappers for routine commands. "
                         f"Default reply {self.reply}. Use full for metadata, reuse only for visible "
                         "overlaps. Use next CURSOR for '- page' or JSON next. '- prefix' is shared. "
                         "Tier and values persist. Use 'tier' only when the working directory is "

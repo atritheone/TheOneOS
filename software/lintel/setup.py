@@ -645,8 +645,8 @@ def questions(args, source):
             (None, "Leave AGENTS.md unchanged",
              "Keep your existing instructions. You can still ask Codex to use Lintel."),
             (True, "Prefer Lintel for shell operations",
-             f"Use {integration} when a shell is needed. Keep built-in editing, search and other Codex tools. Use Git directly. "
-             "Use PowerShell only when Lintel cannot do the work and report why. "
+             "Keep built-in Codex tools and run all Git commands in Codex's native shell. "
+             f"Use {integration} for other shell work. If Lintel cannot do it, use PowerShell and report why. "
              "Setup adds one section to your global AGENTS.md and keeps your other instructions."),
         ]
         if args.updating or (args.config / "AGENTS.md").exists() or args.prefer_lintel is False:

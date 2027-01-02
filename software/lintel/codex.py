@@ -301,12 +301,21 @@ PREVIOUS_SHELL_RULE = (
     "Use Git directly for version control. Only fall back to PowerShell when Lintel cannot "
     "perform the requested operation, and report the limitation."
 )
-SHELL_RULE = (
+LEGACY_SHELL_RULE = (
     "Use Codex's built-in tools for editing, searching, reading files and other tasks they support. "
     "When a shell is needed, use the Lintel plugin. Prefer direct Brick directives or launch the "
     "actual program. Avoid script wrappers for routine commands. Use Git directly for version control. "
     "Only fall back to PowerShell when Lintel cannot perform the requested shell operation, "
     "and report the limitation."
+)
+SHELL_RULE = (
+    "Use Codex's built-in tools for editing, searching, reading files and other tasks they support. "
+    "Always run Git commands through Codex's native shell tool (exec_command), including read-only "
+    "commands such as git status, git grep, git log and git diff. Never run Git through Lintel or Brick. "
+    "This exception overrides the Lintel preference and PowerShell fallback rule. "
+    "For other shell work, use the Lintel plugin. Prefer direct Brick directives or launch the actual "
+    "program. Avoid script wrappers for routine commands. Only fall back to PowerShell when Lintel "
+    "cannot perform the requested shell operation, and report the limitation."
 )
 STANDALONE_SHELL_RULE = SHELL_RULE.replace("Lintel plugin", "Lintel skill and Brick MCP tool")
 SHELL_BEGIN = "<!-- BEGIN Lintel shell preference -->"
@@ -338,8 +347,8 @@ def shell_changes(codex, prefer, *, plugin=True):
     section = block(rule)
     if SHELL_BEGIN in text or SHELL_END in text:
         # Only upgrade exact installer wording. Leave user revisions intact.
-        known = (SHELL_RULE, STANDALONE_SHELL_RULE, PREVIOUS_SHELL_RULE,
-                 PREVIOUS_SHELL_RULE.replace("Lintel plugin", "Lintel skill and Brick MCP tool"))
+        known = (variant for template in (SHELL_RULE, LEGACY_SHELL_RULE, PREVIOUS_SHELL_RULE)
+                 for variant in (template, template.replace("Lintel plugin", "Lintel skill and Brick MCP tool")))
         current = next((candidate for candidate in map(block, known) if candidate in data), None)
         offset = data.find(current) if current is not None else -1
         if (text.count(SHELL_BEGIN) != 1 or text.count(SHELL_END) != 1 or offset < 0
