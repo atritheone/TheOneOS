@@ -90,8 +90,11 @@ _pins = threading.local()
 
 
 @contextlib.contextmanager
-def hold_parents():
+def hold_parents(*, reuse=False):
     previous = getattr(_pins, "active", None)
+    if reuse and previous is not None:
+        yield
+        return
     cache = _pins.active = {}
     try:
         yield
@@ -105,27 +108,34 @@ def hold_parents():
 def pinned(path, *, base=None, parent_only=False):
     # Open one component at a time without following a reparse point. Keep
     # ancestors open without FILE_SHARE_DELETE through the operation.
-    cache = getattr(_pins, "active", None)
+    if base is not None and not brick.inside(path, base):
+        raise PermissionError()
+    # Relative publication paths must be released before the tree is
+    # renamed. Only the reader asks to retain relative parent handles.
+    cache = getattr(_pins, "active", None) if base is None or parent_only else None
     if cache is not None and str(path) in cache:
         yield
         return
     held = []
     try:
         start = len(base.parts) if base is not None else 1
-        if base is not None and not brick.inside(path, base):
-            raise PermissionError()
-        for index in range(start, len(path.parts)):
-            part = path if index + 1 == len(path.parts) else path.parents[len(path.parts) - index - 2]
-            key = str(part)
+        parts = path.parts
+        count = len(parts)
+        for index in range(start, count):
+            if index + 1 == count:
+                key = str(path)
+            elif path.anchor:
+                key = path.anchor + "\\".join(parts[1:index + 1])
+            else:
+                key = str(path.parents[count - index - 2])
             if cache is not None and key in cache:
                 continue
-            h = handle(part, 0x80)
+            h = handle(key, 0x80)
             held.append(h)
             check_handle(h)
             if (
                 cache is not None
-                and base is None
-                and (parent_only or index + 1 < len(path.parts))
+                and (parent_only or index + 1 < count)
                 and len(cache) < 64
             ):
                 cache[key] = held.pop()
@@ -141,6 +151,19 @@ def check_handle(h):
         raise c.WinError(c.get_last_error())
     if info[0] & 1024:
         raise brick.Fault("link_target_required", status="denied")
+
+
+def open_leaf(path, *, share=3):
+    """Read from the exact non-reparse handle checked under a pinned parent."""
+    h = k.CreateFileW(str(path), 0x80000000, share, None, 3, 0x00200000, None)
+    if h == BAD:
+        raise c.WinError(c.get_last_error())
+    try:
+        check_handle(h)
+        return msvcrt.open_osfhandle(h, os.O_BINARY | os.O_RDONLY)
+    except BaseException:
+        k.CloseHandle(h)
+        raise
 
 
 def directory_info(folder, device):
@@ -351,13 +374,7 @@ class Reader(brick.Context):
     def open_observed(self, path):
         self._scope(path)
         with self.pin(path.parent):
-            h = handle(path, 0x80000000)
-            try:
-                check_handle(h)
-                return msvcrt.open_osfhandle(h, os.O_RDONLY | os.O_BINARY)
-            except BaseException:
-                k.CloseHandle(h)
-                raise
+            return open_leaf(path)
 
     def read(self, path, maximum=brick.LIMITS["file"], *, observed=None):
         # Enumeration gives us a bounded size. Check it on the open object
@@ -401,16 +418,9 @@ class Reader(brick.Context):
             with pinned(folder):
                 yield
             return
-        if not folder.is_relative_to(self.anchor):
-            raise PermissionError()
-        # Pin only the suffix. The anchor is held for the entire read.
-        with contextlib.ExitStack() as stack:
-            path = self.anchor
-            for name in folder.relative_to(self.anchor).parts:
-                path /= name
-                h = handle(path, 0x80)
-                stack.callback(k.CloseHandle, h)
-                check_handle(h)
+        # Hold the checked suffix through the final recheck. A sibling read
+        # reuses live handles, never cached file data or a prior request's path.
+        with pinned(folder, base=self.anchor, parent_only=True):
             yield
 
     def scan(self, folder):
@@ -512,7 +522,7 @@ def pack(volumes, path, target, options):
         raise PermissionError()
     reader = Reader(number, root)
     reader.anchor = source
-    with pinned(source):
+    with pinned(source), hold_parents():
         if not source.is_dir():
             raise brick.Fault("stale_revision")
         payload = brick.pack(reader, source, destination, options)
@@ -557,6 +567,7 @@ def pipeline(volumes, path, steps, seconds, cancel=None, *, indexes=None, source
     with contextlib.ExitStack() as stack:
         try:
             stack.enter_context(pinned(target))
+            stack.enter_context(hold_parents())
         except (FileNotFoundError, NotADirectoryError):
             return None
         info = ctx.metadata(target)
@@ -594,7 +605,7 @@ def run(volumes, request):
     else:
         reader.cwd = path
     reader.anchor = path
-    with pinned(path):
+    with pinned(path), hold_parents():
         # Array links are a Brick file format. Preserve Brick link resolution
         # and use the shared stream for sources too large to batch.
         if path.is_file():
@@ -627,6 +638,7 @@ def run(volumes, request):
     )
 
 
+@hold_parents(reuse=True)
 def verify(volumes, records):
     from itertools import groupby
 
@@ -904,15 +916,7 @@ def publish(volumes, reservation, held):
 def checked_content(path):
     # Parent is pinned. One handle binds the digest to the object's identity,
     # excluding writers and renames for the entire read.
-    h = k.CreateFileW(str(path), 0x80000000, 1, None, 3, 0x00200000, None)
-    if h == c.c_void_p(-1).value:
-        raise c.WinError(c.get_last_error())
-    try:
-        check_handle(h)
-        fd = msvcrt.open_osfhandle(h, os.O_BINARY | os.O_RDONLY)
-    except BaseException:
-        k.CloseHandle(h)
-        raise
+    fd = open_leaf(path, share=1)
     try:
         info = os.fstat(fd)
         if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or info.st_size > brick.LIMITS["file"]:

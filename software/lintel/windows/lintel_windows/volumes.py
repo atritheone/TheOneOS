@@ -9,7 +9,7 @@ from pathlib import Path, PureWindowsPath
 
 from windows_brick import Context, Fault, LIMITS, inside
 
-from .files import FILE_CODECS, hold_parents, pinned
+from .files import FILE_CODECS, hold_parents, open_leaf, pinned
 from . import storage
 from .inspection import Inspections
 from .storage import APP, DATA, INTERNAL, MOUNTED, PROTECTED, checked_stat, guid
@@ -82,11 +82,7 @@ class LintelContext(Context):
     def publication_scope(self, tx):
         # Keep ancestor names stable for the complete transaction. Never
         # pin a directory which the transaction itself needs to remove.
-        if (
-            len(tx.changes) == 1
-            and isinstance(next(iter(tx.changes.values()))["new"], bytes)
-            or getattr(tx, "private_tree", False)
-        ):
+        if getattr(tx, "private_tree", False) or all(isinstance(c["new"], bytes) for c in tx.changes.values()):
             return hold_parents()
         from contextlib import nullcontext
 
@@ -201,8 +197,8 @@ class LintelContext(Context):
 
     @staticmethod
     def open_checked_file(path):
-        with pinned(path):
-            return os.open(path, os.O_RDONLY | os.O_BINARY)
+        with pinned(path.parent, parent_only=True):
+            return open_leaf(path)
 
     def journal_device(self, path):
         # st_dev is assigned per mount namespace. Windows volume GUIDs survive

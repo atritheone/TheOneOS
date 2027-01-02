@@ -640,16 +640,60 @@ def table(rows):
     return "\n".join(output)
 
 
+CHANGE_VERBS = {"create": "Created", "remove": "Removed", "replace": "Replaced", "restore": "Restored"}
+STATUS_LABELS = {"undo", "undone", "committed", "failed", "partial", "denied", "limited", "invalid",
+                 "copied", "unpacked", "destroyed", "moved to rubbish", "restore id", "rubbish id",
+                 *(v.lower() for v in CHANGE_VERBS.values())}
+
+
 def fields(values):
     lines = []
     for key, value in values.items():
-        if key.casefold() in {"undo", "undone", "committed", "failed", "partial", "denied", "limited", "invalid"}:
+        if key.casefold() in STATUS_LABELS:
             return None
         text = cell(value)
         if not safe(key) or " - " in key or text is None:
             return None
         lines.append(f"{key} - {text}")
     return "\n".join(lines)
+
+
+def column(rows):
+    """An explicit get names the field. Keep the values and their types."""
+    key, = rows[0]
+    values = []
+    for row in rows:
+        if row.keys() != {key} or (value := cell(row[key])) is None:
+            return None
+        values.append(value)
+    # The table's single type annotation is cheaper than repeated quotes.
+    if len(values) >= 4 and all(v.startswith("'") and NUMBER.fullmatch(v[1:-1]) for v in values):
+        return None
+    return "\n".join(values)
+
+
+def identifier_list(text, rows):
+    """Use the shared-prefix notation for long columns of numbered IDs."""
+    if len(rows) < 12 or len(rows[0]) != 1:
+        return None
+    key, = rows[0]
+    first = rows[0][key]
+    if not isinstance(first, str) or not (match := re.fullmatch(r"([A-Za-z][A-Za-z_.-]*)([0-9]+)", first)):
+        return None
+    stem, digits = match.groups()
+    # Do not re-interpret a table, a numeric column or quoted text as IDs.
+    values = text.split("\n")
+    if len(values) != len(rows) or not all(
+            len(v) == len(first) and v.startswith(stem) and v[len(stem):].isascii()
+            and v[len(stem):].isdigit() and v == row.get(key) for v, row in zip(values, rows)):
+        return None
+    # Preserve every digit including zeros. Leave groups of three when
+    # removing a shared leading digit saves another token on every line.
+    prefix = stem
+    trim = len(digits) % 3
+    if trim and len(digits) > 3 and all(v.startswith(stem + digits[:trim]) for v in values):
+        prefix += digits[:trim]
+    return f"- prefix {prefix}\n" + "\n".join(v[len(prefix):] for v in values)
 
 
 def capabilities(row):
@@ -917,18 +961,99 @@ def execution(view, result):
 # Change and error diagnostics
 
 
-def format_edit(view, cwd, directive=None):
+def changed_paths(paths):
+    """One action per path, sharing repeated labels without changing order."""
+    if not paths or any(not safe(p) or " - " in p or action not in CHANGE_VERBS for p, action in paths):
+        return None
+    action = paths[0][1]
+    if len(paths) >= 3 and all(a == action for _, a in paths):
+        names = listing([p for p, _ in paths])
+        if names:
+            return f"{CHANGE_VERBS[action]} - {len(paths)} paths\n{names}"
+    lines = [f"{len(paths)} paths changed"] if len(paths) > 1 else []
+    lines.extend(f"{CHANGE_VERBS[a]} - {p}" for p, a in paths)
+    return "\n".join(lines)
+
+
+def destroyed_paths(result, view):
+    """Permanent removals have no undo manifest. Account for every path, in order."""
+    steps, rows = result["steps"], result["items"]
+    if (len(steps) != 1 or steps[0]["directive"] not in ("destroy", "destroy tier")
+            or view.get("details") != [{"step": steps[0]["step"], "reversible": False}]
+            or not rows or any(row.keys() != {"path"} for row in rows)):
+        return None
+    names = [relative(row["path"], result["cwd"]) for row in rows]
+    if not all(map(safe, names)):
+        return None
+    total, offset = result["total_rows"], result["offset"]
+    if total == len(names) == 1:
+        return ("Destroyed - " + names[0]).encode()
+    body = listing(names)
+    if not body:
+        return None
+    more = result["next"]
+    header = f"- page {more} {total}\n" if more else ""
+    header += f"Destroyed - {total} paths"
+    if offset or more:
+        header += f" (showing {offset + 1}-{offset + len(names)})"
+    header += "\n"
+    return PanelText((header + body).encode(), header + "\n".join(names))
+
+
+def rubbish_receipts(receipts, directive, cwd):
+    """Keep the original target and restore ID together, outside the internal manifest."""
+    deleting = directive in ("delete", "delete tier")
+    if not receipts or (not deleting and directive not in ("restore id", "restore last deletion")):
+        return None
+    label = "Moved to rubbish" if deleting else "Restored"
+    lines = []
+    for row in receipts:
+        if row.keys() != {"path", "id"} or not re.fullmatch(r"[a-zA-Z0-9_-]{1,80}", row["id"]):
+            return None
+        name = relative(row["path"], cwd)
+        if not safe(name) or " - " in name:
+            return None
+        if len(receipts) == 1:
+            id_label = "Restore ID" if deleting else "Rubbish ID"
+            return [f"{label} - {name}", f"{id_label} - {row['id']}"]
+        lines.append(f"{name} - {row['id']}")
+    return [f"{label} - {len(lines)} items", "Path - Rubbish ID", *lines]
+
+
+def format_edit(view, result):
+    cwd, directive = result["cwd"], result["steps"][-1]["directive"]
     if (view.get("reversible") is not True or not view.get("change")
-            or view.keys() - {"id", "change", "changed", "reversible", "undone", "paths", "differences", "syntax"}):
+            or view.keys() - {"id", "change", "changed", "reversible", "undone", "paths", "differences",
+                              "syntax", "next", "total", "rubbish"}):
         return None
     paths = view.get("paths", ())
-    if not paths or len(paths) != view["changed"] or any(not safe(p) or " - " in p for p, _, _ in paths):
+    start = result.get("offset", 0)
+    stop = start + len(paths)
+    more = result.get("next")
+    if (not paths or stop > view["changed"] or bool(more) != (stop < view["changed"])
+            or result["complete"] == bool(more) or result.get("total_rows", view["changed"]) != view["changed"]
+            or any(not safe(p) or " - " in p for p, _, _ in paths)):
         return None
-    lines = ["Committed - " + view["id"]]
+    # A session undo alias also identifies the receipt. Keep both IDs for
+    # canonical changes that weren't assigned an alias by the connector.
+    lines = [] if view["change"].startswith("c") else ["Committed - " + view["id"]]
+    if more:
+        lines.insert(0, f'- page {more} {view["changed"]}')
     if view.get("undone"):
         lines.append("Undone - " + view["undone"])
+    if "rubbish" in view:
+        receipts = rubbish_receipts(view["rubbish"], directive, cwd)
+        if not receipts or view.keys() & {"undone", "differences", "syntax"}:
+            return None
+        if not start:
+            lines.extend(receipts)
+        # The full internal transfer remains available via show change.
+        # Keep the actual per-page paths whenever a cursor was issued.
+        if not start and not more:
+            lines.append("Undo - " + view["change"])
+            return "\n".join(lines).encode()
     root = paths[0][0]
-    if (directive in ("copy tier", "unpack", "copy") and len(paths) > 1
+    if (not start and not more and directive in ("copy tier", "unpack", "copy") and len(paths) > 1
             and all(action == "create" for _, action, _ in paths)):
         if not all(path.startswith(root + "/") for path, _, _ in paths[1:]):
             root = root.rpartition("/")[0]
@@ -938,13 +1063,12 @@ def format_edit(view, cwd, directive=None):
         root = None
     if root and safe(root):
         operation = "Unpacked" if directive == "unpack" else "Copied"
-        lines.append(f"{operation} - {root}/ ({len(paths)} paths created)")
+        lines.append(f"{operation} - {root}/ ({len(paths)} paths)")
     else:
-        if len(paths) > 1:
-            lines.append(f"{len(paths)} paths changed")
-        verbs = {"create": "Created", "remove": "Removed", "replace": "Replaced", "restore": "Restored"}
-        for path, action, _ in paths:
-            lines.append(f"{verbs.get(action, action)} - {path}")
+        changes = changed_paths([(p, action) for p, action, _ in paths])
+        if not changes:
+            return None
+        lines.append(changes)
     if "syntax" in view:
         lines.append("Syntax - " + str(view["syntax"]))
     lines.append("Undo - " + view["change"])
@@ -1107,10 +1231,17 @@ def preferred(original, candidate, minimum=4):
 
 class PagePlan:
     """Fit a rendered prefix inside the engine's already bounded raw page."""
-    def __init__(self, ctx, reuse):
+    def __init__(self, ctx, reuse, steps):
         self.ctx = ctx
         self.enabled = reuse
         self.reuse = None
+        # A projected object can expose keys other than the one selected.
+        # Only omit a header when the parser confirms that exact field.
+        if len(steps) == 1 and steps[0].name == "read next page of":
+            cursor = ctx.cursors.get(steps[0].args.get("target"))
+            self.fields = cursor.get("get_fields") if cursor else None
+        else:
+            self.fields = {i: s.args["field"] for i, s in enumerate(steps, 1) if s.name == "get"}
 
     def __call__(self, data, start, stop, saved, raw_size):
         rows = data["items"]
@@ -1137,7 +1268,7 @@ class PagePlan:
                         rows=end-start, next="R12345678" if more else None, complete=not more,
                         reason="page_limit" if more else None)
             view = page if "groups" in page else project(page)
-            return render(page, view, self.reuse) or brick.encode(view)
+            return render(page, view, self.reuse, fields=self.fields) or brick.encode(view)
 
         try:
             page = preview(stop)
@@ -1573,6 +1704,24 @@ def problem_batch(result, answers, parts):
     return "\n".join(blocks).encode()
 
 
+def redundant_detail(info, steps):
+    """A successful pipeline already confirms these intermediate steps."""
+    source = steps[info["step"] - steps[0]["step"]]
+    if source is steps[-1] or source["status"] != "ok":
+        return False
+    fields = info.keys() - {"step"}
+    if fields == {"value"}:
+        return source["directive"] == "remember as" and source["code"] == "remembered"
+    if fields == {"unpacked_bytes"}:
+        return source["directive"] == "verify" and source["code"] == "verified"
+    if fields == {"checked", "failures", "resolution"}:
+        return (source["directive"] == "check syntax" and info["resolution"] == "syntax"
+                and info["checked"] == 1 and info["failures"] == 0)
+    if fields == {"kind", "equal", "differences"}:
+        return source["directive"] == "compare" and info["equal"] is True and info["differences"] == 0
+    return fields == {"demand"}
+
+
 def detail_text(details):
     """Only summarise recognised annotations. Preserve everything else verbatim."""
     lines = []
@@ -1647,7 +1796,7 @@ def operations(rows):
                        truncated=r["truncated"], **{k: r.get(k) for k in optional}) for r in rows])
 
 
-def body(result, view):
+def body(result, view, selections=None):
     rows, steps, cwd = result["items"], result["steps"], result["cwd"]
     last = steps[-1]
     name = last["directive"]
@@ -1716,6 +1865,10 @@ def body(result, view):
         return f"Detached - {rows[0]['name']} - PID {rows[0]['pid']}"
     if name == "hash" and "items" in view:
         return table(view["items"])
+    if name == "show change" and last["code"] == "manifest" and rows:
+        # 'paths only' selects the stored manifest. Digests, source names
+        # and revision stamps stay available in the structured replies.
+        return changed_paths([(relative(r["path"], cwd), r["action"]) for r in rows])
     if name == "summarize" and len(rows) == 1 and len(rows[0]) > 1:
         return table(rows)
     if (name == "summarize by" and len(steps) == 2 and rows
@@ -1787,7 +1940,19 @@ def body(result, view):
             return "".join(r["state"] + " " + relative(r["path"], cwd) + "\n" +
                            r["diff"].split("\n", 2)[2] for r in rows)
     if result["schema"] == "bytes.v1" and all(set(r) == {"base64", "byte", "length"} for r in rows):
+        if len(rows) == 1 and rows[0]["length"] > 0:
+            row = rows[0]
+            return f'base64 {row["byte"]}-{row["byte"] + row["length"] - 1}\n{row["base64"]}'
         return table(rows)
+    if selections and len(rows[0]) == 1:
+        for step in reversed(steps):
+            if step["directive"] == "get":
+                if selections.get(step["step"]) in rows[0] and (values := column(rows)):
+                    return values
+                break
+            if step["directive"] not in ("sort by", "remove duplicates", "reverse order", "take",
+                                        "take last", "skip", "where"):
+                break
     if name == "keep" or last["id"].startswith("windows.") or "rows" in view or "items" in view:
         if len(rows) == 1 and len(rows[0]) <= 6 and (len(rows[0]) == 1 or len(brick.encode(rows[0])) > 100):
             return fields(rows[0])
@@ -1846,10 +2011,10 @@ def paths(result, view):
     return None
 
 
-class LogText(bytes):
-    """The model gets stream boundaries. The panel uses line ranges instead."""
+class PanelText(bytes):
+    """Model text with a separate, directly copyable inline presentation."""
 
-    def __new__(cls, data, plain, streams):
+    def __new__(cls, data, plain, streams=()):
         value = super().__new__(cls, data)
         value.plain = plain
         value.streams = streams
@@ -1893,10 +2058,10 @@ def log_text(result):
             # Process output cannot impersonate paging, group or stream boundaries.
             model.append("| " + line if CONTROL.match(line) or line.strip() in ("- stderr", "- stdout") else line)
         streams.append((start, len(plain), stream))
-    return LogText("\n".join(model).encode() or b"\n", "\n".join(plain) or "\n", streams)
+    return PanelText("\n".join(model).encode() or b"\n", "\n".join(plain) or "\n", streams)
 
 
-def batch(result, reuse, aliases=None):
+def batch(result, reuse, aliases=None, fields=None):
     parts = []
     answers = collection(result, parts)
     if answers is None:
@@ -1908,36 +2073,37 @@ def batch(result, reuse, aliases=None):
     plain = brick.encode(answers)
     if result["status"] != "ok":
         return plain
-    text = group_text(result, parts, answers, reuse)
+    text = group_text(result, parts, answers, reuse, fields)
     if text is None:
         return plain
-    if isinstance(text, LogText):
+    if isinstance(text, PanelText):
         return text
     choices = [plain, text]
     # Replacing a few lines in one group can force a later search to
     # repeat them. Compare whole replies using the same evaluated rows.
     if (reuse and not isinstance(answers, dict) and b"\n- reuse\n" in text
             and any(r["code"] in ("sites", "trace", "behavior") for r, _ in parts[1:])):
-        standalone = group_text(result, parts, answers, None)
+        standalone = group_text(result, parts, answers, None, fields)
         if standalone:
             choices.insert(1, standalone)
     return min(choices, key=lambda b: cost(b.decode()) + (3 if b == plain else 0))
 
 
-def group_text(result, parts, answers, reuse):
+def group_text(result, parts, answers, reuse, fields):
     history = {}
     if reuse and isinstance(reuse[1], list):
         history = {s["first_step"]: s for s in reuse[1] if s.get("versions")}
     blocks = []
     sources = {}
     matches = {}
+    visible = {}
     if result["next"]:
         blocks.append(f'- page {result["next"]} {result["total_rows"]}'.encode())
     for number, (branch, answer) in enumerate(parts, 1):
         saved = history.get(branch["steps"][0]["step"])
         previous = reuse[2] if saved and number == 1 and isinstance(answers, dict) and answers["groups"][0]["offset"] else None
         local = (reuse[0], saved, previous, reuse[3]) if saved else None
-        data = render(branch, answer, local) or brick.encode(answer)
+        data = render(branch, answer, local, fields=fields) or brick.encode(answer)
         group_number = answers["groups"][number-1]["group"] if isinstance(answers, dict) else number
         if (branch["schema"] == "line.v1" and branch["code"] == "read" and len(branch["steps"]) == 1
                 and not isinstance(answers, dict) and not data.startswith(b"- reuse")):
@@ -1991,19 +2157,27 @@ def group_text(result, parts, answers, reuse):
             header = f'- group {group["group"]} {group["offset"]} {group["total"]}'
         else:
             header = f"- group {number}"
+            # A self-contained batch can refer to an identical output already
+            # printed above. Never refer across calls, pages or process streams.
+            if (type(data) is bytes and len(data) >= 64 and not reuse
+                    and branch["items"] and not answer.get("details")):
+                first = visible.setdefault((branch["schema"], data), number)
+                if first != number:
+                    blocks.append(f"{header} - same output as group {first}".encode())
+                    continue
         blocks.extend((header.encode(), data))
     joined = b"\n".join(blocks)
-    if not any(isinstance(block, LogText) for block in blocks):
+    if not any(isinstance(block, PanelText) for block in blocks):
         return joined
     lines, streams = [], []
     for block in blocks:
-        if isinstance(block, LogText):
+        if isinstance(block, PanelText):
             offset = len(lines)
             streams.extend((offset + a, offset + b, key) for a, b, key in block.streams)
             lines.extend(block.plain.split("\n"))
         else:
             lines.extend(block.decode().split("\n"))
-    return LogText(joined, "\n".join(lines), streams)
+    return PanelText(joined, "\n".join(lines), streams)
 
 
 def reused(result, inspections, current, previous, cache):
@@ -2150,9 +2324,9 @@ def runner_text(result):
     return execution(view, result)
 
 
-def render(result, view, reuse=None, aliases=None):
+def render(result, view, reuse=None, aliases=None, fields=None):
     if "groups" in result:
-        return batch(result, reuse, aliases)
+        return batch(result, reuse, aliases, fields)
     if view is not result and result["status"] == "ok" and result["schema"] in ("log.v1", "record.v1"):
         if log := log_text(result):
             return log
@@ -2175,18 +2349,24 @@ def render(result, view, reuse=None, aliases=None):
     if "code" in view:
         if (view.get("code") == "unchanged" and view.keys() == {"id", "code", "changed", "items"}
                 and view["changed"] == 0 and not result.get("next") and result.get("complete")
-                and all(row.keys() == {"path", "action"} and row["action"] == "unchanged"
-                        and safe(row["path"]) for row in view["items"])):
+                and all(safe(relative(row["path"], result["cwd"])) and (
+                    row.keys() == {"path", "action"} and row["action"] == "unchanged"
+                    or row.keys() == {"path", "revision"} and result["steps"][-1]["directive"] in ("create", "create tier")
+                ) for row in view["items"])):
             return ("Unchanged - " + view["id"] + "".join(
                 "\n" + relative(row["path"], result["cwd"]) for row in view["items"])).encode()
         if "pages_complete" in view:
             return partial_text(result, aliases.labels(view) if aliases else view)
         return None
     if "change" in view:
-        if result.get("offset") or result.get("next") or not result["complete"]:
-            return None
-        return format_edit(view, result["cwd"], result["steps"][-1]["directive"])
+        return format_edit(view, result)
+    if result["code"] == "destroyed":
+        return destroyed_paths(result, view)
     extra = view.get("details", ())
+    steps = result["steps"]
+    if (len(steps) == 1 and steps[0]["directive"] == "check json" and steps[0]["code"] == "valid"
+            and view == {"items": [{"valid": True}], "details": [{"step": steps[0]["step"], "value": True}]}):
+        return b"true"
     if (all(d.keys() == {"step", "snapshot"} for d in extra) and result["schema"] == "text.v1"
             and result["steps"][-1]["directive"] in
             ("format as", "emit", "parse input as", "parse as", "show time", "read")):
@@ -2212,7 +2392,7 @@ def render(result, view, reuse=None, aliases=None):
                 and detail.get("scope") == "text_files" and "excluded_count" in detail):
             continue
         if (detail.keys() == {"step", "value"} and safe(detail["value"])
-                and result["steps"][detail["step"] - 1]["directive"] == "remember as"):
+                and steps[detail["step"] - steps[0]["step"]]["directive"] == "remember as"):
             continue
         if detail.keys() == {"step", "unpacked_bytes"} and type(detail["unpacked_bytes"]) is int:
             continue
@@ -2237,20 +2417,27 @@ def render(result, view, reuse=None, aliases=None):
     if names is not None:
         text = listing(names)
     else:
-        text = body(result, view)
+        text = body(result, view, fields)
         change_header = text and result["code"] == "differences" and text.startswith("- change ")
         if not text or (not change_header and (CONTROL.match(text) or text.startswith(("{", "[")))):
             text = None
+    if text and extra:
+        # Only auto text can omit routine confirmations and planner hints.
+        # Compact JSON, full receipts and incomplete-input warnings stay intact.
+        extra = [d for d in extra if not redundant_detail(d, steps)]
     if (text and reuse and not result["steps"][0].get("numbered")
             and all(detail.keys() == {"step", "bare_calls"} for detail in extra)):
         candidate = reused(result, *reuse)
         if candidate:
             # Cross-referencing a short guard or call can cost a follow-up.
             text = preferred(text, candidate, 48 if result["code"] in ("trace", "sites") else 4)
-    if text and extra:
-        text = "- details " + detail_text(extra) + "\n" + text
-    if text and result["next"]:
-        text = f'- page {result["next"]} {result["total_rows"]}\n' + text
+    if text:
+        header = f'- page {result["next"]} {result["total_rows"]}\n' if result["next"] else ""
+        if extra:
+            header += "- details " + detail_text(extra) + "\n"
+        if shortened := identifier_list(text, result["items"]):
+            return PanelText((header + shortened).encode(), header + text)
+        text = header + text
     if "rows" in view or extra:
         # A short table can cost more with a header. Compare only safe alternatives.
         choices = [brick.encode(view).decode()]

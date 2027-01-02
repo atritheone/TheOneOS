@@ -25,7 +25,7 @@ from windows_brick import ID, LIMITS
 from .execution import CONTROLS, DISCOVERY, LAUNCH, MODES, native_step
 from .inspection import BEHAVIOR, Inspections, SourcePool
 from .panels import Switch
-from .output import LogText, PagePlan, execution, native_output, page_rows, project, rejection, render
+from .output import PagePlan, PanelText, execution, native_output, page_rows, project, rejection, render
 
 # ASCII-only JSON can use 12 bytes per directive character (surrogate
 # pairs) and six per input byte. Keep the smaller Brick frame limit separate.
@@ -173,6 +173,8 @@ class PanelArchive:
 
     def __init__(self):
         self.db = None
+        self.checkpoint_due = None
+        self.wal = False
 
     def connect(self):
         if self.db is None:
@@ -191,7 +193,7 @@ class PanelArchive:
                 deadline = time.monotonic() + 0.5
                 while True:
                     try:
-                        db.execute("PRAGMA journal_mode=WAL").fetchone()
+                        mode = db.execute("PRAGMA journal_mode=WAL").fetchone()[0]
                         break
                     except sqlite3.OperationalError as error:
                         if error.sqlite_errorcode != sqlite3.SQLITE_BUSY or time.monotonic() >= deadline:
@@ -202,14 +204,32 @@ class PanelArchive:
                            "PRIMARY KEY (panel, seq)) WITHOUT ROWID")
                 db.execute("CREATE TABLE IF NOT EXISTS chat_heads ("
                            "chat BLOB PRIMARY KEY, panel BLOB UNIQUE NOT NULL) WITHOUT ROWID")
+                # Only the panel cache can share physical flushes. Every row
+                # still commits before the reply and survives a process exit.
+                # A power loss can roll back entries since the last WAL sync.
+                self.wal = mode == "wal"
+                if self.wal:
+                    db.execute("PRAGMA synchronous=NORMAL")
             except Exception:
                 db.close()
                 raise
             self.db = db
         return self.db
 
+    def checkpoint(self):
+        # SQLite also checkpoints large WALs automatically. Flush short
+        # bursts on idle and disconnect, even with another connection open.
+        if self.checkpoint_due is not None:
+            self.checkpoint_due = None
+            try:
+                self.db.execute("PRAGMA wal_checkpoint(PASSIVE)").fetchone()
+            except Exception:
+                # Keep committed rows in the WAL for the next checkpoint.
+                pass
+
     def close(self):
         if self.db is not None:
+            self.checkpoint()
             self.db.close()
             self.db = None
 
@@ -231,6 +251,8 @@ class PanelArchive:
                 db.executemany("INSERT INTO chat_heads(chat, panel) VALUES (?, ?) "
                                "ON CONFLICT(chat) DO UPDATE SET panel=excluded.panel", heads)
             db.executemany("INSERT INTO entries VALUES (?, ?, ?, ?)", entries)
+        if self.wal and self.checkpoint_due is None:
+            self.checkpoint_due = time.monotonic() + 5
         for panel in panels:
             panel.saved = len(panel.entries)
 
@@ -272,7 +294,6 @@ class CommandPanel:
         self.log = None
         self.attachment = None
         self.input_bytes = None
-        self.styles = []
         self.announced = False
         self.closed = False
         self.size = 0
@@ -293,12 +314,11 @@ class CommandHistory:
         render = self.short_styles if isinstance(directive, str) and len(directive) <= 1024 else command_styles
         return render(getattr(ctx, "language", None), directive)
 
-    def begin(self, params, ctx=None):
+    def begin(self, params):
         key = turn_key(params)
         args = params.get("arguments")
         directive = args.get("directive") if isinstance(args, dict) else None
         attachment = args.get("input") if isinstance(args, dict) else None
-        styles = self.styles(ctx, directive)
         split = isinstance(args, dict) and args.get("newPanel") is True
         with self.lock:
             # A thread can have many saved panels, but only its most recent
@@ -315,7 +335,6 @@ class CommandHistory:
             panel.running = directive if isinstance(directive, str) else "(invalid directive)"
             panel.input_bytes = input_size(attachment)
             panel.attachment = attachment if panel.input_bytes is not None else None
-            panel.styles = styles
             return panel
 
     def finish(self, panel, packet, cancelled, *, defer=False):
@@ -343,10 +362,12 @@ class CommandHistory:
                     "lintel/history": panel.uri,
                 }
                 announce = True
-        row = {"directive": panel.running, "styles": panel.styles, "state": state, "output": text}
+        row = {"directive": panel.running, "state": state, "output": text}
         if panel.log is not None:
             if result is not None:
-                row.update(output=panel.log.plain, streams=panel.log.streams)
+                row["output"] = panel.log.plain
+                if panel.log.streams:
+                    row["streams"] = panel.log.streams
             panel.log = None
         if panel.attachment is not None:
             row.update(input=panel.attachment, inputBytes=panel.input_bytes)
@@ -364,11 +385,10 @@ class CommandHistory:
             panel.entries.append((len(entry), packed))
             panel.running = None
             panel.attachment = panel.input_bytes = None
-            panel.styles = []
             panel.size += len(packed)
             self.size += len(packed)
             if panel.announced:
-                self.dirty[panel] = None
+                self.dirty.setdefault(panel, False)
             if not defer:
                 self.flush()
             # Keep the whole current panel. Evict older panels as units, never
@@ -376,6 +396,9 @@ class CommandHistory:
             while len(self.panels) > 1 and (len(self.panels) > 32 or self.size > 32 * 1024 * 1024):
                 victim = next((p for p in self.panels.values() if p.closed), next(iter(self.panels.values())))
                 victim.switch.close()
+                if victim in self.dirty and not self.dirty[victim]:
+                    self.flush()
+                self.dirty.pop(victim, None)
                 self.size -= self.panels.pop(victim.uri).size
 
     def flush(self):
@@ -384,10 +407,11 @@ class CommandHistory:
             try:
                 self.archive.save(*self.dirty)
             except Exception:
-                # A failed transaction leaves every saved offset unchanged.
-                # Retain live history, flag the gap and retry on the next append.
-                pass
-            self.dirty.clear()
+                # Keep the failed prefix pending across panel switches.
+                # The same eviction limits bound both retries and live history.
+                self.dirty = dict.fromkeys(self.dirty, True)
+            else:
+                self.dirty.clear()
 
     def read(self, uri, ctx=None):
         # The cursor counts completed calls. Running work never advances it.
@@ -425,12 +449,12 @@ class CommandHistory:
                     page.append(packed)
                     size += length
                 data = {"start": start, "total": len(panel.entries), "closed": panel.closed,
-                        "running": panel.running, "runningStyles": panel.styles}
+                        "running": panel.running, "runningStyles": []}
                 if panel.input_bytes is not None:
                     data["runningInputBytes"] = panel.input_bytes
                     if start == len(panel.entries):
                         running_input = panel.attachment
-                if panel.announced and panel.saved < len(panel.entries) and panel not in self.dirty:
+                if self.dirty.get(panel):
                     data["unsaved"] = True
             if not attachment:
                 latest = panel is not None and panel.latest
@@ -452,12 +476,15 @@ class CommandHistory:
             if not isinstance(value, str):
                 return None
             return {"uri": uri, "mimeType": "text/plain", "text": value}
+        # Styles depend only on the directive and current grammar. Compute
+        # them on display, outside the lock, for both live and restored rows.
+        if data["running"] is not None:
+            data["runningStyles"] = self.styles(ctx, data["running"])
         data["entries"] = []
         for packed in page:
             row = json.loads(zlib.decompress(packed))
             row.pop("input", None)
-            if panel is None and ctx is not None:
-                # Older archives used the same weight for arguments and connectors.
+            if ctx is not None or "styles" not in row:
                 row["styles"] = self.styles(ctx, row.get("directive"))
             data["entries"].append(row)
         return {"uri": uri, "mimeType": "application/json", "text": brick.encode(data).decode()}
@@ -805,7 +832,7 @@ def page_evidence(result):
 
 
 def response(value, error=False, *, compact=False, auto=False, undo=None, reuse=None, references=None, aliases=None,
-             panel=None):
+             panel=None, get_fields=None):
     if aliases:
         value = aliases.present(value)
 
@@ -824,7 +851,7 @@ def response(value, error=False, *, compact=False, auto=False, undo=None, reuse=
                 if auto and references:
                     display, undo = references.present(value, undo)
                 view = display if auto and "groups" in display else project(display, undo)
-                text = render(display, view, reuse, aliases) if auto else None
+                text = render(display, view, reuse, aliases, get_fields) if auto else None
                 if text is None:
                     text = encode(value if view is display else view)
         except (KeyError, IndexError, TypeError, ValueError, AttributeError):
@@ -850,7 +877,7 @@ def response(value, error=False, *, compact=False, auto=False, undo=None, reuse=
             }
         )
         error = True
-    if panel is not None and isinstance(text, LogText):
+    if panel is not None and isinstance(text, PanelText):
         panel.log = text
     return {"content": [{"type": "text", "text": text.decode()}], "isError": error}
 
@@ -860,6 +887,7 @@ class References:
     def __init__(self):
         self.targets = {}
         self.names = {}
+        self.receipts = {}
 
     def short(self, uid, kind):
         if uid not in self.names:
@@ -877,6 +905,8 @@ class References:
         target = step.args.get("target")
         if not isinstance(target, str) or target not in self.targets:
             return step
+        if step.name == "show request" and target in self.receipts:
+            return replace(step, args=dict(step.args, target=self.receipts[target]))
         if step.name in JOURNAL or step.name == "undo change":
             kind = "c"
         elif step.name in ("show request", "show skipped files for", "show changes since request", "from"):
@@ -897,7 +927,11 @@ class References:
             step = steps[0]
             if not step.get("change") or result["status"] != "ok":
                 return result, undo
-            steps = [dict(step, change=self.short(step["change"], "c"))]
+            # The undo handle doubles as a receipt lookup for this edit.
+            # Keep request and change authority distinct for all other uses.
+            change = self.short(step["change"], "c")
+            self.receipts.setdefault(change, result["id"])  # Pages have their own request IDs.
+            steps = [dict(step, change=change)]
             if undo:
                 undo = self.short(undo, "c")
         elif result["status"] not in ("failed", "denied", "partial"):
@@ -1237,7 +1271,7 @@ class Server:
             self.ctx.yield_foreground = (self.pending_call if auto and len(steps) == 1
                                          and steps[0].name in ("run", "wait for", "follow log") else None)
             compact = auto or reply == "compact"
-            plan = PagePlan(self.ctx, reply == "reuse") if auto else None
+            plan = PagePlan(self.ctx, reply == "reuse", steps) if auto else None
             self.ctx.page_plan = plan
             inspections = self.ctx.inspections
             inspections.defer = True
@@ -1268,6 +1302,8 @@ class Server:
                     self.changes.add(saved["change"])
             undo = steps[0].args["target"] if steps[0].name == "undo change" else None
             cursor = self.ctx.cursors.get(result.get("next"))
+            if cursor and plan and plan.fields:
+                cursor["get_fields"] = plan.fields
             reuse = plan.reuse if plan else None
             if (auto and len(steps) == 1 and steps[0].name in ("show last result", "show request")
                     and result["code"] == "receipt" and len(result["items"]) == 1):
@@ -1275,7 +1311,8 @@ class Server:
                 if original.get("status") == "ok" and "id" in original and "pending_changes" not in original:
                     result = dict(result, items=[dict(original, id=self.references.short(original["id"], "q"))])
             packet = response(result, result["status"] != "ok", compact=compact, auto=auto, undo=undo,
-                              reuse=reuse, references=self.references, aliases=self.aliases, panel=panel)
+                              reuse=reuse, references=self.references, aliases=self.aliases, panel=panel,
+                              get_fields=plan.fields if plan else None)
             if not isolated or packet["isError"]:
                 inspections.delivered(cursor, not packet["isError"])
             return packet
@@ -1393,7 +1430,7 @@ class Server:
             if self.pending:
                 first = self.pending[0]
                 if self.history and first.panel is None:
-                    first.panel = self.history.begin(first.request["params"], self.ctx)
+                    first.panel = self.history.begin(first.request["params"])
                 if first.future.done() or len(self.pending) >= self.ctx.read_workers.limit:
                     self.pending.popleft()
                     yield first.request, first
@@ -1401,10 +1438,18 @@ class Server:
                     continue
             # Release idle threads without polling or interrupting long reads.
             workers = self.ctx.read_workers
+            due = self.history.archive.checkpoint_due if self.history else None
+            timeout = 300 if workers.pool and not self.pending else None
+            if due is not None:
+                timeout = max(0, due - time.monotonic())
             try:
-                request = self.requests.get(timeout=300 if workers.pool and not self.pending else None)
+                request = self.requests.get(timeout=timeout)
             except queue.Empty:
-                workers.close()
+                if due is not None:
+                    with self.history.lock:
+                        self.history.archive.checkpoint()
+                else:
+                    workers.close()
                 continue
             if request is READ_DONE or self.start_read(request):
                 continue
@@ -1428,6 +1473,7 @@ class Server:
             self.ctx.read_workers.observed(*job.sample, reader.ctx.last)
         self.references.targets.update(reader.references.targets)
         self.references.names.update(reader.references.names)
+        self.references.receipts.update(reader.references.receipts)
         if reader.ctx.last is not None:
             self.ctx.inspections.last = None
             if reader.ctx.inspections.pending:
@@ -1610,7 +1656,7 @@ class Server:
                             if not isinstance(args["newPanel"], bool):
                                 raise ValueError("Expected a boolean panel switch")
                             args = {k: v for k, v in args.items() if k != "newPanel"}
-                        panel = job.panel if job and job.panel else self.history.begin(params, self.ctx)
+                        panel = job.panel if job and job.panel else self.history.begin(params)
                     if cancelled:
                         packet["error"] = {"code": -32800, "message": "Request cancelled"}
                     elif job:
@@ -1635,7 +1681,7 @@ class Server:
                         self.reading.pop(uid, None)
             if panel is not None:
                 cancel = job.reader.ctx.cancel if job else self.ctx.cancel
-                # Amortise a durable commit only over reads that have already
+                # Share a transaction only over reads that have already
                 # finished. Never wait for the next call or acknowledge early.
                 defer = bool(job and self.pending and self.pending[0].future.done())
                 self.history.finish(panel, packet, cancel.is_set(), defer=defer)
