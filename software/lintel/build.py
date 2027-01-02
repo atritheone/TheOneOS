@@ -21,6 +21,11 @@ HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[1]
 INSTALLER = HERE / "dist/LintelSetup.pyz"
 SOURCES = {
+    **{"app/examples/" + name: HERE / "examples" / name for name in (
+        "check-package.bpl", "install.bpl", "verify-files.bpl", "manifest.json",
+        "assets/Welcome.txt", "assets/example.bpl", "task-status.bpl",
+        "windows-status.bpl", "windows_status.py",
+    )},
     "app/lintel_windows/codex.py": HERE / "codex.py",
     "app/lintel_windows/command.html": HERE / "windows/lintel_windows/command.html",
     **{"app/lintel_windows/plugin/" + name: HERE / "plugin" / name for name in (
@@ -209,6 +214,8 @@ def check_installation(program, lab):
     def execute(text):
         return json.loads(call("--here", "execute", text))
 
+    from procedure_checks import check_procedures
+    check_procedures(program, cwd, env)
     status = json.loads(call("--status"))
     assert status["runtime"] == "windows-native"
     language = shipped(windows=True)
@@ -275,6 +282,12 @@ def verify(installer):
         lab = Path(tmp)
         subprocess.run([sys.executable, "-I", installer, "--lab", lab], check=True, stdout=subprocess.DEVNULL)
         check_installation(lab / "bin/lintel.exe", lab)
+        from procedure_checks import check_bundle
+        check_bundle(installer, lab)
+        subprocess.run([sys.executable, "-I", "-B", HERE / "procedure_display_checks.py",
+                        lab / "app"], check=True, timeout=30)
+        subprocess.run([sys.executable, "-I", "-B", HERE / "procedure_workflow_checks.py",
+                        lab / "app"], check=True, timeout=65)
 
 
 COMMANDS = {
@@ -341,13 +354,33 @@ def inject(app, operation, stop):
     files.WindowsSegment.write_frame = append
     files.rename_new = renamed
     files.verify_tree = checked
+    if operation in ("procedure", "fresh"):
+        if operation == "fresh":
+            import windows_brick as brick
+            persist, progress = brick.persist, brick.progress
+
+            def record(path, doc):
+                persist(path, doc)
+                if doc.get("directive") == "install package":
+                    cut("intent" if doc["state"] == "pending" else doc["state"])
+
+            def transition(log, number, entry):
+                progress(log, number, entry)
+                if entry["state"] == "committed":
+                    cut(("created", "first_file", "published")[number])
+
+            brick.persist, brick.progress = record, transition
+        # The parent reviewed the sample's exact targets in this disposable profile.
+        result = quick.execute(["--local", "--approve-plan=" + os.environ["LAB_PLAN_ID"],
+                                "--file", "../examples/install.bpl", "out"], os.getcwd())
+        raise AssertionError(("missed procedure interruption", stop, result))
     mcp.Session.run = run
     quick.execute(["--local", "--here", "session", "--jsonl"], os.getcwd())
 
 
 def check_recovery(exe, operation, phase):
-    with tempfile.TemporaryDirectory(prefix="Lintel-recovery-") as folder:
-        profile = Path(folder)
+    with tempfile.TemporaryDirectory(prefix="Lintel-recovery-") as tier:
+        profile = Path(tier)
         work = profile / "work"
         work.mkdir()
         (work / "a.txt").write_bytes(b"old")
@@ -355,9 +388,17 @@ def check_recovery(exe, operation, phase):
             for i in range(8):
                 archive.writestr(f"sub/{i}", str(i))
         env = {k: v for k, v in os.environ.items() if not k.startswith("LINTEL_")}
-        env.update(LOCALAPPDATA=folder, LINTEL_NO_BROKER="1")
+        env.update(LOCALAPPDATA=tier, LINTEL_NO_BROKER="1")
         params = dict(cwd=work, env=env, timeout=30)
         app = exe.parents[1] / "app"
+        if operation in ("procedure", "fresh"):
+            import shutil
+            if operation == "procedure":
+                (work / "out").mkdir()
+            shutil.copytree(app / "examples", profile / "examples")
+            preview = subprocess.run([exe, "--local", "--plan", "--file", "../examples/install.bpl", "out"],
+                                     capture_output=True, check=True, **params)
+            env["LAB_PLAN_ID"] = re.search(rb"Review ID +([0-9a-f]{64})", preview.stderr)[1].decode()
         child = subprocess.run(
             [sys.executable, "-I", "-B", Path(__file__).resolve(), "check-recovery",
              "--child", app, operation, phase], **params
@@ -380,6 +421,9 @@ def check_recovery(exe, operation, phase):
             assert entry["state"] == "committed"
             if operation == "copy":
                 assert (work / "b.txt").read_bytes() == b"old"
+            elif operation in ("procedure", "fresh"):
+                assert (work / "out/Welcome.txt").read_bytes() == (app / "examples/assets/Welcome.txt").read_bytes()
+                assert (work / "out/.bpl-installed.json").is_file()
             elif operation == "tree":
                 assert all((work / "out/sub" / str(i)).read_text() == str(i) for i in range(8))
             else:
@@ -388,12 +432,18 @@ def check_recovery(exe, operation, phase):
         else:
             assert entry["state"] == "rolled_back"
         assert (work / "a.txt").read_bytes() == b"old"
+        if operation == "procedure":
+            (work / "out").rmdir()
         assert sorted(p.name for p in work.iterdir()) == ["a.txt", "a.zip"]
         assert not list(profile.rglob("C*.active"))
         print(operation, phase, "ok", flush=True)
 
 
 def recovery(exe):
+    for stage in ("intent", "created", "first_file", "published", "committed"):
+        check_recovery(exe, "fresh", stage)
+    for stage in ("intent", "prepared", "published", "torn", "committed"):
+        check_recovery(exe, "procedure", stage)
     for op in COMMANDS:
         check_recovery(exe, op, "short_write")
         if op == "tree":

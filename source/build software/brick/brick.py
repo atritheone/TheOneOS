@@ -23142,7 +23142,7 @@ SAMPLES = {
     "replace": "replace 'port = 7001' with 'port = 7002' in project matching '*.py' once per file as a preview",
     "replace lines": "replace lines 10 to 14 in app.conf from input",
     "restore id": "restore id R42 to recovered",
-    "run recipe": "run recipe 'check sources' with folder project",
+    "run recipe": "run recipe 'check sources' with source project",
     "run tests in": "run tests in project matching 'search' up to 2 minutes",
     "save as": "search 'timeout' in logs then keep text then save as timeouts.txt",
     "save text to": "save text to notes.txt from input",
@@ -25541,8 +25541,11 @@ class Language:
         return list(dict.fromkeys(proposals))
 
     def parse(self, text, *, parameters=None, fragment=False):
+        return self.parse_tokens(text, list(tokens(text, comparisons=True)), parameters=parameters, fragment=fragment)
+
+    def parse_tokens(self, text, stream, *, parameters=None, fragment=False):
+        """Parse source tokens, including literal operand slots bound by a procedure."""
         result, words, link = [], [], "start"
-        stream = list(tokens(text, comparisons=True))
         windows = self.windows
         if windows:
             stream = compound_words(stream)
@@ -25986,6 +25989,14 @@ class Context:
                         limit="entries", maximum=LIMITS["rows"])
 
     def pause(self, delay):
+        ui = getattr(self, "procedure_ui", None)
+        if ui and ui.active:
+            deadline = time.monotonic() + delay
+            while (remaining := deadline - time.monotonic()) > 0:
+                self.cancel.wait(min(remaining, .05))
+                self.tick()
+                ui.tick()
+            return
         self.cancel.wait(max(0, delay))
         self.tick()
 
@@ -26165,12 +26176,15 @@ class Context:
 
     def read(self, path, maximum=LIMITS["file"], *, observed=None):
         data = bytearray()
+        report = getattr(self, "byte_progress", None)
         with self.open(path, observed=observed) as f:
             while chunk := f.read(65536):
                 if len(data) + len(chunk) > maximum:
                     raise Fault("file_too_large", path=self.display(path))
                 self.tick(len(chunk))
                 data.extend(chunk)
+                if report:
+                    report(path.name, len(data), self.versions[path][2])
         self.record(path)
         return bytes(data)
 
@@ -28228,10 +28242,15 @@ def path_row(ctx, path, kind=None, depth=0, info=None, *, fields=None):
 
 def filehash(ctx, path, observed=None):
     h = hashlib.sha256()
+    report = getattr(ctx, "byte_progress", None)
+    done = 0
     with ctx.open(path, observed=observed) as stream:
         while block := stream.read(131072):
             ctx.tick(len(block))
             h.update(block)
+            if report:
+                done += len(block)
+                report(path.name, done, ctx.versions[path][2])
     ctx.record(path)
     return h.hexdigest()
 
@@ -32891,6 +32910,7 @@ def fetch(ctx, url, duration, connect_only=False, helpers=None):
                 if response.getheader("Content-Encoding", "identity").casefold() != "identity":
                     raise Fault("unsupported_content_encoding")
                 length = response.length
+                report = getattr(ctx, "byte_progress", None)
                 if length is not None and length > LIMITS["file"]:
                     raise Fault("response_too_large")
                 data = bytearray()
@@ -32903,6 +32923,8 @@ def fetch(ctx, url, duration, connect_only=False, helpers=None):
                     if len(data) + len(block) > LIMITS["file"]:
                         raise Fault("response_too_large")
                     data.extend(block)
+                    if report:
+                        report(host, len(data), length)
                 if length is not None and length != len(data):
                     raise Fault("incomplete_response")
                 return bytes(data), {

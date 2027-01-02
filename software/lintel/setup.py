@@ -66,13 +66,13 @@ def launcher(path, stub, interpreter, entry):
         replace(path, stub + f'#!"{interpreter}" -I -S -B -X utf8\n'.encode() + buf.getvalue())
 
 
-def assemble(archive, folder, *, bpl=False):
+def assemble(archive, tier, *, bpl=False):
     check_python()
     version = sys.version_info
-    launcher(folder / "bin/lintel.exe", archive.read("launcher.bin"), sys.executable,
+    launcher(tier / "bin/lintel.exe", archive.read("launcher.bin"), sys.executable,
              "from lintel_windows.quick import start\nraise SystemExit(start())\n")
     if bpl:
-        launcher(folder / "Bpl/LintelBpl.exe", archive.read("windowed.bin"), PYTHONW,
+        launcher(tier / "Bpl/LintelBpl.exe", archive.read("windowed.bin"), PYTHONW,
                  f"from lintel_windows.quick import open_procedure\nraise SystemExit(open_procedure({BPL_GUID!r}))\n")
     for name, expected in json.loads(archive.read("manifest.json")).items():
         data = archive.read(name)
@@ -82,15 +82,15 @@ def assemble(archive, folder, *, bpl=False):
             if "cp31" in name and f"cp3{version.minor}-" not in name:
                 continue
             if "/pip-" in name:
-                replace(folder / "app/tools/pip.whl", data)
+                replace(tier / "app/tools/pip.whl", data)
                 continue
             with zipfile.ZipFile(io.BytesIO(data)) as wheel:
-                wheel.extractall(folder / "app/lib")
+                wheel.extractall(tier / "app/lib")
         elif name.startswith("app/") or name == "client.py":
-            replace(folder / name, data)
+            replace(tier / name, data)
         elif name.startswith("assets/"):
-            replace(folder / Path(name).name, data)
-    release = folder / "app/lintel_windows/release.json"
+            replace(tier / Path(name).name, data)
+    release = tier / "app/lintel_windows/release.json"
     meta = json.loads(release.read_bytes())
     meta["python"] = sys.version.split()[0]
     replace(release, json.dumps(meta).encode())
@@ -99,7 +99,7 @@ def assemble(archive, folder, *, bpl=False):
     # invalidates the cache even if timestamp and length are unchanged.
     import py_compile
 
-    app = folder / "app"
+    app = tier / "app"
     for source in [app / "windows_brick.py", *release.parent.glob("*.py")]:
         py_compile.compile(
             str(source), dfile=source.relative_to(app).as_posix(), doraise=True,
@@ -273,10 +273,10 @@ def uninstall():
         if path.is_file() and digest(path.read_bytes()) == sha:
             path.unlink()
     (HOME / "install.json").unlink()
-    for folder in sorted(HOME.rglob("*"), reverse=True):
-        if folder.is_dir():
+    for tier in sorted(HOME.rglob("*"), reverse=True):
+        if tier.is_dir():
             try:
-                folder.rmdir()
+                tier.rmdir()
             except OSError:
                 pass
     try:
@@ -305,12 +305,12 @@ def installation_stage():
 
 def install(archive, lab, options):
     if lab:
-        folder = lab.resolve()
-        if not folder.name.startswith("Lintel-Lab-"):
-            raise ValueError("Use a separate Lintel-Lab- directory.")
-        folder.mkdir(parents=True, exist_ok=True)
-        assemble(archive, folder, bpl=PYTHONW.is_file())
-        print(folder / "bin/lintel.exe")
+        tier = lab.resolve()
+        if not tier.name.startswith("Lintel-Lab-"):
+            raise ValueError("Use a separate Lintel-Lab- tier.")
+        tier.mkdir(parents=True, exist_ok=True)
+        assemble(archive, tier, bpl=PYTHONW.is_file())
+        print(tier / "bin/lintel.exe")
         return
     progress(options, "Checking package contents and starting a temporary copy")
     if not options.check_only:
@@ -380,7 +380,7 @@ def install(archive, lab, options):
 
             unexpected = [f for f in HOME.rglob("*") if f.is_file() and not managed(f)]
             if unexpected:
-                raise ValueError("Unexpected files in install directory. Preserve them before updating.")
+                raise ValueError("Unexpected files in install tier. Preserve them before updating.")
         fragment = saved[FRAGMENT]
         managed_profile = fragment is not None and digest(fragment) == previous.get("fragment_sha")
         if options.terminal and fragment is not None and not managed_profile:
@@ -459,7 +459,7 @@ def setup_options(parser):
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--interactive", action="store_true", help="walk through the choices before making changes")
     mode.add_argument("--yes", action="store_true", help="use specified or saved choices without prompts")
-    mode.add_argument("--check-only", action="store_true", help="verify in a temporary folder without installing")
+    mode.add_argument("--check-only", action="store_true", help="verify in a temporary tier without installing")
     parser.add_argument("--terminal", action=argparse.BooleanOptionalAction, default=None,
                         help="add the Windows Terminal profile and bundled font")
     parser.add_argument("--bpl", action=argparse.BooleanOptionalAction, default=None,
@@ -662,7 +662,7 @@ def review(args, source):
         print(f"  {title:<20}{value}")
     print("\nYour choices")
     print("-" * 68)
-    line("Install folder", HOME)
+    line("Install tier", HOME)
     line("Command", "lintel for this Windows user")
     line("Terminal menu", "The One OS and Fira Code" if args.terminal else "Command line only")
     if args.bpl:
@@ -707,7 +707,7 @@ def guide(args, version, source):
         print(f"Installed version - {args.installed}. Your saved data stays in place.")
     else:
         print("Lintel brings the Brick command language to Windows.")
-    print("Type lintel from any folder. Setup updates your user PATH if needed.")
+    print("Type lintel from any tier. Setup updates your user PATH if needed.")
     if source:
         print("The build uses this local checkout, including any uncommitted changes.")
     if args.check_only:
@@ -825,7 +825,7 @@ def run_setup(args, version, prepare=None):
                     print("Reconnect the Lintel MCP in Codex to load the selected settings.")
                 if args.prefer_lintel is not None:
                     print("Start a new Codex session to load your instructions.")
-                print("Try " + ("ot" if args.aliases else "open tier") + " to list the current folder.")
+                print("Try " + ("ot" if args.aliases else "open tier") + " to list the current tier.")
             print("Checks passed.", file=log)
             return 0
         except (Exception, KeyboardInterrupt) as exc:
@@ -836,7 +836,7 @@ def run_setup(args, version, prepare=None):
                 message = "Setup interrupted."
             elif isinstance(exc, (PermissionError, subprocess.TimeoutExpired)) or getattr(exc, "winerror", None) in (5, 32):
                 message = ("Close Lintel and disconnect its MCP. If access is still denied, "
-                           "the PowerShell updater can check the installation folder permissions.")
+                           "the PowerShell updater can check the installation tier permissions.")
             elif isinstance(exc, subprocess.CalledProcessError):
                 message = "A Lintel verification command failed. Close open Lintel sessions and check the log."
             elif isinstance(exc, OSError) and getattr(exc, "reason", None):

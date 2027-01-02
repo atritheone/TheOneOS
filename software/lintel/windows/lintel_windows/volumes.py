@@ -425,6 +425,8 @@ class LintelContext(Context):
         return self.read_pipeline(steps, batch=True)
 
     def read_pipeline(self, steps, *, batch=False):
+        if getattr(self, "byte_progress", None):
+            return NotImplemented
         channel = getattr(self.host, "windows", None)
         if (
             not steps
@@ -560,6 +562,8 @@ class LintelContext(Context):
         return *paths, observations[0][1], observations[1][1]
 
     def copy_files(self, tx, source, destination, wildcard):
+        if getattr(self, "byte_progress", None):
+            return False
         source = source.replace("\\", "/")
         folder, sep, pattern = source.rpartition("/")
         channel = getattr(self.host, "windows", None)

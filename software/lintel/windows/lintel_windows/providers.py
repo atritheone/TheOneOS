@@ -923,6 +923,8 @@ class Native:
         try:
             while True:
                 ctx.tick()
+                if ui := getattr(ctx, "procedure_ui", None):
+                    ui.tick()
                 job = self.call("poll_job", target=target)
                 if job is not None:
                     break

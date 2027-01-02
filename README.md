@@ -30,7 +30,7 @@ Already running 0.32 on USB? [Update to 0.32a](#update-a-t1os-usb) to keep your 
 ### VirtualBox
 
 1. Open the extracted `.ova` file in VirtualBox, or select **File → Import Appliance** and choose the file.
-2. Complete the import. If you want to share files with the host, add a shared folder with **Auto-mount** enabled.
+2. Complete the import. If you want to share files with the host, add a shared tier with **Auto-mount** enabled.
 3. Start the imported virtual machine.
 
 ### Bootable USB
@@ -96,9 +96,9 @@ From a fresh clone, run the [setup script](scripts/install%20lintel.ps1) under y
 
 If scripts are disabled, use `python -I software/lintel/setup.py` from the repository root. Both open the same guide. Fresh installs default to **Lintel with the local Codex plugin**. Choose **Lintel only** to use the executable without Codex. This leaves existing Codex settings untouched. Review the choices, then press **Y** to install, **V** to verify only or **Q** to quit.
 
-Open a new terminal. Run `lintel --local --status` to check the installation, then `lintel --here` to start in your current folder. Run `lintel` for the default drive.
+Open a new terminal. Run `lintel --local --status` to check the installation, then `lintel --here` to start in your current tier. Run `lintel` for the default drive.
 
-**Lintel Brick Procedures** (`.bpl`) open in Windows Terminal by default when its `wt.exe` alias and `pythonw.exe` are available. Double-click a trusted procedure to run it in its own folder. If another app is already the default, use **Open with**. The window shows an exit code only on failure and waits for a key to close. Use `-NoBpl` or `--no-bpl` to skip or remove the association. The command line always supports `lintel FILE.bpl` and `lintel --help bpl`.
+**Lintel Brick Procedures** (`.bpl`) open in Windows Terminal by default when its `wt.exe` alias and `pythonw.exe` are available. Double-click a trusted procedure to run it in its own tier. If another app is already the default, use **Open with**. The window shows an exit code only on failure and waits for a key to close. Use `-NoBpl` or `--no-bpl` to skip or remove the association. The command line always supports `lintel FILE.bpl` and `lintel --help bpl`.
 
 Try these commands in Brick.
 
@@ -108,6 +108,61 @@ list drives
 list files recursively then count
 search TODO in . giving locations
 ```
+
+### Writing a Brick Procedure
+
+Unmarked procedures keep the original grammar. Put `require bpl 2` first to use local values, typed result capture, progress, prompts and procedures. Start with the [package check](software/lintel/examples/check-package.bpl), [manifest verifier](software/lintel/examples/verify-files.bpl) and [offline installer](software/lintel/examples/install.bpl). The installed copies are in `app/examples`. Copy that whole tier to a working tier before running those copies.
+
+```text
+require bpl 2
+accept source as tier default '.'
+capture files from list files in value source
+let total be count of value files.rows
+progress start inspect 'Inspecting files' total value total
+for each row file in value files.rows
+    capture digest from hash value file.path
+    progress advance inspect 1 value file.name
+end
+progress finish inspect 'Inspection complete'
+write value total
+```
+
+From a built checkout, try the following in a terminal with the updated Lintel.
+
+```text
+lintel --help bpl
+lintel --check software/lintel/examples/install.bpl
+lintel --describe software/lintel/examples/install.bpl
+lintel --events software/lintel/examples/check-package.bpl software/lintel/examples
+lintel --plan software/lintel/examples/install.bpl Demo --components "Core with examples"
+lintel --desktop software/lintel/examples/install.bpl Demo
+```
+
+The installer asks for a destination tier and components, verifies the selected files, shows the changes, then offers verification, cancellation or application. Back revisits prompted choices. Use `--remove` with the same destination and components for removal. Rerun to restore missing files. Modified or unowned files cause a conflict. The sample stages one journalled change for ordinary files named by a trusted `manifest.json` in a single target tier. Its parent must exist. Confirmation only covers that package plan. Keep the change ID to review or undo it.
+
+| Task | BPL 2 |
+|---|---|
+| Declare options | `accept offline as switch`, `accept count as number minimum 1 maximum 10 default 2`, `accept tags as list` and `accept mode as choice 'Quick' or 'Full' prompt 'Mode' default 'Quick'`. Use `requires NAME` or `excludes NAME` for dependencies. |
+| Refer to data | `let n be 0`, `set n to value n plus 1`, `value result.rows[0].name`, `count of value files` and `join path value script_tier and 'data'`. Field names are case-sensitive. Use `parse of` for JSON text and `json of` for serialization. |
+| Branch and loop | `if` accepts a Brick predicate or a boolean expression. Use `otherwise if`, `otherwise`, `match` with `case`, `while`, `until`, `repeat`, `for each row`, `continue` and `break`. Close blocks with `end`. |
+| Report progress | `progress start ID 'Work' total 4`, `progress advance ID 1 'Copied'`, `progress set ID 3` and `progress finish ID`. Omit the total for an indefinite activity. Append `parent ID` to a child start. Active progress enables measured reads for large copies, hashes and downloads. |
+| Communicate | `message heading 'Setup'` sends a human message to the display. `write` emits a line and `emit` emits exact data. `ask name 'Name'`, `choose mode 'Mode' from 'Quick' or 'Full'` and `confirm ok 'Continue?' default false` collect answers. Use `:cancel` at a console prompt. Private answers cannot be printed or passed as ordinary operands. |
+| Capture a program | `capture job from run tool with 'arg'` exposes `job.exit`, `job.stdout` and `job.stderr`, or base64 for binary streams. `capture job accepting exits 7 from run tool` additionally accepts exit 7. Program grants still apply. Capture two runs with `behind` and use `await all first and second within 30 seconds into results` or `await any`. |
+| Recover | Use `attempt`, `on failure as problem`, `rethrow`, `always` and `end`. `fail 'Reason'` raises an ordinary failure. `cancel` stops with exit 5. Cleanup runs during cooperative unwinding. Previously completed independent writes can remain. |
+| Select components | `accept parts as selection 'Core' or 'Examples' prompt 'Parts' default 'Core'` returns a list. Repeat `--parts` for multiple selections. The desktop host also offers Browse for a file, tier or path. |
+| Work with time and text | `instant of '2026-01-01T00:00:00Z' plus duration of 90` adds 90 seconds. Use `value path matches '*.bpl'` for case-sensitive wildcards. `encode utf-8 'Hello'` produces base64. `decode utf-8 value data` converts it back. |
+| Share logic | `procedure double with x as number returning number`, `return value x times 2`, `end`, then `call double with 4 into result` on separate lines. Use `use procedure double from 'math.bpl' at DIGEST with x as number returning number` for a sibling library. Pin its SHA-256. Libraries can import pinned procedures. The host checks the dependency tree before executing the script. |
+| Use a helper | `exchange answer using value payload via run tool with input` sends `{"version":1,"input":...}` on stdin. The helper must return `{"version":1,"rows":[{}]}` with a list of records on stdout. The usual execution policy applies. |
+
+Put host options before the file. `--events` sends JSON Lines to stderr. `--plain` avoids motion. `--quiet` and `--no-progress` control status output. `--unattended` uses supplied answers and defaults. `--answers=FILE` accepts a JSON object keyed by declared parameter names, with command-line arguments taking precedence. Keep private values out of arguments and answer files. `--trace` reports lines. `--debug` pauses at statements. `--budget=N` changes the BPL 2 instruction limit up to 100,000. Use Brick streaming reductions for larger data sets.
+
+Use `--break=LINE` for a breakpoint. Step into, over or out of calls. Locals shows names and types. `await any` stops unfinished members of its group when one succeeds. BPL 2 limits captured rows to 32 MiB of serialized data across the run, including library calls.
+
+Only run trusted procedures. Use `--check` for static checks. `--plan` evaluates read logic, previews supported individual file writes and shows package plans. Other effects are skipped. A skipped capture can leave a plan unresolved. Use `--approve-plan=ID` only for an exact reviewed package. A new review is required if its fingerprint changes. Use `--desktop` only in an interactive Windows session with Python Tk support.
+
+To distribute a procedure without preinstalling Lintel, build the offline installer first. Then run `python -B software/lintel/procedure_bundle.py ENTRY.bpl OUTPUT.exe [INCLUDED_FILES...]`. Use `--installer PATH` to select a particular LintelSetup.pyz. Include every library, manifest and asset explicitly from the entry tier. Choose a new output path. The launcher needs supported Windows Python and checks packaged file digests before running the entry. Verify the publisher separately. A bundle with a modified launcher cannot authenticate itself.
+
+Run `python -B software/lintel/build.py verify --output PATH` with the path to LintelSetup.pyz to check the packaged runtime and installer in a disposable Windows lab.
 
 ### Use Brick directly in Codex
 
@@ -123,7 +178,7 @@ lintel --codex --plugin
 
 **Codex-controlled access** lets Brick launch programs, run tests and use files outside the project with your Windows rights. The shell sandbox does not automatically constrain MCP. Choose **Project access** during setup for project queries and edits with program and test launches disabled. Reconnect after changes.
 
-Use `tier` only when the working directory is unknown or may have changed. `brick` handles project queries, selected Windows inventory and reversible edits, including `convert FILE to utf8 with windows line endings`. Use `at line N` to require one match on that line. See `help edit`. Codex may prompt for reads because the tool can write.
+Use `tier` only when the working tier is unknown or may have changed. `brick` handles project queries, selected Windows inventory and reversible edits, including `convert FILE to utf8 with windows line endings`. Use `at line N` to require one match on that line. See `help edit`. Codex may prompt for reads because the tool can write.
 
 Use `show change ID paths only` to page through a change or `undo change ID` on the same connection. MCP accepts 131,072 directive characters. For edits, send `save text to FILE from input` or `replace lines 2 to 4 in FILE from input checking syntax` with a separate `input` string of up to 128 KiB in UTF-8.
 
@@ -172,13 +227,13 @@ Run `lintel --codex --plugin` to refresh the local plugin. Setup registers a loc
 - `lintel --codex --remove` disconnects the managed integration and removes its unchanged shell preference. Run this before uninstalling Lintel. `--remove-skill` applies to standalone registrations only.
 - `codex mcp get lintel` checks discovery. If the skill doesn't appear, restart Codex.
 
-Direct clients use `lintel --local --mcp --auto` over stdio. Add `--aliases` for short directives or `--allow-writes` for edits and send former `change` calls to `brick`. Brick file access stays within the project. Drive roots and home directories are excluded. MCP runs with your Windows permissions, independently of the shell sandbox. Clients must enforce approvals.
+Direct clients use `lintel --local --mcp --auto` over stdio. Add `--aliases` for short directives or `--allow-writes` for edits and send former `change` calls to `brick`. Brick file access stays within the project. Drive roots and home tiers are excluded. MCP runs with your Windows permissions, independently of the shell sandbox. Clients must enforce approvals.
 
 Use `show MCP capabilities` for this connection. `list directives available here` checks the engine. `list directives available through MCP` includes conditional permissions. Check a particular call with `check directive 'list files in .'`. Use Git directly for version control. A denied step rejects the batch before execution and names its group.
 
 `list tests in DIR` finds test files without running code. Send `run tests in DIR using unittest` or `run tests in FILE.py using unittest` alone. `show failed tests` recalls failures.
 
-Tests run in a disposable Windows AppContainer with isolated Python and a two-minute default timeout. Changes are discarded. In Git projects the snapshot includes tracked files, nonignored files and the selected test directory. Hidden paths, Git metadata and host packages are excluded. For ignored fixtures, set `LINTEL_TEST_INPUTS` on the server to semicolon-separated absolute file or directory paths inside the project. Verify environment-dependent suites on the host.
+Tests run in a disposable Windows AppContainer with isolated Python and a two-minute default timeout. Changes are discarded. In Git projects the snapshot includes tracked files, nonignored files and the selected test tier. Hidden paths, Git metadata and host packages are excluded. For ignored fixtures, set `LINTEL_TEST_INPUTS` on the server to semicolon-separated absolute file or tier paths inside the project. Verify environment-dependent suites on the host.
 
 Use `python -I software/lintel/build.py check-recovery --exe PATH_TO_LAB_LINTEL_EXE` to test interrupted changes on an isolated installation.
 
@@ -187,7 +242,7 @@ Use `python -I software/lintel/build.py check-recovery --exe PATH_TO_LAB_LINTEL_
 <details>
 <summary>Queries, code inspection and reuse</summary>
 
-Use `then` for pipelines and `also` for independent reads, including combined queries. Try `help combined`, `help code`, `help edit` or `help reuse`. Run the Python examples in the folder containing [mcp.py](software/lintel/windows/lintel_windows/mcp.py).
+Use `then` for pipelines and `also` for independent reads, including combined queries. Try `help combined`, `help code`, `help edit` or `help reuse`. Run the Python examples in the tier containing [mcp.py](software/lintel/windows/lintel_windows/mcp.py).
 
 ```text
 read orders.csv as csv then summarize total price and count where status is open and price exceeds 30
@@ -201,11 +256,11 @@ inspect response in . including callers within 900 tokens
 read method Server.call in mcp.py if changed
 ```
 
-Use `read FILE lines 5-8` or `read FILE last 10 lines`. Specify `using encoding utf-16le` on reads and searches when needed. Inspect partial searches with `show skipped files for last`. Parse attached data with `parse input as csv then format as json`. In Lintel, `list directories` and `list folders` mean `list tiers`. In pipelines, `filter where` means `where`. Summaries accept `min`, `max`, `avg`, `smallest FIELD` and `largest FIELD`. Use `is greater than 30` or `is less than 30` for numbers. Quote literal text, as in `where label is 'greater than 30'`.
+Use `read FILE lines 5-8` or `read FILE last 10 lines`. Specify `using encoding utf-16le` on reads and searches when needed. Inspect partial searches with `show skipped files for last`. Parse attached data with `parse input as csv then format as json`. In pipelines, `filter where` means `where`. Summaries accept `min`, `max`, `avg`, `smallest FIELD` and `largest FIELD`. Use `is greater than 30` or `is less than 30` for numbers. Quote literal text, as in `where label is 'greater than 30'`.
 
 Use `search names TERM` to locate files and `search TERM in DIR giving counts by file` for per-file counts. For Python, `show signatures of *part* in DIR` finds declarations by name. `giving sites` shows matching lines and owners. Append `then count` for a single count. `trace` adds selected statements, guards and related calls. Suggestions are labelled separately. Use `read` for complete source.
 
-Python inspection is static. Choose a directory to include callers across files. Callers and references match spelling. Qualify ambiguous names. For `inspect`, depth 0 includes imports, 1 adds direct signatures by default, and 2–3 follow further dependencies. Increase the context budget or narrow the query if `deferred` is positive.
+Python inspection is static. Choose a tier to include callers across files. Callers and references match spelling. Qualify ambiguous names. For `inspect`, depth 0 includes imports, 1 adds direct signatures by default, and 2–3 follow further dependencies. Increase the context budget or narrow the query if `deferred` is positive.
 
 For overlapping reads, send these requests on one MCP connection.
 
@@ -231,7 +286,7 @@ Updates preserve your choice. Use `lintel --codex --no-inline-panel` for normal 
 
 Each panel appears on its first successful call and includes earlier failures in that run. When you reopen a chat, Lintel restores the panel from local history without rerunning directives or adding history to model replies. The 32-panel and 32 MiB limits apply to memory only. If no local copy exists, the panel shows the call saved by Codex.
 
-Lintel saves completed directives, attached inputs, outputs, formatting and status under `%LOCALAPPDATA%\Lintel\panels`. Windows protects the data for your account. Keep sensitive text out of attachments. Older panels may lack saved inputs. Deleting a chat leaves the archive in place. To clear it, close Lintel MCP connections and delete the panels folder. Normal tool calls do not save panel history.
+Lintel saves completed directives, attached inputs, outputs, formatting and status under `%LOCALAPPDATA%\Lintel\panels`. Windows protects the data for your account. Keep sensitive text out of attachments. Older panels may lack saved inputs. Deleting a chat leaves the archive in place. To clear it, close Lintel MCP connections and delete the panels tier. Normal tool calls do not save panel history.
 
 Codex defaults to `auto`. Short answers stand alone. Longer replies use labels such as `Undo - ID`, tab-separated columns or grouped lines. Quoted cells such as `'001'` and `(text)` column headings preserve string values. Ambiguous data and unfamiliar receipts stay in JSON.
 
@@ -242,7 +297,7 @@ For software parsing replies, request `reply: "compact"` for projected JSON or `
 - `search 'brick-session' in scripts/tests text files only giving counts by file` aggregates UTF-8 files without NUL bytes. Check `excluded_count` and `totals_complete`. Full receipts list exclusions. Use `matching '*.py'` to narrow by name.
 - After `stale_revision` or `stale_cursor`, restart the read with a smaller range. For growing logs, use `read events.jsonl last 100 complete lines as jsonl` or `search 'error' in app.log last 100 complete lines`. The snapshot scans up to 16 MiB from the end and ignores any unfinished line. Pages stay fixed across appends. Line numbers start at 1 within the snapshot. `first_byte` locates it in the file.
 - Use `read last 2 from FILE` for a plain tail. To reuse a completed window, append `then remember as ledger then count` and query `from ledger get FIELD`. In the original tier, `check value ledger` compares the saved rows and `refresh value ledger` replaces them. After a failed refresh, check or refresh before reusing the retained rows.
-- `hash DIR recursively files only` excludes directory rows with null digests. Add `then get sha256 then remove duplicates then count` for distinct contents.
+- `hash DIR recursively files only` excludes tier rows with null digests. Add `then get sha256 then remove duplicates then count` for distinct contents.
 - Batches preserve order and empty groups. Paged `- group` headers and JSON `groups` give the one-based group, zero-based offset and group total. Groups can cite earlier lines on the same page.
 - Source ranges are inclusive. Search end columns are exclusive. A shared `width` gives the difference between end and start columns for every hit. Caller positions use one-based byte columns. `Members of` supplies the name prefix until `End members`.
 - Apply `- prefix` to listings and `path_prefix` to JSON paths. Pair `columns` with `rows`, restore `affixes` as prefix + cell + suffix, merge `common` and use `field_order` for original ordering.
@@ -269,7 +324,7 @@ For software parsing replies, request `reply: "compact"` for projected JSON or `
 **Direct Windows effects have no Brick undo.** Grant access only to trusted sessions. Clear approval variables afterwards. Each launch can renew a grant. `LINTEL_WINDOWS_ROOT` limits native file providers only.
 
 - Host-managed Codex connections use PATH and explicit executable paths. Restricted MCP defaults to `off` and standalone Lintel to `granted`. Use `--exec=granted` for full .exe paths in `LINTEL_WINDOWS_TOOLS` (semicolon separated). For one unrestricted shell use `lintel --exec=native --here`.
-- Use `find windows tool VBoxManage`, then `launch VBoxManage with list vms`. Lintel passes arguments directly. Quote literals with single quotes and double embedded apostrophes. Use `in DIR` for the working directory and `with environment 'NAME=value'` or `inheriting 'A,B'` for the child environment. Windows scripts need their interpreter. Batch files use cmd.exe with restricted quoting.
+- Use `find windows tool VBoxManage`, then `launch VBoxManage with list vms`. Lintel passes arguments directly. Quote literals with single quotes and double embedded apostrophes. Use `in DIR` for the working tier and `with environment 'NAME=value'` or `inheriting 'A,B'` for the child environment. Windows scripts need their interpreter. Batch files use cmd.exe with restricted quoting.
 - Pass stdin as a separate `input` with `launch TOOL with input` or use `with input from FILE`. Use `then pipe to TOOL` for completed stdout, `with output of ID` to reuse it, or `saving output to FILE saving errors to OTHER` for journalled capture. Use `read log ID as bytes` for exact data.
 - Use `behind` for background work, `with open input` for a live pipe or `interactive` for a Windows terminal. `send input to ID` takes `input` without adding a newline. Use `close input of ID`, `interrupt operation ID` or `stop operation ID`. Terminals merge stdout and stderr. `resize terminal ID to 100 by 32` changes the size.
 - Check `session operations`, `read log ID last 20 lines` or `wait for ID`. Auto can return a running ID when another request arrives. Capture allows 32 MiB per job and 64 MiB per session. Disconnect stops managed jobs. `detached` starts an independent process without capture, control or a deadline.
@@ -294,6 +349,6 @@ end
 
 Use `check recipe ledger` and `run recipe ledger`. Pin includes with `include recipe 'ledger' at DIGEST`. Parameters must match. Includes share the workspace and execution budget.
 
-The OS supplies Python providers to `Language`. `Service` v2 declares schemas and permitted effects, with availability, authorisation and invocation callbacks. Brick validates returned text, integer, number and boolean fields. It rejects overlapping names and undeclared effects. User directories are never scanned for executable plugins.
+The OS supplies Python providers to `Language`. `Service` v2 declares schemas and permitted effects, with availability, authorisation and invocation callbacks. Brick validates returned text, integer, number and boolean fields. It rejects overlapping names and undeclared effects. User tiers are never scanned for executable plugins.
 
 </details>

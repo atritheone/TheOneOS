@@ -642,6 +642,9 @@ HELP = """Lintel    The One OS on Windows
   lintel build.bpl [args...]               Run a UTF-8 Brick script in the current tier
   lintel --file FILE.bpl [args...]         Explicit script path
   lintel --check FILE.bpl [args...]        Check all branches without running the script
+  lintel --describe FILE.bpl               List BPL 2 parameters and procedures
+  lintel --plan FILE.bpl                   Preview BPL 2 package changes
+  lintel --desktop FILE.bpl                Run BPL 2 with Windows controls
   lintel --help bpl                        Script syntax, examples and exit codes
   lintel -e 'read 2/Users/example/a.txt'    Write plain text to stdout
   lintel execute 'list drives'             Return a Brick JSON receipt
@@ -782,6 +785,14 @@ def run(drives, current, args, channel, language=None):
             raise Fault("invalid_arguments", "Choose --exec=off, --exec=granted or --exec=native.")
         args = args.copy()
         args.remove(flags[0])
+    procedure_options = set()
+    while args and (args[0] in ("--plan", "--events", "--plain", "--quiet", "--no-progress", "--remove",
+                                "--unattended", "--desktop", "--trace", "--describe", "--debug", "--verbose")
+                    or re.fullmatch(r"--approve-plan=[a-f0-9]{64}|--answers=.+|--budget=[1-9][0-9]{0,5}|--break=[1-9]\d{0,6}", args[0])):
+        procedure_options.add(args[0][2:])
+        args = args[1:]
+    if procedure_options and (mcp or not args):
+        raise Fault("invalid_arguments", "Use procedure options before --file FILE.bpl.")
     channel.host.resolver.mode = execution
     if mcp:
         host_managed = "--host-managed" in args
@@ -818,6 +829,8 @@ def run(drives, current, args, channel, language=None):
     else:
         mode, start, words = ("status", "1/", []) if args == ["--status"] else configure(args, current, drives)
     script = mode in ("script", "check-script")
+    if procedure_options and not script:
+        raise Fault("invalid_arguments", "These options require a procedure.")
     one_shot = bool(words) and not script
     host = Host(drives, release, shared=one_shot)
     host.windows = channel
@@ -862,7 +875,7 @@ def run(drives, current, args, channel, language=None):
         if script:
             from .bpl import run_file
 
-            return run_file(engine, words[0], words[1:], check=mode == "check-script")
+            return run_file(engine, words[0], words[1:], check=mode == "check-script", options=procedure_options)
         if words:
             text = sentence(words)
             parsed = []

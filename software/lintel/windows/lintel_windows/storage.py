@@ -449,7 +449,7 @@ def restore(archive, expected):
                     hidden.setdefault(rel.parts[0], []).append(Path(*rel.parts[2:]).as_posix())
                     continue
                 if any("overlay.opaque" in k for k in f.pax_headers):
-                    raise ValueError("Reconcile opaque USB folders before import")
+                    raise ValueError("Reconcile opaque USB tiers before import")
                 if f.isdir():
                     dest.mkdir(exist_ok=True, parents=True)
                     continue

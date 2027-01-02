@@ -1,0 +1,3 @@
+Welcome to Lintel.
+
+Run lintel --help bpl to start writing a Brick Procedure.

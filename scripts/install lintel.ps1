@@ -3,7 +3,7 @@
 .SYNOPSIS
 Install or update Lintel for this Windows account from a local checkout.
 .DESCRIPTION
-Run from any directory. Setup locates 64-bit CPython 3.13, 3.14 or 3.15 and uses
+Run from any tier. Setup locates 64-bit CPython 3.13, 3.14 or 3.15 and uses
 the checked-out files, including local edits. No Git, pip or Lintel command
 is required. Choose the Terminal profile, .bpl association, Brick directives and Codex options.
 A new installation includes the local Codex plugin by default. Setup leaves
@@ -17,7 +17,7 @@ This is the default when Windows Terminal and pythonw.exe are available.
 .PARAMETER NoBpl
 Skip or remove Lintel's managed .bpl association. The command line still works.
 .PARAMETER CheckOnly
-Build and test in a disposable folder without installing or registering.
+Build and test in a disposable tier without installing or registering.
 .PARAMETER Offline
 Use the cache only. The normal first run downloads missing packages.
 .PARAMETER NoPause
@@ -63,9 +63,9 @@ function Get-LintelPython {
                 $key = Get-Item -LiteralPath "$hive\Software\Python\PythonCore\$version\InstallPath" -ErrorAction SilentlyContinue
                 if ($key) { $candidates += $key.GetValue('ExecutablePath') }
             }
-            $folder = 'Python' + $version.Replace('.', '')
-            $candidates += Join-Path $env:LOCALAPPDATA "Programs\Python\$folder\python.exe"
-            $candidates += Join-Path $env:ProgramFiles "$folder\python.exe"
+            $tier = 'Python' + $version.Replace('.', '')
+            $candidates += Join-Path $env:LOCALAPPDATA "Programs\Python\$tier\python.exe"
+            $candidates += Join-Path $env:ProgramFiles "$tier\python.exe"
         }
         $py = Get-Command py.exe -CommandType Application -ErrorAction SilentlyContinue
         if ($py) {
@@ -90,9 +90,9 @@ function Get-LintelPython {
 }
 
 function Confirm-LintelAccess {
-    $folder = Join-Path $env:LOCALAPPDATA 'Programs\Lintel'
-    if (-not [IO.Directory]::Exists($folder)) { return }
-    $manifest = Join-Path $folder 'install.json'
+    $tier = Join-Path $env:LOCALAPPDATA 'Programs\Lintel'
+    if (-not [IO.Directory]::Exists($tier)) { return }
+    $manifest = Join-Path $tier 'install.json'
     try {
         [IO.File]::OpenRead($manifest).Dispose()
         return
@@ -105,12 +105,12 @@ function Confirm-LintelAccess {
     $local = [Environment]::GetFolderPath('LocalApplicationData')
     $programs = Join-Path $local 'Programs'
     $link = Join-Path $local 'Microsoft\WinGet\Links\lintel.exe'
-    if ($folder -ne (Join-Path $programs 'Lintel') -or -not [IO.File]::Exists($link)) {
+    if ($tier -ne (Join-Path $programs 'Lintel') -or -not [IO.File]::Exists($link)) {
         throw "Cannot verify the standard Lintel installation. No access changes made."
     }
-    foreach ($path in @($programs, $folder)) {
+    foreach ($path in @($programs, $tier)) {
         if ([IO.File]::GetAttributes($path) -band [IO.FileAttributes]::ReparsePoint) {
-            throw "Refusing to change permissions on a linked directory: $path"
+            throw "Refusing to change permissions on a linked tier: $path"
         }
     }
     if ($CheckOnly -or -not $interactive) {
@@ -118,13 +118,13 @@ function Confirm-LintelAccess {
     }
 
     $user = [Security.Principal.WindowsIdentity]::GetCurrent()
-    Write-LintelSetup "Windows can grant $($user.Name) Modify access to $folder and its contents."
+    Write-LintelSetup "Windows can grant $($user.Name) Modify access to $tier and its contents."
     Write-LintelSetup 'Only the Windows permissions tool will request administrator approval.'
-    if ((Read-Host 'Repair this installation folder and continue? [y/N]') -notmatch '^(y|yes)$') {
+    if ((Read-Host 'Repair this installation tier and continue? [y/N]') -notmatch '^(y|yes)$') {
         throw 'Access repair declined. Lintel was not installed.'
     }
     $icacls = Join-Path ([Environment]::SystemDirectory) 'icacls.exe'
-    $arguments = '"{0}" /grant "*{1}:(OI)(CI)M" /L' -f $folder, $user.User.Value
+    $arguments = '"{0}" /grant "*{1}:(OI)(CI)M" /L' -f $tier, $user.User.Value
     $repair = Start-Process -FilePath $icacls -ArgumentList $arguments -Verb RunAs -Wait -PassThru -WindowStyle Hidden
     if ($repair.ExitCode -ne 0) { throw "Windows access repair failed (exit $($repair.ExitCode))." }
     [IO.File]::OpenRead($manifest).Dispose()
@@ -136,7 +136,7 @@ try {
     [IO.File]::WriteAllText($logFile, "Lintel setup $(Get-Date -Format s)" + [Environment]::NewLine)
     $source = Join-Path (Split-Path -Parent $PSScriptRoot) 'software\lintel\build.py'
     if (-not [IO.File]::Exists($source)) {
-        throw 'Keep this script in the scripts folder of a complete checkout. The Lintel build files are missing.'
+        throw 'Keep this script in the scripts tier of a complete checkout. The Lintel build files are missing.'
     }
     $launcher = Join-Path $env:LOCALAPPDATA 'Programs\Lintel\bin\lintel.exe'
     $python = Get-LintelPython

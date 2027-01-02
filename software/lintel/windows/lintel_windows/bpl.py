@@ -47,10 +47,10 @@ Use change tier value script_tier to work beside the script. Its own path is
 value script_file. File, tier and path arguments on Windows volumes expand to
 absolute Windows paths.
 
-This second example creates notes.txt if missing, then hashes the folder's files.
+This second example creates notes.txt if missing, then hashes the tier's files.
 
-  accept folder as tier default '.'
-  change tier value folder
+  accept source as tier default '.'
+  change tier value source
   if check file 'notes.txt'
       read 'notes.txt' first 5 lines
   otherwise
@@ -76,7 +76,54 @@ The first unhandled failure stops execution. Completed changes remain. Exit take
 0 to 255, default 0. Program failures retain their exit code. Script errors use
 1 for failure, 2 for syntax or arguments, 3 for denial, 4 for timeout, 5 for
 cancellation and 6 for required approval. Script limits are 1 MiB, 16 block levels,
-4096 steps and loop iterations combined, and 8 nested script invocations."""
+4096 steps and loop iterations combined, and 8 nested script invocations.
+
+BPL 2  ·  Start with require bpl 2 to enable this grammar.
+
+  require bpl 2
+  accept source as tier default '.'
+  message heading 'Inspecting files'
+  capture inventory from list files in value source
+  let total be count of value inventory.rows
+  progress start scan 'Checking files' total value total
+  for each row item in value inventory.rows
+      capture result from hash value item.path
+      progress advance scan 1 value item.name
+  end
+  progress finish scan 'Done'
+  write value total
+
+Use let NAME be EXPRESSION, set NAME to EXPRESSION, value NAME.field[0],
+if, otherwise if, match/case, repeat, while, until, break and continue.
+Use plus, minus, times, divided by, modulo, equals, differs from, >, <,
+and, or, not. Separate operands and parentheses with spaces.
+
+  accept offline as switch
+  accept flavor as choice 'Core' or 'Full' prompt 'Components' default 'Core'
+  ask name 'Name'
+  choose mode 'Mode' from 'Quick' or 'Full' default 'Quick'
+  confirm ok 'Continue?' default false
+  attempt
+      capture job accepting exits 7 from run tool with '--test'
+      write value job.exit
+  on failure as problem
+      message error value problem.message
+      rethrow
+  always
+      message info 'Finished'
+  end
+
+Use message heading|info|success|warning|error|verbose|debug for people.
+Write adds a newline. Emit returns exact data. Omit a progress total for
+unknown work. Use progress set ID N, progress finish ID and parent ID.
+
+Before --file use --describe, --events (JSON Lines on stderr), --plain,
+--quiet, --no-progress, --unattended, --answers=FILE, --desktop, --trace,
+--debug, --break=LINE, --verbose or --budget=N (up to 100000 steps). Use --plan to
+review a trusted installation, --remove for removal and --approve-plan=ID
+to approve only a matching package plan. Only --check is syntax-only.
+Copy the installed app/examples tier to a working tier before running its
+procedures. The application tier itself is protected."""
 
 
 def guide(ctx):
@@ -85,6 +132,7 @@ def guide(ctx):
         name="bpl", aliases=[], available=True, clauses=[],
         description="Write one Brick directive or chain per UTF-8 line. See lintel --help bpl for a complete example.",
         usages=[
+            "Start with require bpl 2 for messages, progress, prompts, capture, procedures and installation plans.",
             "Declare accept NAME as text|number|file|tier|path [default VALUE] first. Use value NAME for one operand.",
             "Use if PREDICATE, otherwise, repeat N times or for each NAME in value ROWS. Close each block with end.",
             "Use input through end input before a command that takes input. Exit N sets the exit code.",
@@ -392,7 +440,7 @@ class Script:
         if self.remaining < 0:
             raise Fault("iteration_limit", f"Exceeded {MAX_STEPS} steps and loop iterations.")
 
-    def execute(self, node):
+    def submit(self, node):
         language = self.ctx.language
         steps = language.parse(expand(language, node.text, self.values)) if node.text else node.steps
         self.charge(len(steps))
@@ -403,6 +451,10 @@ class Script:
 
             with text_input(self.ctx, node.data) as fields:
                 reply = self.engine.run(_parsed=(steps, 0), **fields)
+        return reply
+
+    def execute(self, node):
+        reply = self.submit(node)
         if node.op == "if" and reply["status"] == "ok":
             return reply["steps"][-1]["value"]
         code = self.ctx.host.console.display(reply)
@@ -445,6 +497,19 @@ class Script:
                 self.values.pop(node.name, None)
 
 
+def procedure(ctx, path, raw, engine=None, options=()):
+    source = raw.decode("utf-8-sig", errors="replace").replace("\r", "\n")
+    first = next((s.strip() for s in source.split("\n") if s.strip() and not s.lstrip().startswith("#")), "")
+    if re.match(r"require\s+bpl\b", first, re.I):
+        if not re.fullmatch(r"require\s+bpl\s+2", first, re.I):
+            raise Fault("unsupported_bpl_version", "Use require bpl 2.")
+        from .bpl_runtime import Procedure
+        return Procedure(ctx, path, engine, options)
+    if options:
+        raise Fault("version_required", "These options require BPL 2.")
+    return Script(ctx, path, engine)
+
+
 def check_syntax(ctx, filename):
     path = ctx.resolve(filename)
     raw = ctx.read(path, MAX_SOURCE)
@@ -453,26 +518,35 @@ def check_syntax(ctx, filename):
     local = copy(ctx)
     local.gui = False
     local.variables = {}
-    script = Script(local, path)
     diagnostics = []
-    try:
-        script.compile(raw, [], True)
-    except Fault as error:
-        line = error.fields.get("line", script.line) or 1
-        source = raw.decode("utf-8-sig", errors="replace").replace("\r\n", "\n").replace("\r", "\n")
-        text = source.split("\n")[line - 1]
-        column = len(text) - len(text.lstrip()) + 1
-        if "span" in error.fields:
-            prefix = re.match(r"if\s+", text.lstrip(), re.I)
-            column += (prefix.end() if prefix else 0) + error.fields["span"][0]
-        diagnostics.append(dict(path=ctx.display(path), line=line, column=column, code="syntax_error",
-                                message=f"{error.code} - {error}"))
+    lines = raw.decode("utf-8-sig", errors="replace").replace("\r\n", "\n").replace("\r", "\n").split("\n")
+    for _ in range(8):
+        script = None
+        try:
+            script = procedure(local, path, raw)
+            script.compile(raw, [], True)
+            break
+        except Fault as error:
+            line = error.fields.get("line", script.line if script else 1) or 1
+            text = lines[line - 1]
+            column = len(text) - len(text.lstrip()) + 1
+            if "span" in error.fields:
+                prefix = re.match(r"if\s+", text.lstrip(), re.I)
+                column += (prefix.end() if prefix else 0) + error.fields["span"][0]
+            diagnostics.append(dict(path=ctx.display(path), line=line, column=column, code="syntax_error",
+                                    message=f"{error.code} - {error}"))
+            # Recover only from independent, single-line grammar errors.
+            if (script is None or type(script) is Script or error.code not in ("unknown_directive", "invalid_progress")
+                    or not text or re.match(r"(?:if|repeat|while|until|match|procedure|for)\b", text.strip(), re.I)):
+                break
+            lines[line - 1] = ""
+            raw = "\n".join(lines).encode()
     return brick.result(diagnostics, "syntax_error" if diagnostics else "checked",
                         status="failed" if diagnostics else "ok",
                         checked=1, failures=len(diagnostics), resolution="syntax")
 
 
-def run_file(engine, filename, args, *, check):
+def run_file(engine, filename, args, *, check, options=()):
     script = None
     executing = False
     try:
@@ -491,8 +565,11 @@ def run_file(engine, filename, args, *, check):
         ctx.verify()
         if stamp != identity(path) or expected is not None and expected != ",".join(map(str, stamp)):
             raise Fault("script_changed", "The script changed before it could run.", status="denied")
-        script = Script(ctx, path, engine)
-        program = script.compile(raw, args, check)
+        script = procedure(ctx, path, raw, engine, options)
+        program = script.compile(raw, args, check or "describe" in options)
+        if "describe" in options:
+            script.describe()
+            return 0
         if check:
             print(safe(filename) + " - OK")
             return 0
@@ -507,8 +584,22 @@ def run_file(engine, filename, args, *, check):
         return script.run(program) or 0
     except Fault as error:
         line = error.fields.get("line", script.line if script else 0)
+        source = error.fields.get("file")
+        if source and script is not None and source != str(script.path):
+            filename = Path(source).name
         location = f"{filename}:{line}" if line else filename
         detail = "" if str(error) == error.code.replace("_", " ") else f" - {error}"
-        print(safe(f"{location} - {error.code}{detail}"), file=sys.stderr)
+        message = safe(f"{location} - {error.code}{detail}")
+        if "events" in options:
+            import json
+            ui = getattr(script, "ui", None)
+            fields = dict(code=error.code, message=message, line=line, status=error.status)
+            if ui:
+                ui.event("error", **fields)
+            else:
+                print(json.dumps(dict(version=1, run=os.urandom(6).hex(), seq=1, kind="error", **fields)),
+                      file=sys.stderr)
+        else:
+            print(message, file=sys.stderr)
         default = {"denied": 3, "timed_out": 4, "cancelled": 5, "needs_approval": 6}.get(error.status)
         return error.fields.get("exit", default or (1 if executing else 2))
